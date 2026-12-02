@@ -1,0 +1,639 @@
+"""One physical FR3/00015 environment. IK prepares a grasp; policy steps use effort control."""
+
+import json
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from time import perf_counter
+
+import numpy as np
+import torch
+from isaaclab.controllers import (
+    OperationalSpaceController,
+    OperationalSpaceControllerCfg,
+)
+from isaaclab.utils.math import (
+    combine_frame_transforms,
+    matrix_from_quat,
+    quat_apply,
+    quat_apply_inverse,
+    quat_box_minus,
+    quat_box_plus,
+    quat_error_magnitude,
+    subtract_frame_transforms,
+)
+
+from .fr3 import ARM, reset_robot
+from .grasp_00015 import GRIP_Z, PAD_SIZE, demonstrate
+from .sdf_00015 import FixtureSDF
+from .sequence_capture import ACTION_M, ACTION_RAD, STRIDE
+from .ws_observation import _matrix
+from .xense import LINKS
+
+CACHE = Path.home() / ".cache/pose_while_inserting/joint-ppo"
+
+
+@dataclass(frozen=True)
+class Task:
+    stiffness: tuple = (2200.0, 2200.0, 2200.0, 45.0, 45.0, 45.0)
+    damping: tuple = (95.0, 95.0, 95.0, 3.0, 3.0, 3.0)
+    leak_m: float = 0.0015
+    leak_rad: float = math.radians(1.0)
+    progress_per_m: float = 100.0
+    time_cost: float = 0.002
+    success_reward: float = 10.0
+    failure_cost: float = 1.0
+    rim_offset_m: float = 0.00510
+    rim_z_m: float = 0.025384
+    rim_touch_N: tuple = (0.05, 0.50)
+    horizon: int = 96
+    evaluation_seeds: tuple = (32101, 32102, 32103, 32104)
+
+
+def vec(pq):
+    return torch.cat(pq, dim=1)[0].detach().cpu().numpy().copy()
+
+
+class AssemblyEnv:
+    def __init__(self, app, ctx, robot, socket, plug, faces, obs, *, stabilized=True, entry_reset=True):
+        self.trace = None
+        self.entry_reset = entry_reset
+        if entry_reset:
+            from .candidate_00015 import cad_triangles
+
+            vertices, _ = cad_triangles("plug")
+            self.plug_vertices = robot.data.joint_pos.new_tensor(vertices)
+        self.stabilized = stabilized
+        self.probe_rows = None
+        self.app, self.ctx, self.robot, self.socket, self.plug = app, ctx, robot, socket, plug
+        self.faces, self.obs = faces, obs
+        self.cfg = Task()
+        self.sdf = FixtureSDF()
+        self.arm = robot.find_joints(ARM, preserve_order=True)[0]
+        self.hand = robot.find_bodies("fr3_hand")[0][0]
+        self.grip_P = robot.data.joint_pos.new_tensor([[0.0, 0.0, GRIP_Z]])
+        self.parked = plug.data.default_root_state.clone()
+        self.k = robot.data.joint_stiffness[:, self.arm].clone()
+        self.b = robot.data.joint_damping[:, self.arm].clone()
+        self.fixture = (socket.data.root_link_pos_w.clone(), socket.data.root_link_quat_w.clone())
+        kp = np.array(self.cfg.stiffness)
+        cfg = OperationalSpaceControllerCfg(
+            target_types=["pose_abs"],
+            motion_stiffness_task=self.cfg.stiffness,
+            motion_damping_ratio_task=tuple(self.cfg.damping / (2 * np.sqrt(kp))),
+            gravity_compensation=True,
+        )
+        self.osc = OperationalSpaceController(cfg, 1, robot.device)
+        filters = [socket.root_physx_view.link_paths[0][0]]
+        paths = [
+            plug.root_physx_view.prim_paths[0],
+            *[f"{robot.cfg.prim_path}/{n}" for n in (*LINKS, "fr3_hand")],
+        ]
+        self.views = [
+            ctx.physics_sim_view.create_rigid_contact_view(
+                p, filter_patterns=filters, max_contact_data_count=128
+            )
+            for p in paths
+        ]
+        CACHE.mkdir(parents=True, exist_ok=True)
+
+    def run(self, episode, ctx, robot, socket, plug, obs, tcp_pose, relative, drive, sample, contacts):
+        # Handoff from the existing placement, closure and verified hold prelude.
+        self.tcp, self.relative, self.sample, self.contacts = tcp_pose, relative, sample, contacts
+
+    def close(self):
+        # The grasp callbacks capture this environment and live PhysX views.
+        # Release them while the stage and its physics backend are still alive.
+        self.tcp = self.relative = self.sample = self.contacts = None
+        self.views.clear()
+
+    def reset(self, seed):
+        r = self.robot
+        rng = np.random.default_rng(seed)
+        self.placements = [
+            (
+                (rng.uniform(-0.09, 0.09) * 0.001, 0.0, 0.007 + rng.uniform(-0.18, 0.18) * 0.001),
+                math.radians(rng.uniform(-0.08, 0.08)),
+            )
+        ]
+        r.write_joint_stiffness_to_sim(self.k, joint_ids=self.arm)
+        r.write_joint_damping_to_sim(self.b, joint_ids=self.arm)
+        self.plug.data.default_root_state.copy_(self.parked)
+        reset_robot(r, self.plug, r.data.default_joint_pos, r.data.default_joint_vel)
+        self.ctx.forward()
+        demonstrate(
+            self.app,
+            self.ctx,
+            r,
+            self.socket,
+            self.plug,
+            120,
+            self.faces,
+            observation=self.obs,
+            sequence=self,
+            episode=0,
+        )
+        if self.probe_rows is not None:
+            self.probe_rows.append(self.probe_state("ik_end", self.measured()))
+        r.write_joint_stiffness_to_sim(torch.zeros_like(self.k), joint_ids=self.arm)
+        r.write_joint_damping_to_sim(torch.zeros_like(self.b), joint_ids=self.arm)
+        view = r.root_physx_view
+        assert (
+            not view.get_dof_stiffnesses()[0, self.arm].any()
+            and not view.get_dof_dampings()[0, self.arm].any()
+        )
+        self.osc.reset()
+        self.desired = tuple(x.clone() for x in self.measured())
+        self.initial_grasp = tuple(x.clone() for x in self.relative())
+        self.initial_point = self.initial_grasp[0] + quat_apply(self.initial_grasp[1], self.grip_P)
+        self.previous = np.zeros(6, np.float32)
+        self.settled = 0
+        self.count = 0
+        self.last_distance = self.distance()[0]
+        if self.entry_reset:
+            self.prepare_rim_contact()
+            self.desired = tuple(x.clone() for x in self.measured())
+            self.previous.fill(0)
+            self.count = self.settled = 0
+            self.last_distance = self.distance()[0]
+            self.initial_grasp = tuple(x.clone() for x in self.relative())
+            self.initial_point = self.initial_grasp[0] + quat_apply(self.initial_grasp[1], self.grip_P)
+        observation = self.observe()
+        if self.entry_reset:
+            self.boundary = self.validate_rim_boundary(observation)
+        return observation
+
+    def prepare_rim_contact(self):
+        # Preserve the held plug orientation. Translate only while clearing the face,
+        # then approach the +X lip along fixture -Z without moving either rigid body by state writes.
+        for axis, waypoint in ((2, 0.028), (0, self.cfg.rim_offset_m)):
+            for _ in range(100):
+                pos, _ = subtract_frame_transforms(
+                    *self.fixture, self.plug.data.root_link_pos_w, self.plug.data.root_link_quat_w
+                )
+                error = waypoint - pos[0, axis].item()
+                if abs(error) < 0.00005:
+                    break
+                action = np.zeros(6, np.float32)
+                action[axis] = np.clip(0.2 * error, -0.00016, 0.00016) / ACTION_M
+                _, _, term, _, info = self.step(action, image=False)
+                if term or info["lip_N"] > 1e-4 or (axis == 0 and info["axial_mm"] < 27.5):
+                    raise RuntimeError(f"Unexpected state moving above the rim: {info}")
+            else:
+                raise RuntimeError(f"Reset waypoint axis {axis}, residual {1000 * error:.3f} mm")
+        low, high = self.cfg.rim_touch_N
+        load = 0.0
+        held = 0
+        dt = self.ctx.get_physics_dt()
+        for _ in range(math.ceil(0.006 / (0.001 * dt))):
+            # Stop the descent on contact. Back off a single small increment if overloaded
+            # within the light-touch band controller; the existing task protections remain live.
+            a = np.zeros(6, np.float32)
+            a[2] = (-0.001 if load < low else 0.001 if load > high else 0.0) * dt / ACTION_M
+            _, _, term, _, info = self.step(a, image=False, substeps=1)
+            load = info["lip_N"]
+            if term or info["axial_mm"] < 1000 * self.cfg.rim_z_m - 0.15:
+                raise RuntimeError(f"Failed to establish contact on the top lip: {info}")
+            held = held + 1 if low <= load <= high else 0
+            if held >= STRIDE:
+                return
+        raise RuntimeError(f"Could not sustain light rim contact: {info}")
+
+    def validate_rim_boundary(self, obs):
+        snap = self.contact_snapshot()
+        p = np.asarray(snap["socket_point_F_mm"])
+        zrim = 1000 * self.cfg.rim_z_m
+        pp, pq = subtract_frame_transforms(
+            *self.fixture, self.plug.data.root_link_pos_w, self.plug.data.root_link_quat_w
+        )
+        # Project the actual CAD vertices onto fixture Z including the retained tilt.
+        tip_mm = 1000 * (pp[0, 2] + (self.plug_vertices @ matrix_from_quat(pq)[0, 2]).min().item()).item()
+        snap.update(tip_z_F_mm=tip_mm, clearance_to_rim_mm=tip_mm - zrim)
+        if not (
+            tip_mm >= zrim - 0.05
+            and len(p)
+            and np.all(np.asarray(snap["socket_normal_F"])[:, 2] > 0.9)
+            and np.all(abs(p[:, 2] - zrim) < 0.50)
+            and np.all(p[:, 0] > 6.8)
+            and abs(snap["plug_pos_F_mm"][0] - 1000 * self.cfg.rim_offset_m) < 0.25
+            and snap["angle_deg"] > 0.25
+            and min(snap["finger_pair_normal_N"]) > 0.05
+            and self.cfg.rim_touch_N[0] <= snap["socket_normal_load_N"] <= self.cfg.rim_touch_N[1]
+            and snap["step"] == int(obs["physics_step"])
+            and obs["reset"]
+            and not self.previous.any()
+        ):
+            raise RuntimeError(f"Invalid first policy frame: {snap}")
+        return snap
+
+    def measured(self):
+        return subtract_frame_transforms(*self.fixture, *self.tcp())
+
+    def observe(self):
+        tic = perf_counter()
+        im, q = self.sample()
+        sense = (perf_counter() - tic) * 1000
+        tcp = self.measured()
+        pose = self.relative()
+        F, P = _matrix(*tcp), _matrix(*pose)
+        return dict(
+            sense_ms=sense,
+            rgb=im["rgb"],
+            valid=im["valid"],
+            available=im["valid"].any(axis=(1, 2)),
+            reference_m=im["reference_m"],
+            joint_position_m=im["joint_position_m"],
+            opening_m=im["joint_opening_m"],
+            physics_step=im["physics_step"],
+            arm_q=q.cpu().numpy().copy(),
+            arm_dq=self.robot.data.joint_vel[0, self.arm].cpu().numpy().copy(),
+            tcp_in_fixture=vec(tcp),
+            previous_action=self.previous.copy(),
+            reset=self.count == 0,
+            label_T_F_TCP=F.numpy(),
+            label_pose=vec(pose),
+            label_sdf_m=self.sdf.true_distances(F @ P).numpy(),
+        )
+
+    def distance(self):
+        p, q = subtract_frame_transforms(
+            *self.fixture, self.plug.data.root_link_pos_w, self.plug.data.root_link_quat_w
+        )
+        angle = 2 * torch.atan2(q[:, 1:].norm(), q[:, 0].abs()).item()
+        return math.hypot(p.norm().item(), GRIP_Z * angle), p[0, 2].item(), p[0, :2].norm().item(), angle
+
+    def _effort(self):
+        r = self.robot
+        arm = self.arm
+        rv = r.root_physx_view
+        p, q = self.tcp()
+        base = (r.data.root_link_pos_w, r.data.root_link_quat_w)
+        tcp_b = torch.cat(subtract_frame_transforms(*base, p, q), 1)
+        target_b = torch.cat(
+            subtract_frame_transforms(*base, *combine_frame_transforms(*self.fixture, *self.desired)), 1
+        )
+        self.osc.set_command(target_b)
+        J = rv.get_jacobians()[:, self.hand - 1, :, arm].clone()
+        lever = p - r.data.body_link_pos_w[:, self.hand]
+        J[:, :3] += torch.cross(J[:, 3:].transpose(1, 2), lever[:, None], dim=-1).transpose(1, 2)
+        R = matrix_from_quat(base[1]).transpose(1, 2)
+        J = torch.cat((R @ J[:, :3], R @ J[:, 3:]), 1)
+        velocity = (J @ r.data.joint_vel[:, arm, None]).squeeze(-1)
+        gravity = rv.get_gravity_compensation_forces()[:, arm]
+        tau = self.osc.compute(
+            J,
+            current_ee_pose_b=tcp_b,
+            current_ee_vel_b=velocity,
+            gravity=gravity,
+        )
+        if self.stabilized:
+            # Implicit Euler of the same TCP spring/damper over one physics tick.
+            # Evaluate the wrench at v_next and e - dt*v_next, retaining one gravity term.
+            dt = self.ctx.get_physics_dt()
+            mass = rv.get_generalized_mass_matrices()[:, arm][:, :, arm]
+            k = J.new_tensor(self.cfg.stiffness)
+            b = J.new_tensor(self.cfg.damping)
+            implicit_mass = mass + J.mT @ ((dt * b + dt**2 * k)[:, None] * J)
+            rhs = (tau - gravity).unsqueeze(-1) - dt * J.mT @ (k * velocity).unsqueeze(-1)
+            tau = gravity + (mass @ torch.linalg.solve(implicit_mass, rhs)).squeeze(-1)
+        if self.probe_rows is not None:
+            self.probe_cmd = tau[0].cpu().numpy().copy()
+        r.set_joint_effort_target(tau, joint_ids=arm)
+        r.write_data_to_sim()
+        self.ctx.step(render=False)
+        for entity in (r, self.socket, self.plug):
+            entity.update(self.ctx.get_physics_dt())
+
+    def step(self, action, *, image=True, slip_probe=False, substeps=STRIDE):
+        action = np.asarray(action, dtype=np.float32)
+        if action.shape != (6,) or not np.isfinite(action).all() or (np.abs(action) > 1).any():
+            raise ValueError("Expected a finite six-axis normalized action")
+        p, q = self.measured()
+        a = p.new_tensor(action)[None]
+
+        def bound(v, limit):
+            return v * (limit / v.norm().clamp_min(1.0e-12)).clamp(max=1.0)
+
+        dp = self.desired[0] + ACTION_M * a[:, :3] - p
+        dq = quat_box_minus(quat_box_plus(self.desired[1], ACTION_RAD * a[:, 3:]), q)
+        self.desired = (p + bound(dp, self.cfg.leak_m), quat_box_plus(q, bound(dq, self.cfg.leak_rad)))
+        dt = self.ctx.get_physics_dt()
+        peak = net_peak = other_peak = 0.0
+        reason = ""
+        for substep in range(substeps):
+            self._effort()
+            loads = []
+            for view in self.views:
+                f, _, _, _, n, off = view.get_contact_data(dt)
+                loads.append(f[off.item() : off.item() + n.item()].abs().sum().item())
+            v = self.views[0]
+            if self.trace is not None and loads[0] > 1.0e-4:
+                f, pts, normals, _, n, off = v.get_contact_data(dt)
+                i = off.item() + int(f[off.item() : off.item() + n.item()].abs().argmax())
+                point = quat_apply_inverse(self.fixture[1], pts[i : i + 1] - self.fixture[0])
+                normal = quat_apply_inverse(self.fixture[1], normals[i : i + 1])
+                self.trace.append(
+                    [
+                        self.count,
+                        substep + 1,
+                        self.ctx.current_time_step_index,
+                        loads[0],
+                        f[i].item(),
+                        *point[0].tolist(),
+                        *normal[0].tolist(),
+                    ]
+                )
+            friction, _, n, off = v.get_friction_data(dt)
+            net = (
+                (
+                    v.get_contact_force_matrix(dt)[0, 0]
+                    + friction[off.item() : off.item() + n.item()].sum(0)
+                )
+                .norm()
+                .item()
+            )
+            peak = max(peak, loads[0])
+            net_peak = max(net_peak, net)
+            other_peak = max(other_peak, max(loads[1:]))
+            dist, ax, lat, ang = self.distance()
+            rel = self.relative()
+            if not np.isfinite([*loads, net, dist]).all():
+                raise FloatingPointError("Nonfinite physics state")
+            if net > 4 or loads[0] > 6 or max(loads[1:]) > 0.02:
+                reason = "overload" if max(loads[1:]) <= 0.02 else "hand_socket"
+            else:
+                displacement = (
+                    (rel[0] + quat_apply(rel[1], self.grip_P) - self.initial_point)
+                    if self.stabilized
+                    else rel[0] - self.initial_grasp[0]
+                )
+                if displacement.norm() > 0.0006 or quat_error_magnitude(
+                    rel[1], self.initial_grasp[1]
+                ) > math.radians(2):
+                    reason = "grasp_slip"
+            self.settled = (
+                self.settled + 1 if abs(ax) < 0.0002 and lat < 0.00015 and ang < math.radians(0.25) else 0
+            )
+            if self.settled * dt >= 0.1 and min(self.contacts()[0]) > 0.05 and not reason:
+                reason = "success"
+            if slip_probe:
+                self.probe_rows.append(self.probe_state(reason or "running", self.desired))
+                if reason == "grasp_slip":
+                    reason = ""
+            if reason:
+                break
+        self.count += 1
+        self.previous = action.copy()
+        reward = self.cfg.progress_per_m * (self.last_distance - dist) - self.cfg.time_cost
+        self.last_distance = dist
+        if reason:
+            reward += self.cfg.success_reward if reason == "success" else -self.cfg.failure_cost
+        info = dict(
+            reason=reason,
+            lip_N=peak,
+            net_N=net_peak,
+            hand_N=other_peak,
+            axial_mm=1000 * ax,
+            lateral_mm=1000 * lat,
+            angle_deg=math.degrees(ang),
+            substeps=substep + 1,
+        )
+        return (
+            self.observe() if image else None,
+            reward,
+            bool(reason),
+            self.count >= self.cfg.horizon and not reason,
+            info,
+        )
+
+    def contact_snapshot(self):
+        """At the current completed physical step; contact points and normals in fixture F."""
+        view = self.views[0]
+        dt = self.ctx.get_physics_dt()
+        f, x, n, separation, counts, offsets = view.get_contact_data(dt)
+        idx = slice(offsets.item(), offsets.item() + counts.item())
+        loaded = f[idx].flatten().abs() > 1.0e-4
+        pts = x[idx][loaded]
+        nf = f[idx][loaded].abs().flatten()
+        normal = n[idx][loaded]
+        fp, fq = self.fixture
+        q = fq.expand(len(pts), -1)
+        grip, finger_pts, _ = self.contacts()
+        pp, pq = subtract_frame_transforms(
+            *self.fixture, self.plug.data.root_link_pos_w, self.plug.data.root_link_quat_w
+        )
+        friction, _, counts, offsets = view.get_friction_data(dt)
+        resultant = view.get_contact_force_matrix(dt)[0, 0] + friction[
+            offsets.item() : offsets.item() + counts.item()
+        ].sum(0)
+        return dict(
+            step=int(self.ctx.current_time_step_index),
+            plug_pos_F_mm=(1000 * pp[0]).tolist(),
+            plug_quat_F_wxyz=pq[0].tolist(),
+            angle_deg=math.degrees(self.distance()[3]),
+            socket_normal_load_N=nf.sum().item(),
+            socket_resultant_N=resultant.norm().item(),
+            socket_point_F_mm=(1000 * quat_apply_inverse(q, pts - fp)).tolist() if len(pts) else [],
+            socket_normal_F=quat_apply_inverse(q, normal).tolist() if len(pts) else [],
+            socket_point_load_N=nf.tolist(),
+            socket_separation_mm=(1000 * separation[idx][loaded]).flatten().tolist(),
+            finger_pair_normal_N=grip,
+            finger_points_pad_mm=[(1000 * x).tolist() for x in finger_pts],
+        )
+
+    def check_reset(self, mode):
+        results = []
+        for seed in (51010, 43102):
+            obs = self.reset(seed)
+            data = dict(
+                self.boundary,
+                seed=seed,
+                mode="rim",
+                previous_action=obs["previous_action"].tolist(),
+                reset=bool(obs["reset"]),
+                policy_steps=self.count,
+            )
+            assert self.count == 0 and data["reset"] and not self.previous.any()
+            results.append(data)
+            print("RESET_BOUNDARY", json.dumps(data), flush=True)
+        (CACHE / (mode + ".json")).write_text(json.dumps(results, indent=2) + "\n")
+
+    def contact_timing(self):
+        with np.load(CACHE / "continuation/eval_43102.npz") as src:
+            actions = src["action"].copy()
+            original_steps = src["physics_step"].copy()
+            durations = src["substeps"].copy()
+        obs = self.reset(43102)
+        first_step = int(obs["physics_step"])
+        self.trace = []
+        for i, a in enumerate(actions):
+            _, _, terminal, _, info = self.step(a, substeps=int(durations[i]))
+            if terminal:
+                break
+        rows = np.array(self.trace).reshape(-1, 11)
+        np.savez_compressed(
+            CACHE / "continuation/contact_43102.npz",
+            contact_rows=rows,
+            original_steps=original_steps,
+            replay_start=first_step,
+            replay_end=self.ctx.current_time_step_index,
+            reason=info["reason"],
+        )
+        print(
+            "CONTACT_TIMING",
+            first_step,
+            self.ctx.current_time_step_index,
+            i,
+            info,
+            "first/last rows",
+            rows[:1],
+            rows[-1:],
+            flush=True,
+        )
+        self.trace = None
+
+    def aligned_path(self, height, xy=(0.0, 0.0), tilt=0.0):
+        # Scripted reset/check only. Same T_F_P_goal @ inverse(T_TCP_P) as insert_held.
+        pose = self.initial_grasp
+        zero = torch.zeros_like(pose[0])
+        identity = torch.zeros_like(pose[1])
+        identity[:, 0] = 1
+        inv = subtract_frame_transforms(*pose, zero, identity)
+        tick = STRIDE * self.ctx.get_physics_dt()
+        stand = 0.030
+        approach = math.ceil((stand - height) / (0.005 * tick))
+        align = round(1.0 / tick)
+        settle = round(0.65 / tick)
+        peak = np.zeros(3)
+        for i in range(align + approach + settle):
+            z = stand if i < align else max(height, stand - (i - align + 1) * 0.005 * tick)
+            q = quat_box_plus(identity, zero.new_tensor([[tilt, 0.0, 0.0]]))
+            pos, ori = combine_frame_transforms(zero.new_tensor([[*xy, z]]), q, *inv)
+            dp = (pos - self.desired[0]) / ACTION_M
+            dr = quat_box_minus(ori, self.desired[1]) / ACTION_RAD
+            action = torch.cat((dp / dp.norm().clamp_min(1.0), dr / dr.norm().clamp_min(1.0)), 1)
+            _, _, term, _, info = self.step(action[0].cpu().numpy(), image=False)
+            peak = np.maximum(peak, [info[k] for k in ("lip_N", "net_N", "hand_N")])
+            if term:
+                break
+        ok = (
+            info["reason"] == "success"
+            if height == 0.0
+            else (
+                not term
+                and abs(info["axial_mm"] - height * 1000) < 0.18
+                and info["lateral_mm"] < 0.15
+                and info["angle_deg"] < 0.25
+                and self.settled == 0
+            )
+        )
+        print("ALIGNED_PATH", height, i + 1, info, "peak", peak.tolist(), "ok", ok, flush=True)
+        if not ok:
+            raise RuntimeError(f"Aligned path stopped at {z:.6f} m: {info}")
+        return info
+
+    def probe_state(self, status, desired):
+        robot = self.robot
+        inhand = vec(self.relative())
+        pos, orient = self.relative()
+        grip = pos + quat_apply(orient, pos.new_tensor([[0, 0, GRIP_Z]]))
+        forces, points, _ = self.contacts()
+        # The existing physical patch bounds and contact-depth tolerance, in mm.
+        point_bounds = np.full((2, 2, 3), np.nan)
+        all_inside = np.zeros(2, bool)
+        for j, pts in enumerate(points):
+            if len(pts):
+                pts = pts.cpu().numpy() * 1000
+                point_bounds[j] = [pts.min(0), pts.max(0)]
+                all_inside[j] = (
+                    np.abs(pts) <= [500 * PAD_SIZE[0] + 0.1, 500 * PAD_SIZE[1] + 0.1, 0.65]
+                ).all()
+        view = robot.root_physx_view
+        return dict(
+            status=status,
+            step=self.ctx.current_time_step_index,
+            pose=inhand,
+            grip=grip[0].cpu().numpy(),
+            tcp=vec(self.measured()),
+            desired=vec(desired),
+            jaw=robot.data.joint_pos[0, self.jaws].cpu().numpy().copy(),
+            forces=forces,
+            points_mm=point_bounds,
+            inside=all_inside,
+            point_count=[len(x) for x in points],
+            velocity=robot.data.joint_vel[0, self.arm].cpu().numpy().copy(),
+            actuation=view.get_dof_actuation_forces()[0, self.arm].cpu().numpy().copy(),
+            projected=view.get_dof_projected_joint_forces()[0, self.arm].cpu().numpy().copy(),
+            osc_command=getattr(self, "probe_cmd", np.full(7, np.nan)),
+        )
+
+    def diagnose_slip(self):
+        from .fr3 import FINGERS
+
+        self.jaws = self.robot.find_joints(FINGERS, preserve_order=True)[0]
+        with np.load(CACHE / "eval_32101.npz") as f:
+            policy_actions = f["action"].copy()
+            last_substeps = int(f["substeps"][-1])
+        zero = np.zeros(6, np.float32)
+        for name in ("zero", "actions"):
+            self.probe_rows = []
+            self.probe_cmd = np.full(7, np.nan)
+            self.reset(32101)
+            self.probe_rows.append(self.probe_state("handoff", self.desired))
+            for t in range(128 if name == "zero" else len(policy_actions) + 24):
+                if name == "actions" and t == len(policy_actions):
+                    self.desired = tuple(x.clone() for x in self.measured())
+                action = policy_actions[t] if name == "actions" and t < len(policy_actions) else zero
+                _, _, terminated, _, _ = self.step(
+                    action,
+                    image=False,
+                    slip_probe=True,
+                    substeps=last_substeps
+                    if name == "actions" and t == len(policy_actions) - 1
+                    else STRIDE,
+                )
+                if terminated:
+                    break
+            np.savez_compressed(
+                CACHE / f"slip_32101_{name}{'_fixed' if self.stabilized else ''}.npz",
+                **{k: np.array([r[k] for r in self.probe_rows]) for k in self.probe_rows[0]},
+            )
+            print("SLIP_PROBE", name, len(self.probe_rows), flush=True)
+        self.probe_rows = None
+
+    def check(self):
+        self.reset(32000)
+        start = self.measured()[0].clone()
+        peak = 0.0
+        touched = False
+        low = 0.0
+        for j in range(240):
+            a = np.zeros(6, np.float32)
+            a[2] = (0.003 if touched else -0.001) * (STRIDE / 240) / ACTION_M
+            _, _, term, _, info = self.step(a, image=False)
+            dz = (self.measured()[0] - start)[0, 2].item()
+            low = min(low, dz)
+            peak = max(peak, info["lip_N"])
+            if term:
+                raise RuntimeError(f"Controller check {j}: {info}")
+            if not touched and info["lip_N"] >= 0.5:
+                touched = True
+                self.desired = tuple(x.clone() for x in self.measured())
+            elif touched and dz >= 0.00008 and info["lip_N"] < 1e-4:
+                print(
+                    "TSI_CHECK",
+                    j + 1,
+                    "lowest_dz_mm",
+                    1000 * low,
+                    "final_dz_mm",
+                    1000 * dz,
+                    "peak_N",
+                    peak,
+                    "final_N",
+                    info["lip_N"],
+                    "grip",
+                    self.contacts()[0],
+                    flush=True,
+                )
+                return
+        raise RuntimeError(f"No completed TSI touch/withdrawal, peak={peak}, dz={dz}")

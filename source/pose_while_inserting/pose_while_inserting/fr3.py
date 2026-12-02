@@ -1,0 +1,255 @@
+"""Unloaded FR3 and Franka Hand in the 00015 scene (import after AppLauncher)."""
+import torch
+
+import isaaclab.sim as sim
+from isaaclab.actuators import ImplicitActuatorCfg
+from isaaclab.assets import Articulation, ArticulationCfg
+from isaaclab.controllers import DifferentialIKController, DifferentialIKControllerCfg
+from isaaclab.utils.assets import ISAAC_NUCLEUS_DIR
+from isaaclab.utils.math import quat_error_magnitude
+
+from .automate_00015 import SceneConfig, create_scene, reset_plug
+
+
+ARM = [f"fr3_joint{i}" for i in range(1, 8)]
+FINGERS = ["fr3_finger_joint1", "fr3_finger_joint2"]
+TCP = "fr3_hand_tcp"
+ROBOT = ArticulationCfg(
+    prim_path="/World/FR3",
+    spawn=sim.UsdFileCfg(
+        usd_path=f"{ISAAC_NUCLEUS_DIR}/Robots/FrankaRobotics/FrankaFR3/fr3.usd",
+        rigid_props=sim.RigidBodyPropertiesCfg(disable_gravity=False),
+    ),
+    init_state=ArticulationCfg.InitialStateCfg(
+        pos=(0.65, 0.0, 0.0),
+        joint_pos=dict(zip(ARM, [0., -0.6, 0., -2., 0., 1.6, 0.7])) |
+                  {name: 0.03 for name in FINGERS},
+    ),
+    actuators={
+        "arm": ImplicitActuatorCfg(joint_names_expr=ARM, stiffness=1200., damping=80.),
+        "hand": ImplicitActuatorCfg(joint_names_expr=FINGERS[:1], stiffness=6000., damping=80.),
+        "mimic": ImplicitActuatorCfg(joint_names_expr=FINGERS[1:], stiffness=0., damping=0.),
+    },
+)
+
+
+def reset_robot(robot, plug, q0, v0):
+    robot.reset()
+    robot.write_joint_state_to_sim(q0, v0)
+    robot.set_joint_position_target(q0)
+    robot.set_joint_velocity_target(v0)
+    robot.set_joint_effort_target(torch.zeros_like(q0))
+    reset_plug(plug)
+
+
+def step_robot(app, sim_ctx, robot, socket, plug, arm, *, render=True):
+    if not app.is_running():
+        raise RuntimeError("Application stopped during FR3 check")
+    compensation = robot.root_physx_view.get_gravity_compensation_forces()
+    robot.set_joint_effort_target(compensation[:, arm], joint_ids=arm)
+    robot.write_data_to_sim()
+    sim_ctx.step(render=render)
+    for body in (robot, socket, plug):
+        body.update(sim_ctx.get_physics_dt())
+
+
+def exercise(app, sim_ctx, robot, socket, plug, steps):
+    data = robot.data
+    arm = robot.find_joints(ARM, preserve_order=True)[0]
+    fingers = robot.find_joints(FINGERS, preserve_order=True)[0]
+    tcp = robot.find_bodies(TCP)[0][0]
+    if not robot.is_fixed_base:
+        raise RuntimeError("FR3 must be fixed to world")
+    follower = sim_ctx.stage.GetPrimAtPath(f"{ROBOT.prim_path}/fr3_hand/{FINGERS[1]}")
+    mimic = follower.GetRelationship("physxMimicJoint:rotX:referenceJoint").GetTargets()
+    if len(mimic) != 1 or mimic[0].name != FINGERS[0]:
+        raise RuntimeError(f"Unexpected Franka Hand mimic reference: {mimic}")
+    print("FR3", robot.joint_names, "mimic", mimic, flush=True)
+    sim_ctx.set_camera_view(eye=(1.8, 1.5, 1.25), target=(0.55, 0., 0.35))
+    ik = DifferentialIKController(DifferentialIKControllerCfg(command_type="pose", ik_method="dls"),
+                                  num_envs=1, device=robot.device)
+    q0, v0 = data.default_joint_pos.clone(), data.default_joint_vel.clone()
+
+    def pose():
+        return data.body_link_pose_w[:, tcp]
+
+    def reset():
+        reset_robot(robot, plug, q0, v0)
+        ik.reset()
+        ik.set_command(pose().clone())
+
+    def step():
+        step_robot(app, sim_ctx, robot, socket, plug, arm)
+
+    def check_hold(label):
+        peak_arm = peak_finger = 0.
+        for _ in range(steps):
+            step()
+            delta = (data.joint_pos - q0).abs()
+            torch.testing.assert_close(delta[:, arm], torch.zeros_like(delta[:, arm]), rtol=0, atol=0.01)
+            torch.testing.assert_close(delta[:, fingers], torch.zeros_like(delta[:, fingers]), rtol=0, atol=0.001)
+            peak_arm = max(peak_arm, delta[:, arm].max().item())
+            peak_finger = max(peak_finger, delta[:, fingers].max().item())
+        print(label, "peak_arm_rad", peak_arm, "peak_finger_m", peak_finger, flush=True)
+
+    reset()
+    check_hold("INITIAL_HOLD")
+    # Both parts are near world x=0. Check every rigid link's collision/visual
+    # extent at the initialized posture, independent of camera/fabric updates.
+    from pxr import UsdGeom, Usd
+    box = UsdGeom.BBoxCache(Usd.TimeCode.Default(), ["default", "proxy", "render"])
+    min_robot_x = float("inf")
+    for i, name in enumerate(robot.body_names):
+        prim = sim_ctx.stage.GetPrimAtPath(f"{ROBOT.prim_path}/{name}")
+        bounds = box.ComputeUntransformedBound(prim).ComputeAlignedRange()
+        if not bounds.IsEmpty():
+            radius = sum(max(abs(bounds.GetMin()[k]), abs(bounds.GetMax()[k]))**2 for k in range(3))**0.5
+            min_robot_x = min(min_robot_x, data.body_link_pos_w[0, i, 0].item() - radius)
+    max_part_x = max(box.ComputeWorldBound(sim_ctx.stage.GetPrimAtPath(b.cfg.prim_path))
+                     .ComputeAlignedRange().GetMax()[0] for b in (socket, plug))
+    if not 0 < min_robot_x - max_part_x < float("inf"):
+        raise RuntimeError("Initial robot/part separation not established")
+    print("INITIAL_X_GAP_LOWER_BOUND_M", min_robot_x - max_part_x, flush=True)
+
+    for opening in (0.005, 0.035):
+        robot.set_joint_position_target(q0.new_tensor([[opening]]), joint_ids=fingers[:1])
+        for _ in range(steps):
+            step()
+        actual = data.joint_pos[:, fingers]
+        print("FINGERS_M", actual.tolist(), flush=True)
+        torch.testing.assert_close(actual, torch.full_like(actual, opening), atol=0.001, rtol=0)
+
+    start = pose().clone()
+    goal = start.clone()
+    goal[:, 2] += 0.015  # world +Z, constant world orientation
+    ik.set_command(goal)
+    for _ in range(steps):
+        current = pose()
+        jac = robot.root_physx_view.get_jacobians()[:, tcp - 1, :, arm]
+        cmd = ik.compute(current[:, :3], current[:, 3:], jac, data.joint_pos[:, arm])
+        robot.set_joint_position_target(cmd, joint_ids=arm)
+        step()
+    end = pose().clone()
+    for label, measured in (("before", start), ("after", end)):
+        print(label, "pose_w", measured.tolist(), "target_w", goal.tolist(),
+              "error_m", torch.linalg.vector_norm(measured[:, :3]-goal[:, :3]).item(),
+              "error_rad", quat_error_magnitude(measured[:, 3:], goal[:, 3:]).item(), flush=True)
+    if not ((end[:, :3] - goal[:, :3]).norm() < 0.001 and
+            quat_error_magnitude(end[:, 3:], goal[:, 3:]).item() < 0.01):
+        raise RuntimeError("TCP did not reach the commanded pose")
+    reset()
+    torch.testing.assert_close(data.joint_pos, q0)
+    torch.testing.assert_close(data.joint_vel, v0)
+    torch.testing.assert_close(data.joint_pos_target, q0)
+    torch.testing.assert_close(data.joint_vel_target, v0)
+    torch.testing.assert_close(data.joint_effort_target, torch.zeros_like(q0))
+    torch.testing.assert_close(ik.ee_pos_des, start[:, :3], atol=0.001, rtol=0)
+    torch.testing.assert_close(ik.ee_quat_des, start[:, 3:], atol=0.002, rtol=0)
+    check_hold("RESET_HOLD")
+    torch.testing.assert_close(data.joint_vel, v0, atol=0.01, rtol=0)
+    torch.testing.assert_close(plug.data.root_state_w, plug.data.default_root_state, atol=1e-5, rtol=0)
+    print("FR3_OK", flush=True)
+
+
+def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, touch=False, observe=False, rgb=False, mask_clip=None, reset_frames=False, sequences=False, joint_ppo=None):
+    insert = insert or touch or sequences or bool(joint_ppo)
+    grasp = grasp or insert or observe
+    cfg = (SceneConfig(disable_plug_gravity=False, dt=1/240, contact_offset=0.00025)
+           if grasp else SceneConfig())
+    if insert:
+        from dataclasses import replace
+        cfg = replace(cfg, socket_pos=(1.041, -0.003, 0.504),
+                      socket_quat=(0.9940972, -0.0042615, -0.0997424, 0.0424731))
+    if mask_clip or reset_frames:
+        from dataclasses import replace
+        # Keep recorded frames inside the existing Fixture SDF and jaws clear of the socket.
+        cfg = replace(cfg, socket_pos=(1.043, 0, 0.482), initial_pos=(0, 0, 0.028))
+    if sequences or joint_ppo:
+        # Touch checks start over the rim; policy episodes start over the opening.
+        from scipy.spatial.transform import Rotation
+        import numpy as np
+        rotation = Rotation.from_quat(np.roll(cfg.socket_quat,-1))
+        socket_world = np.array([1.04318035,0.,.54356784])-rotation.apply([.00510 if sequences or joint_ppo=='check' else .00015,0.,.0264])
+        cfg = replace(cfg, socket_pos=tuple(socket_world))
+    sim_ctx = sim.SimulationContext(sim.SimulationCfg(dt=cfg.dt, device=device))
+    socket, plug = create_scene(sim_ctx, cfg)
+    robot_cfg = ROBOT.copy()
+    if xense or grasp:
+        from .xense import INITIAL, install, check_motion
+        robot_cfg.init_state.joint_pos.update(dict.fromkeys(FINGERS, INITIAL))
+    if grasp:
+        from .grasp_00015 import FORCE_LIMIT, physical_hand, demonstrate
+        robot_cfg.actuators["hand"] = ImplicitActuatorCfg(
+            joint_names_expr=FINGERS[:1], stiffness=8000., damping=45.,
+            effort_limit_sim=FORCE_LIMIT, velocity_limit_sim=0.06,
+        )
+    robot = Articulation(robot_cfg)
+    try:
+        if xense or grasp:
+            install(sim_ctx.stage, robot_cfg.prim_path)
+        if grasp:
+            faces = physical_hand(sim_ctx.stage, robot_cfg.prim_path, gel_friction=cfg.friction if rgb else None)
+        if insert:
+            from .insert_00015 import enable_reports
+            enable_reports(sim_ctx.stage, robot.cfg.prim_path, plug.cfg.prim_path)
+        observation = None
+        if observe:
+            from .ws_observation import PairedObservation, install as install_observation
+            observation = PairedObservation(install_observation(sim_ctx.stage, robot_cfg.prim_path), rgb_device=device if rgb else None)
+        sim_ctx.reset()
+        if joint_ppo:
+            from .ppo_env import AssemblyEnv
+            env=AssemblyEnv(app,sim_ctx,robot,socket,plug,faces,observation,
+                            stabilized=joint_ppo not in ('check', 'slip-check'),
+                            entry_reset=joint_ppo in ('train', 'evaluate', 'continue', 'continue-eval', 'reset-check'))
+            try:
+                if joint_ppo == 'reset-check':
+                    env.check_reset(joint_ppo)
+                elif joint_ppo == 'contact-timing':
+                    env.contact_timing()
+                elif joint_ppo == 'reach':
+                    env.reset(51000)
+                    env.aligned_path(0.)
+                elif joint_ppo == 'check':
+                    env.check()
+                elif joint_ppo in ('slip-check','slip-recheck'):
+                    env.diagnose_slip()
+                else:
+                    from .joint_ppo import run
+                    run(env, joint_ppo)
+            finally:
+                env.close()
+            return
+        if sequences:
+            from .sequence_capture import SequenceCapture, SPLITS, DIRECTORY
+            records = SequenceCapture()
+            parked = plug.data.default_root_state.clone()
+            for episode in range(len(SPLITS)):
+                if (DIRECTORY/f'episode_{episode:02d}.npz').is_file():
+                    continue
+                plug.data.default_root_state.copy_(parked)
+                reset_robot(robot, plug, robot.data.default_joint_pos, robot.data.default_joint_vel)
+                sim_ctx.forward()
+                demonstrate(app,sim_ctx,robot,socket,plug,steps,faces,observation=observation,
+                            sequence=records,episode=episode)
+            return
+        if reset_frames:
+            from .ws_observation import FirstFrames
+            records = FirstFrames(expanded=(reset_frames == 'expanded'))
+            parked = plug.data.default_root_state.clone()
+            for episode in range(records.count):
+                plug.data.default_root_state.copy_(parked)
+                reset_robot(robot, plug, robot.data.default_joint_pos, robot.data.default_joint_vel)
+                sim_ctx.forward()
+                demonstrate(app, sim_ctx, robot, socket, plug, steps, faces, observation=observation,
+                            first_frames=records, episode=episode)
+            records.save()
+            return
+        if grasp:
+            return demonstrate(app, sim_ctx, robot, socket, plug, steps, faces, insertion=cfg if insert else None, touch=touch, observation=observation, mask_clip=mask_clip)
+        elif xense:
+            check_motion(app, sim_ctx, robot, socket, plug, steps)
+        else:
+            exercise(app, sim_ctx, robot, socket, plug, steps)
+    finally:
+        del robot, socket, plug

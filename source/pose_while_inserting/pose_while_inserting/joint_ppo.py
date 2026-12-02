@@ -1,0 +1,804 @@
+"""Single-environment recurrent PPO with an independent privileged value function."""
+
+import csv
+import math
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+from time import perf_counter
+
+import numpy as np
+import torch
+from isaaclab.utils.math import quat_apply, quat_conjugate, quat_mul
+from torch import nn
+from torch.nn import functional as F
+
+from .candidate_00015 import CandidateRenderer
+from .contact_masks import RGBSupport
+from .first_frame_training import as_tensor, terms
+from .inhand_library import pose_errors, retrieve_top8
+from .ppo_env import CACHE as JOINT_CACHE
+from .sdf_00015 import FixtureSDF
+from .sequence_capture import DIRECTORY
+from .sequence_pose import BPTT, GRIP_Z, advance, load_model
+
+
+CACHE = JOINT_CACHE
+
+
+@dataclass(frozen=True)
+class Config:
+    seed: int = 32010
+    rounds: int = 5
+    batch: int = 256
+    minibatch: int = 64
+    gamma: float = 0.99
+    gae: float = 0.95
+    clip: float = 0.2
+    perception_lr: float = 1e-7
+    actor_lr: float = 3e-4
+    value_lr: float = 3e-4
+    initial_log_std: float = -1.0
+    pose_weight: float = 1.0
+    sdf_weight: float = 0.5
+    rot_weight: float = 2000.0
+    grad_limit: float = 1.0
+    pos_m: float = 0.1
+    err_m: float = 0.03
+    velocity_rad_s: float = 2.0
+
+
+def mlp(dims, activate_last=False):
+    layers = []
+    for i, (a, b) in enumerate(zip(dims, dims[1:])):
+        layers.append(nn.Linear(a, b))
+        if i < len(dims) - 2 or activate_last:
+            layers.append(nn.SiLU())
+    return nn.Sequential(*layers)
+
+
+def quat(q):
+    q = F.normalize(q, dim=-1)
+    return torch.where(q[:, :1] < 0, -q, q)
+
+
+def norm_pose(p, scale):
+    return torch.cat((p[:, :3] / scale, quat(p[:, 3:])), dim=-1)
+
+
+class Actor(nn.Module):
+    def __init__(self, c):
+        super().__init__()
+        self.cfg = c
+        self.head = mlp([169, 256, 256, 128, 6])
+        self.log_std = nn.Parameter(torch.full((6,), c.initial_log_std))
+
+    def forward(self, z, low, pose):
+        # 00015 CAD assembly target is identity in F. All geometry precedes normalization.
+        qi = quat_conjugate(quat(pose[:, 3:]))
+        goal = torch.cat((quat_apply(qi, -pose[:, :3]), qi), dim=1)
+        tcp = low[:, 7:14]
+        err = torch.cat((goal[:, :3] - tcp[:, :3], quat_mul(qi, quat_conjugate(quat(tcp[:, 3:])))), dim=1)
+        c = self.cfg
+        u = torch.cat(
+            (
+                low[:, :7] / math.pi,
+                norm_pose(tcp, c.pos_m),
+                norm_pose(goal, c.pos_m),
+                norm_pose(err, c.err_m),
+                low[:, 15:],
+                norm_pose(pose, c.pos_m),
+            ),
+            dim=1,
+        )
+        return self.head(torch.cat((z, u), 1))
+
+    def dist(self, mean):
+        return torch.distributions.Normal(mean, self.log_std.clamp(-5.0, 1.0).exp())
+
+    def logprob(self, mean, pre):
+        jac = 2 * (math.log(2) - pre - F.softplus(-2 * pre))
+        return (self.dist(mean).log_prob(pre) - jac).sum(-1)
+
+
+class Critic(nn.Module):
+    def __init__(self, c):
+        super().__init__()
+        self.cfg = c
+        self.state = mlp([35, 256, 128], True)
+        self.geom = mlp([64, 128, 128], True)
+        self.value = mlp([256, 256, 128, 1])
+
+    def forward(self, low, dq, gt, sdf):
+        b = torch.cat(
+            (
+                low[:, :7] / math.pi,
+                dq / self.cfg.velocity_rad_s,
+                norm_pose(low[:, 7:14], self.cfg.pos_m),
+                low[:, 14:15] / 0.01,
+                low[:, 15:],
+                norm_pose(gt, self.cfg.pos_m),
+            ),
+            dim=1,
+        )
+        return self.value(
+            torch.cat((self.state(b), self.geom(FixtureSDF.critic_input(sdf))), dim=1)
+        ).flatten()
+
+
+class Episode:
+    def __init__(self, seed, capacity):
+        self.seed = seed
+        self.capacity = capacity + 1
+        self.d = {}
+        self.n = 0
+        self.transitions = []
+        self.status = []
+        self.online_pose = []
+        self.forward_ms = []
+        self.sense_ms = []
+
+    def append(self, obs, extractor, background, device):
+        d = self.d
+        i = self.n
+        observed = extractor.extract(obs["rgb"], background, obs["valid"], obs["available"])
+        low = np.r_[obs["arm_q"], obs["tcp_in_fixture"], obs["opening_m"], obs["previous_action"]]
+        if i == 0:
+            d["images"] = torch.empty((self.capacity, *obs["rgb"].shape), dtype=torch.uint8)
+            d["low"] = torch.empty((self.capacity, 21), device=device)
+            for k, v in dict(obs, observed=observed).items():
+                if k not in ("rgb", "sense_ms"):
+                    d[k] = np.empty((self.capacity, *np.shape(v)), np.asarray(v).dtype)
+        d["images"][i] = torch.from_numpy(obs["rgb"])
+        d["low"][i] = as_tensor(low, device)
+        for k, v in dict(obs, observed=observed).items():
+            if k in d:
+                d[k][i] = v
+        self.sense_ms.append(obs["sense_ms"])
+        self.n += 1
+
+    def save(self, tag):
+        d = self.d
+        fields = {
+            k: v[: self.n]
+            for k, v in d.items()
+            if k not in ("images", "low") and not k.startswith("initial_")
+        }
+        fields.update({k: v for k, v in d.items() if k.startswith("initial_")})
+        tr = self.transitions
+        for k in (
+            "action",
+            "pre",
+            "logp",
+            "value",
+            "next_value",
+            "reward",
+            "terminated",
+            "truncated",
+            "lip_N",
+            "net_N",
+            "hand_N",
+            "substeps",
+        ):
+            fields[k] = np.asarray([x[k] for x in tr])
+        fields.update(
+            rgb=d["images"][: self.n].numpy(),
+            seed=self.seed,
+            online_pose=self.online_pose,
+            pose_status=self.status,
+            forward_ms=self.forward_ms,
+            sense_ms=self.sense_ms,
+            reason=self.reason,
+            init_id=self.init_id,
+        )
+        fields.update(getattr(self, "terminal_contact", {}))
+        np.savez_compressed(CACHE / f"{tag}_{self.seed}.npz", **fields)
+
+
+def value_at(critic, d, t):
+    dev = d["low"].device
+    return critic(
+        d["low"][t : t + 1],
+        *(as_tensor(d[k][t : t + 1], dev) for k in ("arm_dq", "label_pose", "label_sdf_m")),
+    )
+
+
+def csvout(name, rows):
+    if rows:
+        with (CACHE / name).open("w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=rows[0])
+            w.writeheader()
+            w.writerows(rows)
+
+
+@torch.no_grad()
+def collect(env, models, renderer, library, extractor, bg, seed, limit, deterministic):
+    wall_start = perf_counter()
+    enc, dec, actor, critic = models
+    enc.eval()
+    dec.eval()
+    device = env.robot.device
+    e = Episode(seed, limit)
+    obs = env.reset(seed)
+    e.difficulty = "rim_contact"
+    e.start_distance = env.last_distance
+    features = {}
+    pose = None
+    e.init_id = -1
+    for t in range(limit + 1):
+        tic = perf_counter()
+        e.append(obs, extractor, bg, device)
+        d = e.d
+        if t == 0:
+            r = retrieve_top8(
+                renderer,
+                library,
+                d["observed"][0],
+                obs["joint_position_m"],
+                obs["reference_m"],
+                obs["valid"],
+                obs["available"],
+            )
+            d.update(
+                initial_ids=r["index"], initial_mask=r["candidate_mask"], initial_pose=library[r["index"]]
+            )
+        detail = {}
+        prior = pose
+        pose, status = advance(renderer, enc, dec, d, t, pose, features, enc.cfg.history, details=detail)
+        if status in ("illegal_prior", "illegal_update"):
+            failed = prior if status == "illegal_prior" else pose
+            status += (
+                ": "
+                + renderer.render_contact(
+                    failed[0].cpu().double().numpy(),
+                    obs["joint_position_m"],
+                    obs["reference_m"],
+                    obs["valid"],
+                )["reason"]
+            )
+        e.status.append(status)
+        e.online_pose.append(pose[0].cpu().numpy().copy() if status == "ok" else np.full(7, np.nan))
+        if t == 0:
+            e.init_id = detail.get("id", -1)
+        if status == "ok":
+            mean = actor(detail["memory"][:, -1], d["low"][t : t + 1], pose)
+            pre = mean if deterministic else actor.dist(mean).sample()
+            action = pre.tanh()[0].cpu().numpy()
+            logp = actor.logprob(mean, pre).item()
+        elapsed = (perf_counter() - tic) * 1000
+        e.forward_ms.append(elapsed + e.sense_ms[-1])
+        v = value_at(critic, d, t).item()
+        if t:
+            prev = e.transitions[-1]
+            prev["next_value"] = v
+            if status != "ok" and not prev["terminated"]:
+                prev.update(
+                    terminated=True, truncated=False, reward=prev["reward"] - env.cfg.failure_cost
+                )
+                e.reason = status
+            if prev["terminated"] or prev["truncated"]:
+                break
+        elif status != "ok":
+            e.reason = status
+            e.final_info = dict(
+                zip(
+                    ("axial_mm", "lateral_mm", "angle_deg"),
+                    (env.distance()[1] * 1000, env.distance()[2] * 1000, math.degrees(env.distance()[3])),
+                )
+            )
+            break
+        obs, reward, term, trunc, info = env.step(action)
+        trunc = bool(not term and (trunc or t + 1 == limit))
+        e.reason = info["reason"] or (
+            "horizon" if env.count == env.cfg.horizon else "batch_cut" if trunc else ""
+        )
+        e.final_info = info
+        e.transitions.append(
+            dict(
+                action=action.copy(),
+                pre=pre[0].cpu().numpy(),
+                logp=logp,
+                value=v,
+                reward=reward,
+                terminated=term,
+                truncated=trunc,
+                **{k: info[k] for k in ("lip_N", "net_N", "hand_N", "substeps")},
+            )
+        )
+    if deterministic and env.stabilized:
+        loads, points, _ = env.contacts()
+        e.terminal_contact = {
+            "terminal_finger_normal_N": np.array(loads),
+            "terminal_left_points_m": points[0].cpu().numpy(),
+            "terminal_right_points_m": points[1].cpu().numpy(),
+        }
+    e.end_distance = env.last_distance
+    e.wall_s = perf_counter() - wall_start
+    print(
+        "EPISODE",
+        seed,
+        len(e.transitions),
+        e.reason,
+        "max_N",
+        max((x["lip_N"] for x in e.transitions), default=0),
+        flush=True,
+    )
+    return e
+
+
+def gae(episodes, c):
+    raw = []
+    for e in episodes:
+        adv = 0.0
+        for r in reversed(e.transitions):
+            boot = not r["terminated"]
+            trace = boot and not r["truncated"]
+            delta = r["reward"] + c.gamma * boot * r["next_value"] - r["value"]
+            adv = delta + c.gamma * c.gae * trace * adv
+            r.update(adv=adv, ret=adv + r["value"])
+            raw.append(adv)
+    mean, std = np.mean(raw), np.std(raw)
+    for e in episodes:
+        for r in e.transitions:
+            r["adv"] = (r["adv"] - mean) / max(std, 1e-8)
+
+
+def module_vector(module):
+    return torch.cat([p.detach().flatten() for p in module.parameters()])
+
+
+def ppo_loss(actor, z, low, pose, pre, transition, clip):
+    mean = actor(z, low, pose)
+    old, adv = transition["logp"], transition["adv"]
+    ratio = (actor.logprob(mean, pre) - old).exp()
+    return -torch.minimum(ratio * adv, ratio.clamp(1 - clip, 1 + clip) * adv).mean(), ratio
+
+
+def grad_norm(loss, module):
+    g = torch.autograd.grad(loss, tuple(module.parameters()), retain_graph=True, allow_unused=True)
+    return math.sqrt(sum(x.detach().square().sum().item() for x in g if x is not None))
+
+
+def update(episodes, models, opts, renderer, sdf, round_id, c, rng):
+    enc, dec, actor, critic = models
+    joint_opt, value_opt = opts
+    enc.train()
+    dec.train()
+    gae(episodes, c)
+    # One epoch over actions. Contiguous fragments stay within their own physical reset.
+    chunks = [
+        (e, t, min(t + BPTT, len(e.transitions)))
+        for e in episodes
+        for t in range(0, len(e.transitions), BPTT)
+    ]
+    rng.shuffle(chunks)
+    before = [module_vector(m) for m in models]
+    metrics = []
+    audit = {}
+    for offset in range(0, len(chunks), c.minibatch // BPTT):
+        group = chunks[offset : offset + c.minibatch // BPTT]
+        size = sum(end - start for _, start, end in group)
+        joint_opt.zero_grad()
+        value_opt.zero_grad()
+        used = 0
+        for e, start, end in group:
+            d = e.d
+            pose = None
+            feat = {}
+            with torch.no_grad():
+                for i in range(start):
+                    pose, status = advance(renderer, enc, dec, d, i, pose, feat, enc.cfg.history)
+                    if status != "ok":
+                        break
+            # A newly illegal replay has no action density under this tracker.
+            # Report its count explicitly. Its privileged value target is still trainable.
+            reachable = start == 0 or status == "ok"
+            feat.clear()
+            pi = []
+            aux = []
+            for t in range(start, end):
+                if not reachable:
+                    break
+                detail = {}
+                pose, status = advance(
+                    renderer, enc, dec, d, t, pose, feat, enc.cfg.history, details=detail
+                )
+                if status != "ok":
+                    break
+                r = e.transitions[t]
+                z = detail["memory"][:, -1]
+                low = d["low"][t : t + 1]
+                pre = as_tensor(r["pre"], z.device)[None]
+
+                loss, ratio = ppo_loss(actor, z, low, pose, pre, r, c.clip)
+                if round_id == 1 and not audit and c.seed == Config.seed:
+                    direct, _ = ppo_loss(actor, z, low, pose.detach(), pre, r, c.clip)
+                    via_pose, _ = ppo_loss(actor, z.detach(), low, pose, pre, r, c.clip)
+                    audit = dict(
+                        z_to_encoder=grad_norm(direct, enc),
+                        pose_to_decoder=grad_norm(via_pose, dec),
+                        pose_to_encoder=grad_norm(via_pose, enc),
+                        z_only_to_decoder=grad_norm(direct, dec),
+                    )
+                    print("ACTOR_ONLY_GRAD", audit, flush=True)
+                losses = terms(sdf, d, t, pose, enc.cfg)
+                aux.append(
+                    c.pose_weight * (losses[0] + c.rot_weight * losses[1]) + c.sdf_weight * losses[2]
+                )
+                pi.append(loss)
+                metrics.append((loss.item(), *losses.detach().tolist(), ratio.item()))
+            if pi:
+                (torch.stack(pi).sum() / size + torch.stack(aux).sum() / size).backward()
+                used += len(pi)
+            ids = slice(start, end)
+            dev = d["low"].device
+            v = critic(
+                d["low"][ids],
+                *(as_tensor(d[k][ids], dev) for k in ("arm_dq", "label_pose", "label_sdf_m")),
+            )
+            target = as_tensor([r["ret"] for r in e.transitions[ids]], dev)
+            ((v - target).square().sum() / size).backward()
+        if used:
+            torch.nn.utils.clip_grad_norm_(
+                [*enc.parameters(), *dec.parameters(), *actor.parameters()],
+                c.grad_limit,
+                error_if_nonfinite=True,
+            )
+            joint_opt.step()
+        torch.nn.utils.clip_grad_norm_(critic.parameters(), c.grad_limit, error_if_nonfinite=True)
+        value_opt.step()
+    m = np.array(metrics)
+    delta = [(module_vector(module) - x).norm().item() for module, x in zip(models, before)]
+    result = dict(
+        round=round_id,
+        actions=sum(len(e.transitions) for e in episodes),
+        replayed=len(m),
+        minibatches=math.ceil(len(chunks) / (c.minibatch // BPTT)),
+        actor_loss=m[:, 0].mean(),
+        Lp=m[:, 1].mean(),
+        LR=m[:, 2].mean(),
+        Lsdf=m[:, 3].mean(),
+        ratio_min=m[:, 4].min(),
+        ratio_max=m[:, 4].max(),
+        **dict(zip(("d_encoder", "d_decoder", "d_actor", "d_critic"), delta)),
+    )
+    print("UPDATE", result, flush=True)
+    if audit:
+        csvout("actor_only_grad.csv", [audit])
+    return result
+
+
+def episode_stats(e, round_id):
+    tr = e.transitions
+    return dict(
+        round=round_id,
+        seed=e.seed,
+        steps=len(tr),
+        difficulty=e.difficulty,
+        start_D_mm=e.start_distance * 1000,
+        end_D_mm=e.end_distance * 1000,
+        wall_s=e.wall_s,
+        reason=e.reason,
+        init_id=e.init_id,
+        reward=sum(x["reward"] for x in tr),
+        lip_N=max((x["lip_N"] for x in tr), default=0.0),
+        net_N=max((x["net_N"] for x in tr), default=0.0),
+        hand_N=max((x["hand_N"] for x in tr), default=0.0),
+        **{k: e.final_info[k] for k in ("axial_mm", "lateral_mm", "angle_deg")},
+        init_ms=e.forward_ms[0],
+        tracking_ms=np.mean(e.forward_ms[1:]) if len(tr) else np.nan,
+    )
+
+
+@torch.no_grad()
+def pose_controls(e, models, before, renderer):
+    # Start all branches at the exact selected, twice-refined online pose.
+    rows = []
+    for name, (enc, dec) in [("held", before), ("pre", before), ("joint", models[:2])]:
+        pose = None
+        status = "ok"
+        feat = {}
+        for t in range(e.n):
+            d = e.d
+            if status == "ok":
+                if name == "joint":
+                    status = e.status[t]
+                    if status == "ok":
+                        pose = as_tensor(e.online_pose[t], d["low"].device)[None]
+                elif t == 0:
+                    status = e.status[0]
+                    if status == "ok":
+                        pose = as_tensor(e.online_pose[0], d["low"].device)[None]
+                elif name == "held":
+                    if not d["available"][t].all():
+                        status = "missing_image"
+                    else:
+                        chk = renderer.render_contact(
+                            pose[0].cpu().double().numpy(),
+                            d["joint_position_m"][t],
+                            d["reference_m"][t],
+                            d["valid"][t],
+                        )
+                        if not chk["candidate_valid"]:
+                            status = chk["reason"]
+                else:
+                    prior = pose
+                    pose, status = advance(renderer, enc, dec, d, t, pose, feat, enc.cfg.history)
+                    if status in ("illegal_update", "illegal_prior"):
+                        invalid = prior if status == "illegal_prior" else pose
+                        status += (
+                            ": "
+                            + renderer.render_contact(
+                                invalid[0].cpu().double().numpy(),
+                                d["joint_position_m"][t],
+                                d["reference_m"][t],
+                                d["valid"][t],
+                            )["reason"]
+                        )
+
+            def error(p, g):
+                x, r = pose_errors(p.reshape(1, 7).astype(float), g.astype(float))
+                return (
+                    1000 * x.item(),
+                    math.degrees(r.item()),
+                    1000 * math.hypot(x.item(), GRIP_Z * r.item()),
+                )
+
+            gt = d["label_pose"][t]
+            mm, deg, D = error(pose[0].cpu().numpy(), gt) if status == "ok" else [np.nan] * 3
+            gm, gr, gD = error(gt, d["label_pose"][0])
+            rows.append(
+                dict(
+                    seed=e.seed,
+                    branch=name,
+                    t=t,
+                    status=status,
+                    mm=mm,
+                    deg=deg,
+                    D=D,
+                    gt_mm=gm,
+                    gt_deg=gr,
+                    gt_D=gD,
+                )
+            )
+            if status != "ok":
+                status = "lost"
+    return rows
+
+
+def summarize_rollouts(directory, task):
+    """Summarize recorded physics and reward components, preserving every reset."""
+    with (directory / "training.csv").open() as stream:
+        episodes = list(csv.DictReader(stream))
+    result = []
+    for row in episodes:
+        with np.load(directory / f"train{row['round']}_{row['seed']}.npz") as data:
+            a = data["action"]
+            actual, predicted = data["label_pose"].astype(float), data["online_pose"].astype(float)
+            ok = data["pose_status"] == "ok"
+            raw_q, gt_q = predicted[ok, 3:], actual[ok, 3:]
+            pos = 1000 * np.linalg.norm(predicted[ok, :3] - actual[ok, :3], axis=1)
+            cosine = np.abs((raw_q * gt_q).sum(1)) / (
+                np.linalg.norm(raw_q, axis=1) * np.linalg.norm(gt_q, axis=1)
+            )
+            angle = 2 * np.arccos(cosine.clip(0, 1))
+            tcp = data["label_T_F_TCP"]
+            z_mm = 1000 * ((tcp[:, 2, :3] * actual[:, :3]).sum(1) + tcp[:, 2, 3])
+            progress = (float(row["start_D_mm"]) - float(row["end_D_mm"])) * 0.001 * task.progress_per_m
+            time_reward = -len(a) * task.time_cost
+            terminal_reward = (
+                (task.success_reward if row["reason"] == "success" else -task.failure_cost)
+                if len(a) and data["terminated"][-1]
+                else 0.0
+            )
+            np.testing.assert_allclose(
+                data["reward"].sum(), progress + time_reward + terminal_reward, atol=1e-6
+            )
+            result.append(
+                dict(
+                    seed=row["seed"],
+                    round=row["round"],
+                    steps=len(a),
+                    reason=row["reason"],
+                    progress_reward=progress,
+                    time_reward=time_reward,
+                    terminal_reward=terminal_reward,
+                    start_z_mm=z_mm[0],
+                    end_z_mm=z_mm[-1],
+                    min_abs_z_mm=np.abs(z_mm).min(),
+                    abs_action_sum=np.abs(a).sum(),
+                    saturated_components=(np.abs(a) >= 0.95).sum(),
+                    valid_frames=ok.sum(),
+                    frames=len(ok),
+                    pose_mm_sum=pos.sum(),
+                    pose_deg_sum=np.rad2deg(angle).sum(),
+                    pose_D_sum=np.hypot(pos, 1000 * GRIP_Z * angle).sum(),
+                )
+            )
+    csvout("rollout_metrics.csv", result)
+
+
+def summarize_previous_rounds():
+    """One row per previous on-policy batch, including its start and terminal geometry."""
+    from collections import Counter, defaultdict
+    from scipy.spatial.transform import Rotation
+
+    prior = JOINT_CACHE / "continuation"
+    with (prior / "rollout_metrics.csv").open() as f:
+        metrics = {r["seed"]: r for r in csv.DictReader(f)}
+    episodes = defaultdict(list)
+    with (prior / "training.csv").open() as f:
+        for r in csv.DictReader(f):
+            m = metrics[r["seed"]]
+            with np.load(prior / f"train{r['round']}_{r['seed']}.npz") as data:
+                tcp = data["label_T_F_TCP"][0]
+                plug = data["label_pose"][0]
+            xyz = tcp[:3, :3] @ plug[:3] + tcp[:3, 3]
+            orient = Rotation.from_matrix(tcp[:3, :3]) * Rotation.from_quat(plug[[4, 5, 6, 3]])
+            episodes[int(r["round"])].append(
+                (
+                    r["reason"],
+                    m["start_z_mm"],
+                    m["end_z_mm"],
+                    1000 * np.linalg.norm(xyz[:2]),
+                    r["lateral_mm"],
+                    np.rad2deg(orient.magnitude()),
+                    r["angle_deg"],
+                    m["progress_reward"],
+                    m["time_reward"],
+                    m["terminal_reward"],
+                    r["reward"],
+                )
+            )
+    rows = []
+    for number, group in sorted(episodes.items()):
+        counts = Counter(r[0] for r in group)
+        x = np.asarray([r[1:] for r in group], dtype=float)
+        rows.append(
+            dict(
+                first=number,
+                last=number,
+                n=len(group),
+                success=counts["success"],
+                overload=counts["overload"],
+                rotation=counts["grasp_slip"],
+                batch_cut=counts["batch_cut"],
+                **dict(
+                    zip(
+                        ("start_z", "end_z", "start_xy", "end_xy", "start_deg", "end_deg"),
+                        x[:, :6].mean(0),
+                    )
+                ),
+                **dict(zip(("progress", "time", "terminal", "return"), x[:, 6:].sum(0))),
+            )
+        )
+    csvout("prior_rounds.csv", rows)
+
+
+def run(env, mode):
+    global CACHE
+    original = JOINT_CACHE
+    CACHE = original
+    continuing = mode in ("continue", "continue-eval")
+    c = Config()
+    if continuing:
+        CACHE = original / "continuation"
+        CACHE.mkdir(parents=True, exist_ok=True)
+        c = replace(c, seed=42010, rounds=40, perception_lr=1e-6)
+        env.cfg = replace(env.cfg, evaluation_seeds=(43101, 43102, 43103, 43104))
+    torch.manual_seed(c.seed)
+    rng = np.random.default_rng(c.seed)
+    dev = env.robot.device
+    pc, enc, dec = load_model(DIRECTORY, "stability_temporal_best.pt", dev)
+    actor, critic = Actor(c).to(dev), Critic(c).to(dev)
+    models = (enc, dec, actor, critic)
+    renderer = CandidateRenderer(dev)
+    with np.load(Path(__file__).with_name("data") / "inhand_00015.npz") as f:
+        library = f["poses"]
+    with np.load(DIRECTORY.parent / "ws-rgb/no_contact.npz") as f:
+        bg = f["rgb"]
+    extractor = RGBSupport()
+    if mode == "continue":
+        source = original
+        weights = torch.load(source / "joint.pt", map_location=dev, weights_only=True)
+        for key, model in zip(("encoder", "decoder", "actor", "critic"), models):
+            model.load_state_dict(weights[key])
+    if mode in ("train","continue"):
+        joint = torch.optim.Adam(
+            [
+                dict(params=[*enc.parameters(), *dec.parameters()], lr=c.perception_lr),
+                dict(params=actor.parameters(), lr=c.actor_lr),
+            ]
+        )
+        val = torch.optim.Adam(critic.parameters(), lr=c.value_lr)
+        stats = []
+        updates = []
+        start = 1
+        if continuing and (CACHE / "joint.pt").exists():
+            saved = torch.load(CACHE / "joint.pt", map_location=dev, weights_only=True)
+            for key, model in zip(("encoder", "decoder", "actor", "critic"), models):
+                model.load_state_dict(saved[key])
+            joint.load_state_dict(saved["joint_optimizer"])
+            val.load_state_dict(saved["value_optimizer"])
+            stats, updates = saved["stats"], saved["updates"]
+            rng.bit_generator.state = saved["numpy_rng"]
+            torch.set_rng_state(saved["torch_rng"].cpu())
+            torch.cuda.set_rng_state(saved["cuda_rng"].cpu(), dev)
+            start = saved["round"] + 1
+        for i in range(start, c.rounds + 1):
+            batch = []
+            n = 0
+            while n < c.batch:
+                seed = c.seed + len(stats)
+                e = collect(
+                    env,
+                    models,
+                    renderer,
+                    library,
+                    extractor,
+                    bg,
+                    seed,
+                    min(env.cfg.horizon, c.batch - n),
+                    False,
+                )
+                row = episode_stats(e, i)
+                stats.append({k: v.item() if isinstance(v, np.generic) else v for k, v in row.items()})
+                e.save(f"train{i}")
+                if e.transitions:
+                    batch.append(e)
+                    n += len(e.transitions)
+                elif len(stats) >= 8 and all(s["steps"] == 0 for s in stats[-8:]):
+                    raise RuntimeError("Eight consecutive unavailable initializations")
+            metrics = update(batch, models, (joint, val), renderer, env.sdf.to(dev), i, c, rng)
+            updates.append({k: v.item() if isinstance(v, np.generic) else v for k, v in metrics.items()})
+            # env calculates simultaneous true distances on CPU.
+            env.sdf.cpu()
+            csvout("training.csv", stats)
+            csvout("updates.csv", updates)
+            tmp = CACHE / "joint.tmp.pt"
+            torch.save(
+                dict(
+                    round=i,
+                    config=asdict(c),
+                    task=asdict(env.cfg),
+                    perception_config=asdict(pc),
+                    **(
+                        dict(
+                            joint_optimizer=joint.state_dict(),
+                            value_optimizer=val.state_dict(),
+                            stats=stats,
+                            updates=updates,
+                            numpy_rng=rng.bit_generator.state,
+                            torch_rng=torch.get_rng_state(),
+                            cuda_rng=torch.cuda.get_rng_state(dev),
+                        )
+                        if continuing
+                        else {}
+                    ),
+                    **{
+                        k: m.state_dict()
+                        for k, m in zip(("encoder", "decoder", "actor", "critic"), models)
+                    },
+                ),
+                tmp,
+            )
+            tmp.replace(CACHE / "joint.pt")
+        return
+    weights = torch.load(CACHE / "joint.pt", map_location=dev, weights_only=True)
+    for k, m in zip(("encoder", "decoder", "actor", "critic"), models):
+        m.load_state_dict(weights[k])
+        m.eval()
+    _, old_enc, old_dec = load_model(DIRECTORY, "stability_temporal_best.pt", dev)
+    old_enc.eval()
+    old_dec.eval()
+    stats = []
+    controls = []
+    for seed in env.cfg.evaluation_seeds:
+        e = collect(env, models, renderer, library, extractor, bg, seed, env.cfg.horizon, True)
+        e.save("eval")
+        stats.append(episode_stats(e, "eval"))
+        controls.extend(pose_controls(e, models, (old_enc, old_dec), renderer))
+        csvout("evaluation.csv", stats)
+        csvout("pose_controls.csv", controls)
+
+    if mode == "continue-eval":
+        summarize_rollouts(CACHE, env.cfg)

@@ -1,0 +1,69 @@
+"""Load AutoMate 00015, step for a finite duration, and check state reset."""
+import argparse
+
+from isaaclab.app import AppLauncher
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--steps', type=int, default=120, help='Total physics steps; reset halfway (minimum 2).')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--joint-ppo', choices=('check', 'train', 'evaluate', 'slip-check', 'slip-recheck', 'continue', 'continue-eval', 'contact-timing', 'reach', 'reset-check'),
+                      help='Check effort control, train the joint policy, or execute four fixed evaluation resets.')
+    mode.add_argument('--sequences', action='store_true', help='Collect the fixed stage-B 12/4/4 physical resets.')
+    mode.add_argument('--reset-frames', nargs='?', const='original', choices=['original','expanded'], help='Record first perception frames after independent grasp preparations.')
+    mode.add_argument('--mask-clip', choices=('calibration', 'holdout'), help='Record a synchronized RGB mask clip.')
+    mode.add_argument('--observe-rgb', action='store_true', help='Observe compliant WS pads with GelSight proxy RGB.')
+    mode.add_argument('--observe', action='store_true', help='Capture paired WS depth during grasp and release.')
+    mode.add_argument('--touch', action='store_true', help='Touch the offset socket rim and retract.')
+    mode.add_argument('--insert', action='store_true', help='Aligned gravity insertion of 00015.')
+    mode.add_argument('--grasp', action='store_true', help='Gravity grasp of 00015; steps control lift duration.')
+    mode.add_argument('--xense', action='store_true', help='Check mounted WS finger motion; steps per hold.')
+    mode.add_argument('--fr3', action='store_true',
+                        help='Run FR3 unloaded checks; --steps is the length of each of five phases.')
+    AppLauncher.add_app_launcher_args(parser)
+    args = parser.parse_args()
+    if args.steps < 2:
+        parser.error('--steps must be at least 2')
+    observe = bool(args.joint_ppo) or args.sequences or args.reset_frames or args.observe or args.observe_rgb or bool(args.mask_clip)
+    if observe and not args.enable_cameras:
+        parser.error('WS observation requires --enable_cameras')
+    launcher = AppLauncher(args, fast_shutdown=False)
+    app = launcher.app
+    stop_reason = None
+    try:
+        if args.fr3 or args.xense or args.grasp or args.insert or args.touch or observe:
+            from pose_while_inserting.fr3 import run_scene
+            stop_reason = run_scene(app, args.steps, args.device, xense=args.xense, grasp=args.grasp, insert=args.insert, touch=args.touch, observe=observe, sequences=args.sequences, joint_ppo=args.joint_ppo, rgb=bool(args.joint_ppo) or args.sequences or args.reset_frames or args.observe_rgb or bool(args.mask_clip), mask_clip=args.mask_clip, reset_frames=args.reset_frames)
+        else:
+            from pose_while_inserting.automate_00015 import run_scene
+            run_scene(app, args.steps, args.device)
+    finally:
+        from isaaclab.sim import SimulationContext
+        import gc
+        sim = SimulationContext.instance()
+        # 5.1 tensor views can outlive Kit via retained articulation data in a torch process.
+        # Keep the shared handle until the stage's invalidation callbacks have completed.
+        tensor_view = sim.physics_sim_view if args.joint_ppo and sim is not None else None
+        # Unsubscribe the interactive STOP loop, then invalidate physics views.
+        SimulationContext.clear_instance()
+        if sim is not None:
+            sim.stop()
+            sim.clear_all_callbacks()
+        del sim
+        # Stage-close callbacks must release tensor views while PhysX is still loaded.
+        app.context.close_stage()
+        app.update()
+        gc.collect()
+        if tensor_view is not None:
+            # Drop the native binding while omni.physx.tensors is still loaded.
+            # SimulationView.invalidate() alone retains this binding in Isaac Sim 5.1.
+            tensor_view._backend = None
+        app.close()
+    print('APP_CLOSED', flush=True)
+    if stop_reason:
+        raise SystemExit(stop_reason)
+
+
+if __name__ == '__main__':
+    main()

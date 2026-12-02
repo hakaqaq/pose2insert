@@ -1,0 +1,10 @@
+# Isaac Lab v2.3.2 local install script and package constraints.
+torch==2.7.0+cu128
+torchvision==0.22.0+cu128
+numpy<2
+packaging<24
+setuptools==80.9.0
+wheel==0.45.1
+
+# New pytest 9.2 requires packaging>=24, incompatible with isaaclab_rl.
+pytest==8.4.2

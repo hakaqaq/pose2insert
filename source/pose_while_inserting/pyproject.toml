@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pose_while_inserting"
+version = "0.1.0"
+description = "Minimal external Python project for Isaac Lab 2.3.2"
+requires-python = ">=3.11,<3.12"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["pose_while_inserting*"]
+
+[tool.setuptools.package-data]
+pose_while_inserting = ["data/00015_geometry.npz", "data/automate/*.npz", "data/r15_mask_weights.npy", "data/inhand_00015.npz"]

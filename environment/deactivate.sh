@@ -1,0 +1,6 @@
+if [ "${_POSE2INSERT_TMPDIR_SET}" = x ]; then
+    export TMPDIR="${_POSE2INSERT_TMPDIR}"
+else
+    unset TMPDIR
+fi
+unset _POSE2INSERT_TMPDIR _POSE2INSERT_TMPDIR_SET

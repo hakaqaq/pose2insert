@@ -1,0 +1,25 @@
+#usda 1.0
+(
+    defaultPrim = "CandidateFit"
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+def Xform "CandidateFit"
+{
+    def Xform "Adapter" (
+        prepend references = @./g1-ws-franka-panda.usdc@
+    )
+    {
+    }
+
+    def Xform "Sensor" (
+        doc = "Inspection alignment only: match bore pattern and top planes. The screw seating faces have a clearance."
+        prepend references = @./ws-sensor-model.usdc@
+    )
+    {
+        double3 xformOp:translate = (0.0005, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+}
+

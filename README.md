@@ -1,0 +1,680 @@
+# pose_while_inserting
+
+最小 Isaac Lab v2.3.2 external Python 项目。项目目录及 Python 包名是 `pose_while_inserting`；Conda 环境名是 `pose2insert`。普通包导入不启动 Isaac Sim。环境与包初始化已完成；当前入口支持 AutoMate 00015 资产、FR3 空载、双侧 WS 随动、有重力夹持与对齐插入验证。
+
+## 当前机器与版本
+
+部署机器：`rlc123@192.168.0.106`（SSH 别名 `rlc123`）。以下命令在该机器执行。
+
+| 项目 | 实测值 |
+| --- | --- |
+| 项目根目录 | `/home/rlc123/pose_while_inserting` |
+| Conda | 现有 `/home/rlc123/anaconda3` |
+| 环境 / 解释器 | `pose2insert` / `/home/rlc123/anaconda3/envs/pose2insert/bin/python` |
+| Python | `3.11.18 (main, Oct 26 2026, 11:35:17) [GCC 15.3.0]` |
+| Isaac Sim | `5.1.0-rc.19+release.26219.9c81211b.gl` |
+| Isaac Sim 路径 | `/home/rlc123/isaacsim` |
+| Isaac Lab | `v2.3.2`, commit `37ddf626871758333d6ed89cf64ad702aef127d0` |
+| Isaac Lab 路径 | `/home/rlc123/IsaacLab` |
+| PyTorch / torchvision | `2.7.0+cu128` / `0.22.0+cu128` |
+| PyTorch CUDA / GPU | `12.8` / `NVIDIA GeForce RTX 4090 D` |
+
+新环境 Python 补丁版本为 3.11.18；没有修改原 Isaac Sim 自带的 Python。
+
+## 激活与项目安装
+
+```bash
+source /home/rlc123/anaconda3/etc/profile.d/conda.sh
+conda activate pose2insert
+cd /home/rlc123/pose_while_inserting
+PYTHONPATH= python -m pip install -e source/pose_while_inserting
+```
+
+安装时仅对 pip 命令清空 `PYTHONPATH`，避免仿真器预捆绑包参与依赖解析；不会清除当前 shell 的运行时设置。依赖均安装到独立环境，未安装到 base、系统或 Isaac Sim 自带 Python。
+
+## Isaac Sim / Lab 接入方式
+
+已执行本机官方入口 `./isaaclab.sh --conda pose2insert` 和激活环境后的 `./isaaclab.sh --install none`，跳过可选 RL 框架。沿用已有 `_isaac_sim -> /home/rlc123/isaacsim` 链接和本机源码，没有重装仿真器或升级 Lab。
+
+官方环境激活脚本设置 `ISAACLAB_PATH`、`ISAAC_PATH`、`CARB_APP_PATH`、`EXP_PATH`、运行库路径并加载 `setup_conda_env.sh`。环境专用 `t0_pose2insert.sh` 在此后、torch hook 前，把当前环境的 site-packages 放在 Sim prebundle 之前，并设置用户可写的 `TMPDIR`。对应 hook 源文件保存在 `environment/activate.sh` 与 `environment/deactivate.sh`，实际部署在 `$CONDA_PREFIX/etc/conda/{activate.d,deactivate.d}/t0_pose2insert.sh`。
+
+官方安装脚本中核心包安装曾因 flatdict 的构建失败而漏装。已固定构建工具后补装同一路径的核心包，并通过完整依赖检查：
+
+- `flatdict==4.0.1` 构建需要 `pkg_resources`，采用 `setuptools==80.9.0`。
+- Isaac Lab RL 基础包要求 `packaging<24`，采用 `packaging==23.2`、`wheel==0.45.1`、`pytest==8.4.2`。
+- Torch 版本遵循本机 v2.3.2 安装脚本的 CUDA 12.8 配置。
+
+**已知 Conda 提示：** 在激活 Sim 路径后直接执行某些 Conda 命令，base 的 Anaconda 插件可能因跨 Python 版本的 `PYTHONPATH` 报 `pydantic_core` 导入提示。已验证普通激活和 Python/Sim 运行正常，退出环境也成功；未改动 base。退出环境时可避免该提示：
+
+```bash
+unset PYTHONPATH
+conda deactivate
+```
+
+## 验证命令
+
+激活后，在项目目录之外运行：
+
+```bash
+cd /tmp
+python -c 'import sys, pose_while_inserting; print(sys.executable); print(sys.version); print(pose_while_inserting.__file__)'
+python /home/rlc123/pose_while_inserting/scripts/check_environment.py
+python /home/rlc123/pose_while_inserting/scripts/check_environment.py --app
+PYTHONPATH= python -m pip check
+```
+
+检查脚本验证解释器、Python 主次版本、editable 元数据、Lab 源码路径与提交、Torch 实际来源及 CUDA。空应用在独立子进程中先创建 `AppLauncher`，以 headless 模式执行 10 次应用更新，然后 `app.close()`；设置 `fast_shutdown=False`，要求正常返回及进程退出码 0，超时为 180 秒。它不创建物理场景或加载任务资产，不能据此推断物理任务可用。
+
+## 实际验证结果（2026-11-17）
+
+本轮检查确认已有 `pose2insert`、Isaac Sim/Lab 接入和 editable 项目包有效，直接复用，没有重建环境或重复安装依赖。实际从 `/tmp` 执行 `scripts/check_environment.py --app`（使用上文绝对路径）及 `PYTHONPATH= python -m pip check`，均通过。
+
+- 从 `/tmp` 导入项目包成功，路径为 `source/pose_while_inserting/pose_while_inserting/__init__.py`，editable 元数据为 true；导入不启动 Kit。
+- 解释器来自 `pose2insert`，Python 为 3.11.18。
+- Lab 来源为上述现有 v2.3.2 源码，提交匹配。
+- Torch 来自环境自己的 site-packages；CUDA 可用，检测到 RTX 4090 D。
+- `pip check`：`No broken requirements found.`
+- 空应用：`EMPTY_APP_UPDATED_10`、`EMPTY_APP_CLOSED` 均出现，退出码 0，检查器输出 `EMPTY_APP_OK`。本轮日志未发现 Error/Fatal/Traceback；有 headless 下无默认显示、MaterialX、PhysX 插件依赖声明、已弃用 dynamic_control、CPU powersave 和 IOMMU 警告，未阻塞本次空应用启动与正常退出。
+- Isaac Lab tracked 源码无新增修改，已有未跟踪文件保留。
+
+日志存放在 `/home/rlc123/.cache/pose_while_inserting/`，不纳入项目 Git；本项目已初始化独立本地 Git 仓库，无远程推送。
+
+## AutoMate 00015 单组资产
+
+配置与场景代码：`source/pose_while_inserting/pose_while_inserting/automate_00015.py`；运行入口：`scripts/run_00015.py`。`SceneConfig` 是资产目录、初态、目标位姿及物理参数的配置来源。现有 editable 安装直接识别该模块，无需重装环境。
+
+资产来源为现有 Isaac Lab 的 `assembly_tasks_cfg.py` 中 `Insertion.assembly_dir` 所指向的 NVIDIA 资源；代码只使用 `ISAACLAB_NUCLEUS_DIR` 解析资源根目录，不导入 AutoMate 任务环境。实际成功加载的地址为：
+
+- `https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/5.1/Isaac/IsaacLab/AutoMate/00015/plug.usd`
+- `https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/5.1/Isaac/IsaacLab/AutoMate/00015/socket.usd`
+
+USD 引用的 configuration/几何层由 USD resolver 正常加载；未复制资产或修改上游文件。首次读取或缓存缺失时需要能访问上述资源服务器。
+
+几何与物理约定：
+
+- 米制、Z-up，四元数顺序为 `(w, x, y, z)`，不缩放 CAD。
+- socket 固定于世界，保留资产自带固定根关节；使用无可动关节的 `Articulation` 管理它，不引入机器人。
+- plug 初态在 socket 坐标系的正 Z 方向分离；装配目标为相对平移零、相对旋转单位四元数，即两者原点和朝向重合。插入方向为 **socket 局部坐标系的 -Z**；当前 socket 朝向为单位旋转，因此也等于世界 -Z。
+- plug 为动态刚体。此接入场景没有夹持机器人，明确关闭 plug 重力，避免自由落体影响独立的加载与重置检查。
+- 保留 USD 的合并碰撞结构；仅在场景内解除实例化并将实际碰撞 Xform 设置为 **SDF、分辨率 256**，不对可视网格额外添加碰撞。
+- 步进前检查新初态包围盒具有大于接触偏移范围的间隙。本轮未重复装配几何和碰撞精度基线验证，也未执行插入任务。
+
+### 运行
+
+在 `rlc123@192.168.0.106` 执行：
+
+```bash
+source /home/rlc123/anaconda3/etc/profile.d/conda.sh
+conda activate pose2insert
+cd /home/rlc123/pose_while_inserting
+timeout --kill-after=20s 180s python -u scripts/run_00015.py --headless --steps 120
+```
+
+`--steps` 为总物理步数，至少 2，默认 120；时间步长见 `SceneConfig`。前半程给 plug 一个世界坐标系横向测试速度，确认它确实可运动；中点重置其完整位姿和速度，后半程核对复位状态并持续检查 socket 固定及状态有限。该速度仅用于接入检查，不是插入策略。脚本在 `finally` 中释放仿真上下文、关闭 stage 和应用；进程异常或外层超时不会被转换为成功。
+
+在有显示服务的本机终端可去掉 `--headless` 打开窗口，步数仍有限；本轮实际验证的是 headless 模式。
+
+### 本轮实际检查（2026-12-01）
+
+上述 headless 命令完成 120 步，**进程退出码 0**：
+
+- 两个真实资产及其合并碰撞几何均加载成功，SDF 分辨率读回为 256。
+- 新初态包围盒垂直间隙约 54.6 mm，超过两侧 contact offset 之和。
+- plug 前 60 步横向移动约 5 mm；中点重置后，位姿与速度恢复初态，后续 60 步保持复位状态；socket 始终固定。
+- 每步读取的刚体状态数值均有限；输出 `SCENE_OK` 和 `APP_CLOSED`，正常结束。
+- 接入中修正了合并碰撞节点的覆盖位置，以及退出时保留资产引用导致的 PhysX tensor view 释放问题。最终通过日志无 Error/Fatal/Traceback；仍有无显示服务、MaterialX、CPU powersave、IOMMU 等平台警告。
+
+原始运行日志：`/home/rlc123/.cache/pose_while_inserting/00015-scene.log`，不纳入 Git。此结果只证明单组资产加载、短时步进及重置可用，不代表接触插入或训练已经验证。
+
+## FR3 与 Franka Hand 空载验证
+
+在远程主机执行以下命令。此模式每阶段 120 个物理步，依次完成初态保持、闭合、张开、定姿上移和重置保持，共 600 步。
+
+```bash
+source ~/anaconda3/etc/profile.d/conda.sh
+conda activate pose2insert
+cd ~/pose_while_inserting
+timeout -k 15s 240s python -u scripts/run_00015.py --fr3 --steps 120 --headless
+```
+
+机器人配置位于包内 `fr3.py`。资源由 `ISAAC_NUCLEUS_DIR/Robots/FrankaRobotics/FrankaFR3/fr3.usd` 解析。USD articulation root 为 `/fr3`，在场景中映射到 `/World/FR3`。原有 root_joint 将 fr3_link0 固定于世界。基座世界位置为 (0.65, 0, 0) m，朝向为单位旋转。七个旋转关节 fr3_joint1–7 的初始角依次为 (0, −0.6, 0, −2, 0, 1.6, 0.7) rad。正常重力下采用隐式位置驱动（刚度 1200、阻尼 80）和 PhysX 手臂重力补偿。
+
+模型自带的 Franka Hand 通过固定关节连接到 fr3_link8。左右指均为移动关节。主动 fr3_finger_joint1 的刚度为 6000、阻尼为 80，右指 fr3_finger_joint2 沿用资产的 mimic，referenceJoint 指向左指，gearing 为 −1，从指独立驱动刚度和阻尼为零。初始每指位移为 30 mm。
+
+末端 link 为 fr3_hand，TCP 直接读取固定子刚体 fr3_hand_tcp 的 link pose。hand → TCP 平移为 (0, 0, 0.1034) m、旋转为 (1, 0, 0, 0)。使用 Isaac Lab 阻尼最小二乘微分 IK，将 TCP 沿世界 +Z 移动 15 mm 并保持方向。位置和雅可比均使用世界坐标轴。双 XENSE 的任务 TCP 待机械集成后确定。
+
+实测双指闭合到各 5.000 mm，随后张开到各 35.000 mm。初态机器人与两个工件沿世界 X 的保守间距至少 244.7 mm。本次 TCP 世界位姿如下，位置单位为米，四元数顺序为 wxyz。
+
+| 时刻 | 位置 | 四元数 | 距目标的位置 / 角度误差 |
+| --- | --- | --- | --- |
+| 目标 | (1.0320991, 0.00000024, 0.6132330) | (0.0042615, 0.9940972, 0.0424731, 0.0997424) | — |
+| 运动前 | (1.0320991, 0.00000024, 0.5982330) | (0.0042615, 0.9940972, 0.0424731, 0.0997424) | 15.000 mm / 1.26e−7 rad |
+| 运动后 | (1.0321187, 0.00000020, 0.6131905) | (0.0042609, 0.9940990, 0.0424729, 0.0997249) | 0.0468 mm / 3.51e−5 rad |
+
+重置时写回全部关节位置、速度和驱动目标，清零附加力矩目标，恢复 IK 的 TCP 目标，并调用现有 plug 重置函数。保持阶段重新逐步计算重力补偿。实测初态保持和重置保持阶段手臂最大角偏差均小于 2e−10 rad，手指位移偏差为零。重置状态、驱动目标、IK 目标和保持结束时速度检查均通过。程序输出 `FR3_OK`、`APP_CLOSED`，退出码 0。PhysX 对原资产 fr3_link8 和 fr3_hand_tcp 的惯量采用小球近似，此次结果仅覆盖空载运动学与保持。原始输出位于本机缓存 `~/.cache/pose_while_inserting/fr3-run.log`。
+
+## 双侧 XENSE G1-WS 机械接入进度
+
+项目方案选用双侧 G1-WS。两侧实物的完整型号、版本和装配关系待核实。项目内此前没有对应 CAD。官方 WS 壳体和 G1-WS 系列 Franka Panda 转接件的原始 STEP 与米制 USD 保存在 `assets/xense/g1_ws/`。[XENSE 传感器 CAD 与尺寸图](https://docs.xenserobotics.com/en/docs/latest/hardware/sensor-models/) · [XENSE 转接件 CAD](https://docs.xenserobotics.com/en/docs/latest/hardware/adapters/)
+
+| 原始 CAD | 导入 USD | 沿 CAD X、Y、Z 的包围盒尺寸（mm） |
+| --- | --- | --- |
+| `ws-sensor-model.stp` | `ws-sensor-model.usdc` | 52.800 × 22.015 × 27.000 |
+| `g1-ws-franka-panda.stp` | `g1-ws-franka-panda.usdc` | 18.300 × 17.900 × 27.000 |
+
+USD 为 Z-up，保留零件 CAD 轴向，顶点由 mm 转为 m。传感器保留两个 STEP 实体，转接件为一个实体。外接触平面属于传感器主体网格。USD 中的 `NominalContact` 是该平面的机械参考系，原点取外平面包围框中心，在传感器 CAD 系为 (28.777, 22.0147, 0) mm。局部 +X 沿 CAD +X，+Y 沿 CAD −Z，+Z 为朝外法向，沿 CAD +Y。此坐标描述未受压的物理表面，有效感测区域的边界尚未确认。
+
+### FR3 双侧 WS 名义装配与空载验证
+
+`--xense` 采用 A 方案。每个运动夹指引用同一份 `candidate-fit.usda`，传感器与转接件孔轴对齐、上表面齐平，保留 CAD 中约 0.115 mm 的台阶间隙。CAD +X 指向 Hand +Z，左、右侧 CAD +Y 分别指向 Hand −Y、+Y。转接件原点在对应夹指系分别为 (0, +21.914701813, 25) 和 (0, −21.914701813, 25) mm。双 M4 孔的中心连线沿 Hand X，间距 12 mm，转接件贴厚 6 mm 的滑块内侧。[Franka Hand 接口图 5.5](https://download.franka.de/documents/Product%20Manual%20Franka%20Hand_R50010_1.1_EN.pdf#page=13)
+
+场景保留原有手指刚体和 mimic。`fr3-slider.usdc` 从 FR3 原左指视觉网格中裁出导座与名义滑块外形，右侧通过旋转复用。安装模式停用整指视觉及覆盖旧指部的三个碰撞盒，仅保留原导座盒。WS、转接件和 NominalContact 以几何或坐标节点接入。有重力夹持模式的负载、碰撞和固定参考坐标见下一节。
+
+每指关节位移 qL、qR 都以向外为正。`xense.py` 将 PhysX 夹指实时位姿与 USD 子坐标逐级组合，输出接触面在原生 `fr3_hand_tcp` 系的位置、wxyz 四元数和 +Z 外法向。将两原点之差投影到左侧外法向取得有符号间距，再用 `g0_sim + qL + qR` 独立核对。g0_sim 来自装配变换，本次为 −0.200000 mm（显示舍入）。左、右外法向分别沿 TCP −Y、+Y，对称开合时中点约为 (0, 0, 9.277) mm。
+
+| 实际保持状态 | 每指读数（mm） | 左 / 右接触原点的 TCP Y（mm） | 面间距（mm） |
+| --- | ---: | ---: | ---: |
+| 初始张开 | 10.0000 | +9.9000 / −9.9000 | 19.8000 |
+| 收拢 | 5.0001 | +4.9001 / −4.9001 | 9.8001 |
+| 重新张开 | 9.9999 | +9.8999 / −9.8999 | 19.7998 |
+| 从收拢位重置并保持 | 10.0000 | +9.9000 / −9.9000 | 19.8000 |
+
+本轮命令区间为每指 5–10 mm。两个检查位的左右组件网格沿开合轴分离，组件与手掌视觉网格的间隙保守下界均为 1 mm。重置恢复了关节位置、速度、驱动目标与接触坐标。此前一次进程在输出 APP_CLOSED 后段错误，调试运行未复现，最终独立 headless 运行输出 XENSE_OK 和 APP_CLOSED，进程退出码 0。原始运行输出位于 `~/.cache/pose_while_inserting/xense-fr3.log`。
+
+在 192.168.0.106 上执行下列命令。本机保存有官方 5.1 资产及其引用层的缓存，供云端连接超时时使用。每个保持段 60 个物理步，图形桌面查看时去掉 `--headless`，可增大 `--steps` 延长观察时间。
+
+```bash
+source ~/anaconda3/etc/profile.d/conda.sh
+conda activate pose2insert
+cd ~/pose_while_inserting
+python -X faulthandler -u scripts/run_00015.py --xense --steps 60 --headless \
+  --kit_args="--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+```
+
+## 双侧 WS 对 00015 的有重力夹持
+
+在远程主机运行以下命令。每步 1/240 s，`--steps 240` 指定提升过程为 1 s。图形桌面查看时去掉 `--headless`。
+
+```bash
+source ~/anaconda3/etc/profile.d/conda.sh
+conda activate pose2insert
+cd ~/pose_while_inserting
+python -X faulthandler -u scripts/run_00015.py --grasp --headless --steps 240 \
+  --kit_args="--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+```
+
+抓持部位为 plug 局部 z = 39.5 mm 的宽头双平面，此处横向宽 10.246 mm。预抓持将这两个面置于左右接触片之间，细长插入段朝外。每指预开 5.273 mm、闭合目标 4.473 mm，闭合指令以 12 mm/s 递进。左指使用隐式驱动，刚度 8000 N/m、阻尼 45 N·s/m，`effort_limit_sim` 为 8 N，速度上限 60 mm/s。右指沿用 mimic。位置写入仅发生于初始化和重置。
+
+刚性接触片取 CAD 平面内的 24 × 14 × 2 mm 区域，外表面为 NominalContact 的 z = 0。壳体凸包截至壳体顶面，附片、支架和滑块使用凸包。接触片与其支撑几何使用既有静、动摩擦系数 0.75，恢复系数 0，contact offset 为 0.25 mm。官方 plug 沿用分辨率 256 的 SDF。加载实测 plug 质量 0.019 kg、重力 (0, 0, −9.81) m/s²，PhysX 惯量矩阵对角约 (3.4250e−6, 3.4250e−6, 1.5734e−7) kg·m²。
+
+本模式按每个运动夹指统一写入质量、质心和合成惯量。传感器按 CAD 实体 16.3054 cm³ 与等效密度 1.2 g/cm³ 估算为 19.57 g；支架按 CAD 实体 4.0079 cm³ 与铝材密度 2.7 g/cm³ 估算为 10.82 g；导座与滑块按两个名义铝块估算为 10.55 g。每侧加载读回 40.934 g。转动惯量由各零件体积惯量和平行轴定理合成，接触片已计入传感器总量。这些是仿真估值。原空载资产的 fr3_link8、fr3_hand_tcp 实际各回退为 1 kg，抓持模式将两者改为对应父 link 下的固定 Xform，link7 直接固定连接手体。原 TCP 偏移保留，IK 从手体雅可比换算至 TCP。
+
+无外部支撑的单次运行结果如下。相对漂移均从闭合建立预载后的保持起点计算，力为左右夹指与 plug 各自配对的法向力均值。
+
+| 阶段 | TCP / plug 世界 Z 累计升高（mm） | 左 / 右法向力（N） | 相对 TCP 最大平移 / 转角 |
+| --- | ---: | ---: | ---: |
+| 保持 1.5 s | 0.000 / 约 0.000 | 2.995 / 2.998 | 0.00067 mm / 0.00127° |
+| 平滑上移 1 s | 9.755 / 9.763 | 2.995 / 2.998 | 0.01015 mm / 0.00206° |
+| 再保持 0.4 s | 9.919 / 9.923 | 2.995 / 2.998 | 0.00798 mm / 0.00136° |
+
+保持时左、右关节读数约 5.2221 / 5.2226 mm，接触面间距 10.2447 mm。计入切向力后，两指受到的平均世界 Z 向力分别为 −0.07494、−0.11145 N，对应 plug 向上受力约 0.18639 N。逐步转换受载接触点到各自 NominalContact 系，两个刚体配对的受载点均在刚性接触片内，距外平面小于 0.003 mm。张开后约 0.18 s 内下落 132.91 mm，末速度 −1.594 m/s，两侧配对力归零。重置恢复 plug 初态、关节状态和驱动目标，输出 GRASP_OK、APP_CLOSED，进程退出码 0。原始日志为 `~/.cache/pose_while_inserting/grasp-00015.log`。
+
+## 00015 确定初态的对齐插入
+
+在远程主机的 `pose2insert` 环境和项目根目录运行。图形桌面去掉 `--headless` 可查看实际物理步进。
+
+```bash
+python -X faulthandler -u scripts/run_00015.py --insert --headless \
+  --kit_args="--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+```
+
+目标为 plug 与 socket 的原点、朝向重合。原宽头居中夹持会使 WS 壳体与 socket 网格相交。插入模式将相同的宽头截面在现有接触片上向指尖移 7 mm。重新截取 plug 局部 z = 39.5 mm，双平面宽仍为 10.246 mm。以稳定抓持的实际变换将组件放到装配目标，壳体、接触片、转接件、Hand 碰撞体与 socket 顶面分别有至少约 4.04、9.57、50.32、68.32 mm 的轴向净空。FR3 原资产关节限位内可解出目标 TCP 的 IK。
+
+socket 固定在世界位置 (1.041, −0.003, 0.504) m，四元数 wxyz 约 (0.994097, −0.004262, −0.099742, 0.042473)。保持抓持 1.5 s 后，用实测 `T_TCP_plug` 求 `T_W_TCP_target = T_W_socket × T_socket_plug_target × inverse(T_TCP_plug)`。预插入沿 socket 局部 +Z 留出 30 mm 原点偏移，初始对齐后尖端在 socket 顶面上方约 4.6 mm。沿局部 −Z 以最多 5 mm/s 推进，步长 1/240 s，到位再保持 0.5 s。夹力、摩擦、碰撞、重力与 --grasp 一致。闭合后至重置前，plug 完全由接触带动。
+
+机械臂各关节力矩上限读回为 (87, 87, 87, 87, 12, 12, 12) N·m，主动指上限 8 N。每步给 IK 的 TCP 目标相对实测 TCP 最多超前 0.8 mm、0.5°。监测 plug–socket 法向矢量和、摩擦矢量和及两者合力。合力超过 4 N、各点法向载荷绝对值之和超过 6 N、手部与 socket 载荷超过 0.02 N、相对夹持漂移超过 0.6 mm 或 2°，均停止推进并重置。若轴向跟踪落后至少 0.4 mm，连续 0.45 s 未前进 0.1 mm，也触发停止。通过条件包括保持末段至少连续 0.1 s 实际轴向误差小于 0.20 mm、横向误差小于 0.15 mm、姿态误差小于 0.25°，且两侧仍夹持。
+
+稳定抓持时左、右指与 plug 的平均法向力分别为 2.995、2.998 N；采用同一个 plug 接触视图读取的左指参照配对为 2.995 N。实测 TCP 到 plug 平移为 (−0.2562, −0.0007, 56.2702) mm，四元数 wxyz 约 (0.00000018, 0.99999744, −0.00000139, 0.00224286)。下表使用实际 plug 状态，轴向残差以 socket 的 +Z 为正。
+
+| 时刻 | 轴向残差（mm） | 横向偏差（mm） | 姿态误差（°） |
+| --- | ---: | ---: | ---: |
+| 预插入对齐后 | +30.06190 | 0.02286 | 0.00232 |
+| 1440 步推进后 | +0.33298 | 0.01272 | 0.00498 |
+| 再保持 120 步后 | −0.00149 | 0.01274 | 0.00891 |
+
+推进及保持时，plug–socket 法向项、摩擦项、两者矢量合力和轴向合力的峰值均为 0 N。左右夹指组件（含壳体和转接件）及 Hand 对 socket 的配对载荷也均为 0 N。此次为对齐间隙插入，记录未显示底部压紧。相对稳定抓持基准，plug 对 TCP 的最终平移与旋转变化为 0.00086 mm、0.00052°，全程峰值为 0.01561 mm、0.00697°。最终持续满足装配位姿阈值 0.471 s，双侧仍夹持，终止原因为 assembled。机器人、驱动目标与 plug 初态重置检查通过，进程退出码 0。原始日志：`~/.cache/pose_while_inserting/insert-00015.log`。
+
+### 孔口偏置轻触与退离
+
+在上面的运行命令中把 `--insert` 改为 `--touch`。保留指尖方向 7 mm 的抓持位置。在 socket 上方沿局部 +X 偏置 5.10 mm，再以 1 mm/s 沿局部 −Z 下探。逐步读取 plug–socket 配对各有效接触点法向载荷的绝对值之和。首个达到 0.5 N 的物理步即取消下探，从该步的实测 TCP 沿局部 +Z 退离。实测 plug 原点高于 29.5 mm（孔沿高 25.384 mm）且配对法向载荷与合力归零后横向回中。原有异常停止条件继续生效。
+
+## 双侧 WS 局部深度观测
+
+在已激活的 `pose2insert` 中，从项目根目录运行：
+
+```bash
+python -u scripts/run_00015.py --observe --steps 120 --headless --enable_cameras \
+  --kit_args="--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+```
+
+两台相机是左右运动夹指 `WS/Sensor/NominalContact` 的子节点，共用 TacSL 的 TiledCamera 渲染和无接触参考接口。图像列向右为接触系 +X（向指尖），行向下为 +Y，光轴为 +Z（朝夹持区域）。夹持截面沿用向指尖偏移 7 mm 的配置。碰撞仍用原有刚性片和壳体。观测模式仅在场景中的壳体视觉网格开窗，并隐藏专用碰撞几何的可视表示。
+
+名义针孔在接触面后 15 mm；在接触面取 24 × 14 mm 的视野，与既有刚性片的矩形大小一致。图像为 144 × 84 像素（该平面约 0.167 mm/px）。在接触面前 0.5 mm 放置仅参与成像的平面，使空视野有可测参考深度。视野、投影、分辨率及光学参考平面均为仿真假设。该构造能观测物体进入这层空间，包括未与刚性片接触的部分。
+
+`PairedObservation.sample` 返回同一物理步的 CPU 数据。缓存 `~/.cache/pose_while_inserting/ws-depth/` 含三个同结构的 NPZ（`no_contact`、`stable`、`released`）及左右并排的 `preview.png`。
+
+| 字段 | 形状、单位与含义 |
+| --- | --- |
+| `physics_step`, `sides` | 标量步号，侧序固定为 `[left, right]` |
+| `depth_m`, `reference_m` | float32，形状 (2, 84, 144)，分别为当前与无接触时沿相机光轴的表面深度，米 |
+| `depth_delta_m`, `height_m` | 同形状，米。前者是参考减当前；后者取 max(深度差 − 0.0005 m, 0)，表示侵入名义刚性片表面的几何高度近似 |
+| `valid` | 同形状布尔值；两帧均有有限正深度时有效。保留相机原始读数，无效处的差值及高度记为 NaN |
+| `joint_position_m`, `joint_opening_m`, `contact_gap_m` | 左右实际关节位移 (2,)，两指关节位移之和（标量），右接触面中心沿左接触面法向的实测间距（标量），均为米 |
+
+本机短运行中每侧 12,096 个像素全部有效。无接触参考约为 15.500 mm；稳定夹持时两侧深度差超过 0.25 mm 的区域各有 1,451 像素，中心在图像中心向指尖约 7.2 mm 处。释放后各像素深度与各自参考相差小于 0.00002 mm。
+
+PhysX 左右指与 plug 的配对力、三维接触点和物体真值仅用于抓持诊断。此版本的原生 TacSL 在初始化相机时会同时启动 GelSight 渲染器，项目用深度子类保留其相机与采集流程，关闭独立力场。在已检查的 WS CAD、项目缓存及 Lab 传感器配置中，缺少配套 WS 无接触背景 `bg.jpg`、包含三通道斜率响应系数的 `polycalib.npz` 以及对应的光学像素尺度。刚性基线 `--observe` 输出深度和刚性几何高度近似，未提供 WS RGB 或实测凝胶形变。
+
+## 名义胶面与 GelSight 光学外观代理
+
+在上述深度命令中将 `--observe` 换为 `--observe-rgb`，保留 `--enable_cameras`。新模式使用相同的 A 安装、7 mm 指尖偏置和抓持动作，输出位于 `~/.cache/pose_while_inserting/ws-rgb/`。三个 NPZ 与 `preview.png` 对应无接触、稳定夹持、释放后；原刚性样本位于同级 `ws-depth/`。
+
+只有两块 2 mm 厚的接触片绑定 PhysX 柔顺接触材料。名义法向弹簧刚度为 4,000 N/m，阻尼为 5 N·s/m，沿用静、动摩擦系数 0.75。选值参考单个接触点承载 0.6 N 时约 0.15 mm 的静态压入；整指配对载荷包含多个接触点。用于渲染的 `height_m = max(reference_m − depth_m − 0.0005, 0)` 表示相对未受压名义面的几何压入，未乘增益。深度差超过 0.25 mm 的区域仅用于几何定位。局部柔顺由接触求解器近似，未标定 WS 胶体的材料响应。
+
+RGB 使用 Isaac Lab v2.3.2 的 `GelsightRender` 和 `GELSIGHT_R15_CFG`。在相机与光学图像中心对齐的名义映射中，R1.5 列向右对应 WS −Y，行向下对应 WS +X。将高度场按米制位置映射到 R1.5 原始 240 × 320 栅格（宽 × 高，0.0877 mm/px），在原始背景和空间多项式坐标上渲染；WS 视野外取零压入。再将 RGB 采回 WS 的 144 × 84 网格。两侧共享同一套 R1.5 标定，WS 标定仍缺失。官方配套文件已缓存于夹爪演示所用的离线资产根目录下 `Isaac/IsaacLab/TacSL/gelsight_r15_data/`。[R1.5 背景](https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/5.1/Isaac/IsaacLab/TacSL/gelsight_r15_data/bg.jpg) · [R1.5 光学系数](https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/5.1/Isaac/IsaacLab/TacSL/gelsight_r15_data/polycalib.npz)
+
+`sample()` 增加 `rgb`，形状 (2, 84, 144, 3)，左右顺序，通道 RGB，uint8 [0,255]。深度和开度字段沿用上表。保存的帧另含诊断字段 `diag_pair_normal_N`（左右指与 plug 的配对法向力矢量模，N）与 `diag_plug_in_tcp_xyz_wxyz`（plug 相对 TCP 的位置，米，和 wxyz 四元数）。独立 TacSL 力场分支关闭。
+
+一次运行在步 3、396、655 采样。稳定帧左右配对法向载荷 2.567 / 2.570 N，最大压入 0.1097 / 0.1177 mm，相对无接触帧的 RGB 单通道最大变化 67 / 72 级。持物上移时 plug 相对 TCP 最大平移变化 0.00953 mm、转角变化 0.00226°。释放后 plug 下落 132.57 mm，两侧载荷和高度归零，RGB 与各自无接触帧逐像素相同。
+
+## 00015 候选位姿的前向接触渲染
+
+激活 `pose2insert` 后在项目根目录运行。入口默认读取上节的 `ws-rgb/stable.npz`，比较图写入 `~/.cache/pose_while_inserting/ws-candidates/comparison.png`。可用 `--sample`、`--output` 指定路径。Kit 仅提供本机 USD、Warp 和光学资源接口，全程使用缓存帧，无物理步进。
+
+```bash
+python -u scripts/compare_00015.py --headless \
+  --kit_args="--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+```
+
+初始化包内 `candidate_00015.CandidateRenderer(device)` 后可复用其 00015 视觉三角网格、夹指运动学、像素射线和 R1.5 适配器。调用 `render(pose, joints, reference_m, valid)`，其中 `pose` 为 plug 原始刚体/CAD 坐标系相对 TCP 的 `[x,y,z,w,i,j,k]`，位置单位 m；`joints=[qL,qR]` 为实际夹指位移（m）。`reference_m` 和布尔掩码 `valid` 来自同一观测，形状均为 (2,84,144)。先从 FR3 关节坐标和 A 安装得到 TCP 下的左右 NominalContact，再计算 `inverse(T_tcp_sensor) @ T_tcp_plug`。在近裁剪平面发射穿过像素中心的射线，命中距离按光轴方向余弦换算为轴向深度。无遮挡使用该像素的无接触参考。
+
+输出依左、右排列。`depth_m`、`depth_delta_m`、`height_m` 为 (2,84,144)，单位 m；无效处为 NaN。`contact` 为同形状布尔值，表示相对未压面侵入超过 10 µm。`rgb` 为 (2,84,144,3) 的 uint8 RGB，使用原 R1.5 光学映射。比较入口从诊断字段构造真值和扰动候选；评分只用固定有效像素上的 RGB 三通道 MAE（0–255 灰阶值），高度 MAE 单独报告。图中差值放大 4 倍用于显示。
+
+稳定帧为第 396 步。真值诊断候选的左右 RGB MAE 为 0.000083、0.000220，高度 MAE 为 0.00115、0.00037 µm；阈值接触区域 IoU 均为 1。TCP 坐标系下沿 X/Y/Z 分别平移 +0.17/+0.05/+0.03 mm 时，双侧 RGB MAE 分别为 0.38784、0.21984、0.06938。保持 plug 原点位置，绕其自身 Z/Y 轴分别旋转 +0.5°/+0.05° 时得分为 0.15686、0.21036。各候选均单独施加一个扰动。这些误差衡量该缓存姿态下两种渲染的一致性。
+
+## 单帧 RGB 局部位姿精化
+
+激活 `pose2insert` 后从项目根目录运行：
+
+```bash
+python -u scripts/run_refine_00015.py --headless \
+  --kit_args="--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+```
+
+包内 `refine_00015.refine_pose(renderer, rgb, joints, reference_m, valid, initial_pose, *, maxfev=600)` 复用传入的候选渲染器。输入按上一节的左右顺序与单位，RGB 为 uint8，位姿为 TCP 下的米制 xyz 与 wxyz。返回已评估候选中 RGB MAE 最低的 `.pose`，以及初始和最佳的图像、评分、实际调用数、求解秒数和 SciPy 终止信息。固定有效像素上合并左右 RGB 通道计算 MAE；诊断真值由运行入口在三次求解结束后单独读取。
+
+名义初值由对称夹指接触面中点、向指尖 7 mm 的放置偏移和 plug 的 39.5 mm 夹持截面计算，得到 TCP 位置 (0,0,55.777) mm，四元数 (0,1,0,0)。以初始 plug 原点为旋转中心，位置更新为 `p0 + Δp_tcp`，朝向更新为 `R0 @ Exp(Δr_plug)`。有界 Powell 的六维变量均在 [−1,1]；平移分别乘 (0.75,0.20,0.75) mm，旋转向量各分量乘 0.6°（用弧度计算）。对置接触面的开合方向取更窄的位置范围。三组初值和边界固定，`xtol=0.001`、`ftol=0.0001`。A 相对名义初值平移 (+0.25,+0.04,−0.20) mm，旋转向量 (+0.15,−0.20,+0.30)°；B 两向量均取反。
+
+同一稳定帧（步 396）上，名义、A、B 的 RGB MAE 分别从 0.99115、0.99084、0.79781 降至 0.06265、0.24104、0.02382。最终平移误差分别为 0.2058、0.3709、0.1227 mm，旋转测地误差分别为 0.3035°、0.5629°、0.1733°，渲染次数为 178、313、513。事后评估显示，A 初值到真值的 TCP Z 位移超过其局部搜索半宽。脚本打印逐组初始与最终误差及耗时，图保存在 `~/.cache/pose_while_inserting/ws-refine/comparison.png`。
+
+## AutoMate 通用 64 点采样
+
+离线入口读取官方 5.1 AutoMate 每组的 `plug.obj`、`socket.obj`（CAD 原点，m）。100 个五位数字 ID 与退出距离来自 `disassembly_dist.json`。沿用 Lab 装配目标（原点、朝向重合）及 Fixture 局部 −Z 插入方向。默认退出上限为各组退出距离加 10 mm 自由行程；横向 5.1 mm、倾斜 2° 为本项目离线筛选范围。输入可通过 `--root`、`--goal x y z w i j k`、`--axis x y z`、`--approach-m`、`--lateral-m`、`--tilt-deg` 替换。资产来自 NVIDIA 的 [AutoMate 任务元数据](https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/5.1/Isaac/IsaacLab/AutoMate/disassembly_dist.json)，每个 ID 的两个 OBJ 与该文件位于同一资产目录下的对应子目录。
+
+激活 `pose2insert` 后，从项目根目录执行。原始 OBJ 和元数据在本机既有离线官方资产缓存。采样无需启动仿真。
+
+```bash
+python scripts/sample_automate_points.py --ids 00015 00081 00271 00471 --preview 00015 00081 00271 00471
+OPENBLAS_NUM_THREADS=1 python scripts/sample_automate_points.py --all
+```
+
+`automate_points.sample_plug_points(plug, fixture, T_F_P_goal, insertion_F, approach_m, lateral_m, tilt_deg)` 接受两份 (顶点, 三角形索引) 与任务输入，返回原始 Plug 系 float32 米制 `query_points_P[64,3]` 和 `axial_bin[64]`。每组仅保存一份 `data/automate/<ID>.npz`。运行时直接加载，数组行号即共享点编号。
+
+- `Sampling` 默认种子 1729。按面积分层抽取 8192 个三角面点，按长度抽取 2048 个棱边点（相邻面夹角 ≥30°，也包括边界和非流形边）。无棱边时只使用表面候选。
+- 在退出比例 0、0.5、1 处各查询对中状态、两个横向轴的四个正负偏移、四个倾斜及四个偏移与倾斜组合，共 39 个静态姿态。倾斜绕 Plug 原点，轴从 Fixture 插入方向构造。保留任何姿态下接近表面或进入实体的候选；近表面阈值为目标姿态下 Plug 两个横向宽度较小者的 3%，限制在 0.15–1 mm。每组直接查询自己的 Fixture 三角网格。非闭合或绕向不一致时仅依据无符号表面距离筛选。
+- 用 `−R_F_P_goal.T @ insertion_F`（单位方向）定义从前导到尾端的轴向次序。在合格候选的有效轴向范围内归一化后分四区，各取 16 点。各区优先覆盖近表面、棱边和前导极值，再对整个三维点集做最远点采样，让相隔的区域竞争覆盖。空区或稀疏区转移配额，优先补给已分配数最少的非耗尽区。跨度 ≤ Plug 包围盒对角线的 1e−5 时合为一区。总候选不足时统一按 4 倍、16 倍加密，再不足则报错。最终按分区、轴向值及 CAD xyz 稳定排序。
+- 已检查 100/100 对，最大点面距离 4.64 nm。97 对四区均为 16 点。00271、00470、00648 的分配分别为 (32,0,0,32)、(18,18,18,10)、(22,21,0,21)。四个代表资产独立重生成的点与编号逐项一致。11 个 Fixture 使用无符号筛选：00103、00117、00138、00192、00301、00345、00417、00444、00471、00615、00726。预览在 `~/.cache/pose_while_inserting/automate-points/preview.png`。
+
+## 00015 固定查询点与 Fixture SDF
+
+按项目 `Phase1_Model_Framework.pdf` 第 6 节、9.5.2 节，辅助损失与 Critic 读取同一份 `data/automate/00015.npz`。每帧只查询一次真实距离。历史手工点序的标签须由完整 Fixture 相对位姿重新计算。包内 `data/00015_geometry.npz` 只保存原有距离网格和元数据。Warp 从原始 socket 视觉 CAD 计算最近三角面距离及绕数符号：实体外（含孔腔）为正，内为负。第一个网格节点在 Fixture 系 (−18,−18,−4) mm，末节点在 (18,18,106) mm，三轴节点间距 0.2 mm。磁盘数组 `sdf_m[z,y,x]` 形状 (551,181,181)，float32，单位 m；元数据原点与间距按 xyz。覆盖对齐装配、5.1 mm 孔沿偏置、30 mm 预插入和原始场景轴向 80 mm 初态的选定点。越界查询显式报错。三线性插值保留坐标梯度；离散网格的零等值面有插值误差。
+
+```python
+from pose_while_inserting.sdf_00015 import FixtureSDF
+
+geo = FixtureSDF().to(T_hat_TCP_P)
+d_gt = geo.true_distances(T_gt_F_P)  # (...,64)，m，停止梯度
+loss, d_hat = geo.pose_loss(T_F_TCP, T_hat_TCP_P, d_gt)
+critic_sdf = geo.critic_input(d_gt)
+```
+
+输入为列向量约定的齐次刚体变换 `(...,4,4)`，平移为 m，支持 batch。预测使用 `T_F_TCP @ T_hat_TCP_P`；`query(xyz_F)` 可直接批量查询 Fixture 点坐标。损失对各点和批次均匀求均值，采用单位转折点 Huber。两个可单独设置的工程默认值为 `s_d=0.001` m（距离残差尺度）和 `ell_C=0.010` m（Critic 的真实距离尺度）。调用与训练只依赖 PyTorch、NumPy 和随包数据，可以直接使用已激活的 `pose2insert`。
+
+在项目根目录复核附带数据并生成点位图：
+
+```bash
+python -u scripts/prepare_sdf_00015.py --headless \
+  --kit_args="--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+```
+
+上述检查从 USD 独立复核已保存的点，用原距离场重新查询装配、轴向 30 mm 预插入和 80 mm 初态的三个 64 维向量。本机三组距离范围分别为 [0.490,4.943]、[5.985,30.403]、[54.707,80.296] mm；匹配位姿损失为零，扰动反传通过六维中心差分。装配位姿下，新点的 SDF 插值相对独立三角面查询最大误差 10.41 µm。`--build` 仅在需要重新烘焙 00015 Fixture 距离场时使用。单件点位图位于 `~/.cache/pose_while_inserting/sdf-00015/query_points.png`。
+
+## 依赖记录与重建
+
+- `environment/conda-explicit.txt`：Linux x86_64 Conda 包快照。
+- `environment/requirements-lock.txt`：实际环境全部 pip 包版本，以及本机 editable 源码路径。
+- `environment/constraints.txt`：Lab 版本与兼容性约束。
+- `environment/build-constraints.txt`：旧依赖构建兼容性约束。
+
+这些记录绑定本机路径和上述 Lab commit。Conda explicit 不包含 pip 安装的全部依赖，须与 pip 记录配合使用；恢复 pip 记录中的可编辑路径前，必须先保证现有 Lab 源码仍是上述固定版本。不要在已存在的同名环境上盲目重建。
+
+需要安装或补齐官方依赖时，在已激活的 `pose2insert` 中使用：
+
+```bash
+cd /home/rlc123/IsaacLab
+PYTHONPATH= \
+PIP_CONSTRAINT=/home/rlc123/pose_while_inserting/environment/constraints.txt \
+PIP_BUILD_CONSTRAINT=/home/rlc123/pose_while_inserting/environment/build-constraints.txt \
+./isaaclab.sh --install none
+```
+
+若未来重建已移除的环境，先在 Lab 根目录执行 `./isaaclab.sh --conda pose2insert`，激活新环境，安装上述官方依赖，复制两个附加 hook 到对应目录，再重新激活。也可在恢复 Conda 包后按完整 pip 快照安装：
+
+```bash
+PYTHONPATH= \
+PIP_BUILD_CONSTRAINT=/home/rlc123/pose_while_inserting/environment/build-constraints.txt \
+python -m pip install --extra-index-url https://download.pytorch.org/whl/cu128 \
+-r /home/rlc123/pose_while_inserting/environment/requirements-lock.txt
+```
+
+重建后必须重新执行环境检查和空应用检查。环境本体、缓存、运行日志不纳入 Git。
+
+## 双侧接触 mask 与候选匹配
+
+在项目根目录、已激活的 `pose2insert` 环境运行。已有缓存和冻结权重时，只需最后一条命令。
+
+```bash
+asset_arg="--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+for clip in calibration holdout; do
+  python scripts/run_00015.py --mask-clip "$clip" --steps 120 --headless --enable_cameras --kit_args="$asset_arg" || break
+done
+python scripts/diagnose_masks.py --fit
+python scripts/diagnose_masks.py --headless --kit_args="$asset_arg"
+```
+
+`--fit` 使用标定片段和已有 `ws-rgb/no_contact.npz` 的固定 RGB 参考，重建包内 `data/r15_mask_weights.npy`。两次抓持都沿用原驱动及胶面参数；标定与独立检查的向指尖偏移分别为 7 和 3 mm。采样模式将固定 socket 放在世界 (1.043, 0, 0.482) m，结束释放时仍在 00015 SDF 有效域内。每段 18 帧，保留无接触、闭合、稳定及释放过程。缓存目录 `~/.cache/pose_while_inserting/ws-mask/` 包含两条 NPZ 和 `comparison.png`。
+
+- **观测。** `RGBSupport().extract(rgb, reference_rgb, valid, available)` 返回左右完整图像的布尔 mask。输入 RGB 为 uint8，顺序 [left,right]，形状 (2,84,144,3)。R1.5 代理主要对表面斜率敏感。提取器对有符号参考差的各颜色通道进行二维泊松积分，用 18 个光学特征和一个偏置做逐像素逻辑分类。系数由标定片段的近边界、内部和背景像素拟合，推理时固定。保留原像素坐标、洞和分离区域。监督阈值统一为扣除测量偏置后的 `height_m > 10 µm`。阈值附近的浅接触存在光学歧义。
+- **候选。** `CandidateRenderer.render_contact(pose, joints, reference_m, valid)` 返回 `contact, candidate_valid, reason`。每个候选使用同帧的实测两指位移，按像素中心从针孔投射到 CAD。针孔落入 plug、压入超过相机可观测的 0.5 mm 或数值异常都会使候选无效。这是局部成像几何检查。原 RGB 渲染入口仍使用既有近裁剪设置。
+- **比较。** `compare_masks(observed, predicted, valid, available, candidate_valid)` 接受单个或 K 个候选。返回 float32 的 `channels`，形状 (2,3,84,144) 或 (K,2,3,84,144)，通道依次为观测、预测和有符号的观测减预测。无效像素填零。还返回逐侧 `dice, boundary_px, boundary_norm`，有效侧等权求和的 `cost = Σ(1 − Dice + boundary_norm)`，以及 `available, contact_evidence, candidate_valid`。边界包括孔洞，由四邻域腐蚀提取；两个方向的最近边界平均距离各占一半，除以图像对角线 hypot(84,144)。一侧恰有一张空 mask 时该侧代价 2；双方均为空时为 0，且该侧没有接触定位证据。缺测侧指标为 NaN。双侧缺测或非法候选的总代价为 +∞。
+- **同步标签。** 每条片段保存 `physics_step, phase, sides, rgb, valid, available, reference_m, joint_position_m, contact_gap_m`。独立字段 `label_mask, label_T_F_TCP, label_T_TCP_P, label_sdf_m` 用于监督及评估。每帧调用一次 `FixtureSDF.true_distances(T_F_TCP @ T_TCP_P)`，输出依包内共享顺序排列的 64 个米制距离。旧 RGB 缓存仅用于图像检查。
+- **留出结果。** 11 个有接触的采样时刻逐侧平均，左/右 Dice 0.9764/0.9823，IoU 0.9565/0.9657，对称边界误差 0.425/0.340 px。最后一帧浅接触误差最大，左侧 2.483 px。稳定时日志真值候选的双侧代价 0.04867，TCP Z +0.03 mm 为 0.04506；这条观测不足以唯一分辨两者。完整逐帧及逐候选数值由诊断入口输出。
+
+## 固定 in-hand 位姿库与 Top-8 检索
+
+项目根目录、`pose2insert` 环境下运行。库已随包保存，通常只需运行第二条 Python 命令。
+
+```bash
+asset_arg="--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+python scripts/retrieve_00015.py --build --headless --kit_args="$asset_arg"
+python scripts/retrieve_00015.py --headless --kit_args="$asset_arg"
+```
+
+- **库。** `data/inhand_00015.npz` 的 `poses[N_lib,7]` 按固定行号保存 `T_TCP_P`，依次为原始 Plug CAD 原点在 TCP 中的 xyz（m）和 wxyz。以已配置的抓持点 (0,0,39.5) mm 为转动中心，先在 plug 系右乘旋转增量，再将该抓持点在 TCP 系平移。相对名义抓持点的 xyz 范围分别为 ±3、±0.2、[−15,+1] mm；最后一维对应沿接触片相对中心 ±8 mm。允许的 plug 局部旋转向量分量范围分别为 ±4、±4、±6°。这是面向同一宽头夹持方式的工程范围：保留 24×14 mm 接触片内的位置变化，并允许宽头边缘因小角度转动产生亚毫米级法向位移。最终 CAD 原点 TCP 坐标的轴向包围范围为 x [−5.66,+5.59]、y [−2.95,+2.96]、z [40.70,56.78] mm。
+- **构建。** `inhand_library.build_library` 由 CAD renderer、名义 pose、CAD 抓持点、范围、探测开度和参考深度驱动。1 个名义位姿，加 25 个轴向位置 × 3 个横向位置的平行放置；另取 2048 个全范围扰动与 512 个近对齐扰动（横向 x/y 和旋转范围乘 0.2，轴向全范围），采用 scrambled Sobol，种子分别为 19、20。四个离线探测开度按夹指运动学与宽头 10.246 mm 算得，每指约 5.103、5.223、5.423、4.923 mm。在任一开度满足双侧均有超过 10 µm 的支撑像素，且通过已有针孔及 0.5 mm 压入限制即入库。2636 个提案得到 **2528 个几何可行位姿**，逐姿态的动力学抓持稳定性仍未验证。39 个 Plug–Fixture 探测姿态和 64 个 SDF 点分别属于此前的两项几何计算。
+- **检索。** `retrieve_top8(renderer, poses, observed, joints, reference_m, valid, available)` 对每行使用同一对实测关节位移重新投射 CAD，复用既有双侧 Dice 和归一化边界代价。代价升序，同分按固定行号；与已选 pose 的原点距离 ≤0.4 mm 且旋转测地角 ≤1° 时抑制。四元数正负等价，未折叠 CAD 对称性。返回实际长度 K≤8 的 `index, pose, cost, dice, boundary_px, boundary_norm, candidate_valid, candidate_mask` 及 float32 `channels[K,2,3,84,144]`。另返回 `count, geometry_valid_count, rankable_count, available, contact_evidence` 及全库 `library_cost`。两侧有效空图可产生零代价，定位证据为假；双侧缺图返回 K=0。
+- **留出检查。** 在冻结库后读取独立片段。检索结束才用真值按 `hypot(原点距离_mm, 39.5 × 测地角_rad)` 选择最近行。稳定帧全库最近、Top-8 最近和首名的成对误差（mm/°）分别为 0.295/0.319、0.256/0.497、0.256/0.497；释放前浅接触帧分别为 0.299/0.319、0.451/0.358、0.514/0.358。浅接触时全库最近行的原始评分排名为 1310。RTX 4090 D 上三个有接触代表帧的全库检索实测 7.21–10.18 s/帧，不含启动和观测 mask 提取。诊断输出逐候选分项、固定 ID 与成对误差，并将并排图写入 `~/.cache/pose_while_inserting/ws-library/top8.png`。
+
+## 真实 reset 首帧感知训练
+
+在项目根目录、`pose2insert` 环境下运行。已有样本和权重时可直接运行最后一条。前两条重新采集与准备固定检索，第三条会写入新的模型权重。
+
+```bash
+asset_arg="--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+python scripts/run_00015.py --reset-frames --headless --enable_cameras --kit_args="$asset_arg"
+python scripts/first_pose.py prepare  --headless --kit_args="$asset_arg"
+python scripts/first_pose.py train    --headless --kit_args="$asset_arg"
+python scripts/first_pose.py evaluate --headless --kit_args="$asset_arg"
+```
+
+- **样本。** 16 次独立物理 reset，各自重新放置、闭合并保持 1.5 s，通过已有双侧载荷、接触位置与相对漂移检查后开始感知 episode。准备阶段先验使用种子 41，抓持点在 TCP 的 x 偏移 ±1.3 mm、向指尖偏移 −3 至 +6 mm，绕 plug 局部 y 转动 ±2°。按预设 episode 0–11 训练、12–15 留出。每行一个真实首帧，物理步号、reset 与 30 位历史标记随行保存；只有最后一位有效，上一策略动作是 reset 零值。原始 RGB 为 uint8 [left,right]；低维输入为七轴关节角、Fixture 系 TCP xyz/wxyz、`opening_m=joint_opening_m=qL+qR` 和上一归一化动作。另存 qL/qR、面间距、有效像素、参考深度与独立的真值 pose、T_F_TCP、64 维 SDF。缓存文件为 `~/.cache/pose_while_inserting/first-pose/frames.npz`。
+- **模型。** `first_frame_pose.Config` 保存网络尺度和训练参数。宽向拼接的 RGB 除以 255；关节角除以 π，Fixture 系平移除以 0.1 m，开度除以 0.01 m。低维 MLP 取 SiLU，末层 LayerNorm。两条独立 CNN 均取 GN8，每侧 11×18 个空间位置，加固定二维正弦余弦位置编码与可学习侧别编码。Encoder 用一层帧内 self-attention、两层历史 cross-attention、可学习 lag 与本体模态编码。各注意力块均为 128 维、4 头、Pre-LN、SiLU FFN 256、dropout 0。输入支持完整 30 帧，丢弃最近 reset 之前及无效位置；当前 M 为 [B,397,128]，末位本体 token 为 z。完整窗口形状检查得到 11910 个 K/V，reset 时只读取 397 个。本轮物理训练数据只覆盖单帧。
+- **细化。** 候选平移以 TCP (0,0,50) mm 为中心，按 (6,3,10) mm 缩放；Rot6D 按旋转矩阵前两列依次拼接。每一轮共享 Decoder 用完整 M，执行两块 cross-attention → self-attention → FFN。线性六维头给出 TCP 系增量，位置独立相加，旋转用 Exp 左乘。训练集 Top-8 初始误差中位数 0.901 mm / 1.323°，90 分位 1.736 mm / 2.403°；残差尺度取 1 mm / 1°。每次参数更新取一条训练 episode，两枚局部范围内的检索候选（≤2.5 mm、≤3°），再取两枚有合法双侧支撑的真值扰动（TCP 平移分量 ±0.75/0.08/0.75 mm，旋转分量 ±0.8°）。只缓存固定帧的观测 mask 与初始检索。每次训练前向重算 M，每次 pose 更新后按实测开度重渲染；仅在硬渲染入口 detach。评估对全部 Top-8 执行两轮，以几何有效候选的最终显式代价选择。
+- **训练与结果。** 监督施加于第二轮，平移用按 1 mm 缩放的逐轴 Huber，旋转用 1−(单位四元数内积)²，SDF 用现有 1 mm 距离尺度的均匀 Huber；三项权重 1、2000、0.5。AdamW，学习率 0.0002，weight decay 0.001，梯度范数裁剪 1，种子 71，16 epoch 共 192 步。末轮训练原始三项为 0.13235、0.00009787、0.08379。Encoder / Decoder 参数变化 L2 分别为 1.2605 / 1.6334。四个留出 episode 的全部 32 枚同 ID 候选平均误差由 1.121 mm / 1.718° 变为 1.142 mm / 1.723°；重新评分选出的四个最终结果均值为 1.274 mm / 1.749°。首帧链路和梯度已验证，这批留出结果未显示平均精度改善。模型及配置在同一缓存目录的 `model.pt`，并排图在 `holdout.png`，评估入口输出每个库 ID 的初始、第一轮及第二轮误差。
+
+### 同候选残差诊断
+
+复用上节的环境与 `asset_arg`。结果位于 `~/.cache/pose_while_inserting/first-pose/`。
+
+```bash
+python scripts/first_pose.py evaluate-train --headless --kit_args="$asset_arg"
+python scripts/first_pose.py fit-four --headless --kit_args="$asset_arg"
+```
+
+`evaluate-train` 读取原 `model.pt`，对训练集 96 个固定 Top-8 候选及按原种子重放的第一个 epoch 的 48 个实际训练起点逐轮评估。输出 `train_top8.npz`、`train_epoch1.npz`；每条保留 episode、候选 ID、初始与两轮 pose、合法性和四项指标（mm、°、64 点平均 SDF Huber、加权联合损失）。局部扰动以 episode 内的负编号区分。Top-8 平均误差 1.010 mm / 1.509° → 1.004 / 1.507 → 1.001 / 1.506；重放的训练起点平均误差 0.677 / 0.866 → 0.676 / 0.862 → 0.680 / 0.859。
+
+`fit-four` 从原权重出发，在训练 episode 0–3 各固定两个检索候选、两个合法真值扰动，每步重算 memory、两轮更新与重渲染；沿用原损失和 AdamW 超参数，使用新的优化器状态。每 32 步检查固定候选。若末轮的平移和旋转均值及中位数较候选初值均下降超过 35%，至少 3 个 episode 两项均值改善，且全部更新合法，连续两次满足即停止，上限 512 步。本次在 224 和 256 步达到条件。16 个起点平均 0.870 mm / 0.989°，追加拟合后第一轮 0.455 / 0.634，第二轮 0.222 / 0.394。诊断权重为 `four_diagnostic.pt`，起始和结束记录为 `four_start.npz`、`four_final.npz`。
+
+原留出日志的 A（初始首名）、B（固定 A 的 ID 更新两轮）、C（更新后按原评分换选）已整理到 `holdout_abc.csv`。`evaluate` 也会输出此表。四帧均值 A 1.161 mm / 1.479°，B 1.161 mm / 1.479°，C 1.274 mm / 1.749°；主要恶化来自 episode 12 换选，episode 14 换选降低平移误差但增大角误差。四例拟合的训练和停止判断仅使用训练划分。
+
+### 扩展 reset 的 48/8/8 首帧实验
+
+在同一环境和项目根目录运行。命令沿用上节的 `asset_arg`；已有 `expanded_raw.npz`、`expanded_pool.npz` 或选定权重时可分别跳过对应步骤。
+
+```bash
+python scripts/run_00015.py --reset-frames expanded --headless --enable_cameras --kit_args="$asset_arg"
+python scripts/first_pose.py prepare  --expanded --headless --kit_args="$asset_arg"
+python scripts/first_pose.py train    --expanded --headless --kit_args="$asset_arg"
+python scripts/first_pose.py evaluate --expanded --headless --kit_args="$asset_arg"
+```
+
+训练使用旧 ID 0–11 和新 ID 16–51，验证为 52–59，测试为 60–67，旧诊断 12–15 单独保留。新增 52 次独立 reset 用种子 1481；三个划分共用原有放置范围、同一 TCP 准备姿态和 1.5 s 重力保持检查。每次只保存进入感知 episode 的第一帧、实测状态和同步标签。
+
+`expanded_pose.py` 复用原检索、两轮更新和末轮损失。每帧训练池保留实际 Top-8 中 ≤2.5 mm 且 ≤3° 的候选，另用种子 1482 生成四对 TCP 系反向扰动；每一对均须在实测开度下通过几何检查并有双侧支撑。训练从 `four_diagnostic.pt` 热启动，重建 AdamW；种子 1483 控制打乱，每个周期等次数访问全部训练 episode，每次从该帧独立洗牌的队列连续取至多四枚、不跨队列末尾补样。逐项使用次数保存在 `expanded_usage.npz`。初始观测和候选可复用，每次训练重新计算 memory、各轮位姿、比较输入及更新后的 mask。
+
+热启动和每 100 次更新均用验证集完整实际 Top-8 测量 `D = hypot(原点误差_mm, 39.5 × 测地角_rad)`。第二轮 D 在每个 episode 内平均，再对八个 episode 等权平均，以严格更低的值保存 `expanded_best.pt`；连续五次无改善即停止，最多 2000 步。所有可计算的两轮 pose 都进入 D 统计，即使几何标为无效；检索为空的 episode 的选模 D 记为 +∞。运行时 C 只在有观测证据、几何合法且显式代价有限的候选中选择。新测试集在固定 checkpoint 后才检索和评估。曲线与逐候选/逐 episode 明细位于 `~/.cache/pose_while_inserting/first-pose/expanded_curve.{csv,png}`、`expanded_test_candidates.csv` 和 `expanded_test_abc.csv`。
+
+本次 48 个训练样本稳定后的 Plug CAD 原点在 TCP 系范围（mm）为 x [−2.204,2.042]、y [−0.0289,0.0424]、z [46.940,55.090]。相对名义放置朝向的 plug 局部旋转向量（°）分量分别为 [−0.067,0.036]、[−1.394,2.151]、[−0.093,0.107]。新增 36 个训练状态到旧 12 个状态的最近 D 中位数为 1.077 mm，范围 0.349–2.053 mm。TCP 相对首例最大差异 0.0068 mm / 0.0017°，实测关节总开度 10.2276–10.2317 mm。
+
+池内 359 个检索、384 个局部候选全部参加了监督，各使用 5–6 次。1000 次优化共监督 3875 个候选实例（1877 检索、1998 局部）；48 个 episode 各访问 20–21 次。热启动验证 D 1.5050 mm，第 500 步达到最低 1.2494 mm（平移 0.7879 mm、旋转 1.3698°），第 1000 步触发早停。
+
+在八个新测试 episode 上，先对每帧的八枚候选取均值，再跨帧等权平均。初始 / 第一轮 / 第二轮分别为 1.185 / 1.129 / 1.090 mm，1.933 / 1.872 / 1.798°，D 1.806 / 1.739 / 1.675 mm。三种实际输出 A/B/C 的均值分别为 0.782 mm / 1.421°、0.750 mm / 1.311°、1.316 mm / 2.033°。64 枚候选均合法，八帧都有实际输出；六帧发生换选。第 61 帧固定 ID 2269 更新至 0.405 mm / 1.348°，最终评分选取的 ID 351 为 4.547 mm / 4.717°。同帧候选间减去平均修正后，预测平移修正的 RMS 为 0.209 mm，对应所需 0.831 mm；旋转为 0.074°，对应所需 1.307°（先逐帧计算，再取均值）。同候选的平均误差改善，但候选之间的旋转修正差异仍小，重新评分后最终输出均值变差。
+
+### 冻结 checkpoint 的最终评分复算
+
+在 `pose2insert` 中，从项目根目录运行以下命令。入口读取固定库、`expanded_best.pt`、首帧缓存与既有候选 ID。
+
+```bash
+asset_arg="--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+python scripts/first_pose.py score-path --expanded --headless --kit_args="$asset_arg"
+```
+
+在 `~/.cache/pose_while_inserting/first-pose/` 下，`score_validation_frames.csv` 保存逐帧 A/B/C、理想参照选中结果、同批最小 D、接触证据和位姿去重后的簇间分差。`score_validation_candidates.csv` 按固定库 ID 保存两轮后的 TCP 系位姿（m、wxyz）、左右 Dice、边界距离（px 与归一化值）及总代价。`score_validation.png` 展示验证集 B 到 C 退化最大的换选帧。已知测试样例 61 单独写入 `score_known61_{frames,candidates}.csv`。
+
+8 个验证 reset 的 64 枚初始候选重算代价差为零。两轮后用相同候选评分，RGB mask、真值位姿的理想 CAD mask、事后按 D 选取的平均 D 分别为 0.965、1.192、0.586 mm。reset 缓存未保存独立物理高度。另一个已有物理片段的 3 帧上，真值渲染与物理接触标注的单侧 Dice 为 0.9995–1.0000。验证 55 中，理想轮廓代价更低的 ID 2178 比 ID 66 位姿误差大。已知测试 61 中，RGB 提取区域扩张，左右分项相加后 ID 351 胜出。已有 0.4 mm / 1° 去重尺度只用于检查更新后的竞争位姿。上述诊断未改变在线排序或引入接受阈值。
+
+### 精化后固定候选的 RGB MAE 排名对照
+
+在 `pose2insert` 中，从项目根目录执行。输入为上一节已生成的验证集逐候选最终位姿和逐帧表，以及 `expanded_raw.npz` 中的同步观测。
+
+```bash
+asset_arg="--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+python scripts/first_pose.py score-rgb --expanded --headless --kit_args="$asset_arg"
+```
+
+对验证 52–59 的 64 枚冻结候选，在实测左右开度下渲染 CAD RGB。每侧用固定有效域内所有像素的三通道浮点绝对误差均值，两侧等权，单位为 0–255 尺度的 DN。沿用两轮几何合法性、观测接触证据和初始排序的同分规则。真值 RGB 仅作离线参照。结果位于 `~/.cache/pose_while_inserting/first-pose/`。逐帧的 B/C/R/同批最小 D 及真值左右 MAE 见 `score_rgb_frames.csv`，全部候选见 `score_rgb_candidates.csv`，首个换选帧的左右预测与统一色标差异见 `score_rgb_validation.png`。
+
+在同一批精化位姿上，mask 首名 C 与 RGB 首名 R 的平均 D 分别为 0.965 和 1.382 mm，中位数为 0.818 和 1.294 mm，最大值为 1.785 和 2.173 mm。52、53、55–59 换选后 D 均增加，54 同选。真值位姿逐侧 MAE 范围为 0–0.0811 DN，逐帧双侧均值均低于同帧最佳候选。图像接近程度与有限候选的联合位姿误差顺序存在冲突。项目继续使用原 mask 排名。
+
+### 阶段 B 连续孔沿观测与自预测递推
+
+在项目目录的 `pose2insert` 环境中运行。采集按物理 reset 预分配 episode 0–11 训练、12–15 验证、16–19 测试，放置种子 2801。结果在 `~/.cache/pose_while_inserting/sequence-pose/`。每个 episode 写完后原子保存，重新执行采集会复用已保存序列。
+
+```bash
+asset_arg="--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+python scripts/run_00015.py --sequences --headless --enable_cameras --kit_args="$asset_arg"
+OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 python scripts/first_pose.py sequence-train --updates 200 --headless --kit_args="$asset_arg"
+OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 python scripts/first_pose.py sequence-evaluate --headless --kit_args="$asset_arg"
+```
+
+物理步长 1/240 s，每 5 步读取实测机器人状态及同时刻的左右相机，共 48 Hz。在稳定抓持前预置 fixture，使孔沿位于名义前导端下方，沿用 +5.10 mm 横向偏置。先保持并施加 0.04° 小偏航，沿 F 系 −Z 以 1 mm/s 探触，按实测法向载荷 0.5 N 触发，再沿 +Z 以最多 3 mm/s 退离并保持。采样区间持有同一个绝对 IK 目标，逐物理步监测异常载荷和夹持漂移。预设运动只用 TCP、fixture 和接触触发。旋转和平移命令从实际下发的期望位姿增量得到，分别在 F 系左乘、相加。若退离后保持又发生微小接触，沿 +Z 追加 0.6 mm 退离，逐物理步的异常力停止条件继续生效。归一化使用每周期 0.8 mm 和 0.5°，与 Decoder 残差尺度分开。`previous_action[t]` 驱动从 t−1 到 t 的区间，首帧为零。`desired_tcp_F[t]` 为该区间下发的目标。关节总开度单位 m，`joint_position_m` 保留两指的实测位移。
+
+每个 `episode_XX.npz` 保存 RGB、固定深度参考、逐像素有效性、左右可用性、实测状态、步号、模拟时间和上一动作。标签含物理高度、真实 in-hand pose、同刻 fixture–TCP 变换及共享点集的 64 维 SDF。冻结的观测 mask 和首帧 Top-8 可复用。初始化使用默认 mask 评分选取两轮精化后的候选，后续只把上一帧自身预测的 plug-in-TCP 位姿送入一次 Decoder。部分缺图和不合法更新终止该轨迹并记录剩余失跟时长，有效空 mask 保留。帧内 token 在同一参数版本的同一递推中复用；每次优化重新构建前缀、有效历史和 8 步截断片段。跨帧注意力保留每帧 397 个 token、最多 30 帧。片段涵盖四个运动阶段；若拟定起点之前已失效，训练实际可达的末段。
+
+使用 `expanded_best.pt` 初始化，AdamW 和末轮起始网络的 Pose/SDF 权重沿用已有设置。优化中每个被监督时刻使用 Lp + 2000 LR + 0.5 Lsdf。每 100 次更新验证，按完整 episode 平均 D 选模，每个失效或缺失时刻计入预设 20 mm 代价，另记有效覆盖率。连续五次未改善触发早停。流式测试使用选定权重，各自独立运行 30 步与仅当前帧两条递推。逐时刻有效性和误差见 `{validation,test}_history.csv`，`elapsed_ms` 为离线推理墙钟时间。
+
+本次 20 条轨迹每条 110–130 帧，共 2354 帧（训练 1388、验证 462、测试 504）。每条均触碰并退离，孔沿各点法向载荷绝对值之和的逐轨迹峰值为 1.935–3.970 N，最后一帧均为 0 N。20 条轨迹中，记录的期望 TCP 增量与上一命令相差最多约 0.88 µrad，平移小于 1 nm。传感器图像与 64 维 SDF 标签均来自同一个真实采样步。第 9 条首次采集在保持阶段再接触而停止，按相同放置重新采集。
+
+实际运行 200 次 AdamW 更新，覆盖 1575 个时刻。第 100 次验证 D 为 1.348 mm、覆盖 100%；第 200 次为 5.388 mm、覆盖 79.7%。选取第 100 次权重 `temporal_best.pt`。独立进程重放选中模型，验证带失效代价的 D 为 1.342 mm（30 步）与 1.346 mm（当前帧），测试为 1.618 与 1.617 mm。测试两条递推均完成 3/4 条，均在 episode 16 的索引 116 出现一次非法更新，从该时刻起计入全部 11 个缺失输出。30 步在测试有效时刻的平均平移 / 旋转为 0.823 mm / 1.269°，随递推出现漂移。离线测试满历史时刻的推理中位耗时为 7.84 ms，已缓存 reset 检索与观测 mask。该耗时不含采集与在线预处理。仅当前帧的对照与 30 步使用同一权重，各自递推，未观察到稳定的历史收益。
+
+### 时序位姿的保持对照与局部监督
+
+从项目根目录在 `pose2insert` 环境运行。以下四个模式依次复算原权重的真实运动／保持／递推对照、运行离线真值探针、执行一次有局部候选的追加训练、评估新权重并绘图。
+
+```bash
+export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+asset_arg="--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+for mode in stability-baseline stability-probe stability-train stability-evaluate; do
+  python scripts/first_pose.py "$mode" --headless --kit_args="$asset_arg" || break
+done
+```
+
+结果在原 `sequence-pose/` 缓存。`stability_{old,new}_{train,validation,test}.csv` 的 `id` 为实际首帧两轮后获选的库 ID。每个模型的保持分支逐帧以当前观测可用性和实测开度检查固定 in-hand pose 的几何合法性。递推沿用单候选单轮更新。接触阶段按采样区间的 plug–socket 峰值法向载荷大于 0.0001 N 划分，优先于原运动阶段。D 使用 CAD 原点误差与旋转测地角，力臂 39.5 mm。`stability_summary.csv` 的有效误差与失效记 20 mm 的指标分列，`paired_delta_D` 只取两条路径均有效的时刻，按 episode 等权汇总。`stability_common_{validation,test}.csv` 用旧模型实际选出的完整初始 pose 驱动新模型，以隔离换初值影响。原第 200 次更新只有验证汇总，无法恢复当时各帧初始 ID 或误差。
+
+追加训练从 `temporal_best.pt` 开始，主递推仍使用自身预测。每个实际训练片段在第一个可监督时刻共用同一份当前历史 memory，另取同刻 GT、一个小扰动及其反向扰动。三个训练输入均通过当前几何判定。平移在 TCP 系各轴均匀采样，半宽为 0.35/0.025/0.35 mm；旋转向量半宽为 0.12/0.4/0.12°，在 TCP 系左乘，绕 CAD 原点。旁支只做一次更新，其三个 Pose/SDF 监督项与片段的主路监督时刻逐个等权平均。每次更新重放前缀，继续使用 8 步截断和原 AdamW。每 50 次计算验证指标，以验证全时段含罚 D 选取追加权重 `stability_temporal_best.pt`。
+
+本次原模型验证集的真实 in-hand 变化、保持误差、自递推误差的平均 D 分别为 0.0072、0.738、1.348 mm。在每个验证 episode 各取一个保持、接触、退离时刻，共 12 个 GT 单步探针；原模型仍输出平均 0.0598 mm / 0.0325° 的修正，12 次 TCP-y 平移同为正。原测试 16 在索引 116 的输出触发 `axial < CLIP[0]`（相机光轴深度低于 14.5 mm）。保持该初值则 127 帧均合法。
+
+200 次追加更新监督了 1576 个主路时刻、200 个 GT 和 400 个带符号扰动。50/100/150/200 次的含罚验证 D 分别为 2.220/3.844/0.867/1.246 mm，选择第 150 次。按各自实际初始化，新模型验证保持 / 自递推 D 为 0.712 / 0.867 mm，462 帧均有效；原测试回归为 0.597 / 0.831 mm（有效误差），含罚递推 D 为 0.980 mm，500/504 帧有效。新模型用原模型的同一完整初值时，验证自递推 D 降至 0.674 mm，原测试回归有效 D 为 0.861 mm，含罚 D 为 1.265 mm。后者仍在测试 16 的索引 116 越过渲染近裁面；采用新模型自己的初值时改为索引 123。新 GT 探针修正仍有 0.0449 mm / 0.0208°，再保持阶段仍有漂移。图见 `stability_validation.png`，原模型与追加模型的逐阶段和逐 episode 指标见 `stability_summary.csv`。这次沿用原测试序列，只作回归比较。
+
+### 阶段 C　00015 单环境联合 PPO
+
+在项目根目录运行。三个模式分别执行持物轻触检查、5 轮物理 rollout 与更新、4 次独立确定性评估。训练会写入同一个 `joint-ppo/joint.pt`，复核已有权重时可单独运行 `evaluate`。
+
+```bash
+cd /home/rlc123/pose_while_inserting
+source ~/anaconda3/etc/profile.d/conda.sh
+conda activate pose2insert
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2
+asset_arg="--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+for mode in check train evaluate; do
+  python -u scripts/run_00015.py --joint-ppo "$mode" --headless --enable_cameras --kit_args="$asset_arg" || break
+done
+```
+
+`ppo_env.py` 使用已有 IK 前奏完成独立放置、闭合和有重力稳定抓持。策略回合从孔口附近开始，名义横向偏置为 0.15 mm，plug 原点高于 fixture 原点 26.4 mm，抓持放置在合法范围内随机化。每次 reset 用实测 TCP 初始化累计目标，首帧历史有效长度为 1，上一步动作为零。实测开度用于 CAD 检索，固定库 Top-8 各细化两次后按原 mask 代价选取完整 in-hand pose，随后用自身上一预测每步更新一次。姿态失效终止推进并保持夹持。
+
+每个策略动作执行最多 5 个 1/240 s 的物理步。Fixture 系平移按 0.8 mm 缩放，旋转向量按 0.5° 缩放并左乘累计朝向。Leaky PLAI 将累计目标相对实测 TCP 的位置与旋转偏差范数分别限制到 1.5 mm、1°。将目标、实测位姿和移至 TCP 的雅可比变换到基座系，交给 Isaac Lab `OperationalSpaceController` 的任务空间阻抗模式。平移刚度/阻尼为 2200 N/m、95 N·s/m，旋转为 45 N·m/rad、3 N·m·s/rad。使用实测关节速度计算 TCP 速度，由控制器加入一次 PhysX 重力补偿，关闭惯性解耦；策略期间七轴位置刚度和阻尼在 PhysX 内读回为零。主动夹指保留 8 N 上限和原 mimic。
+
+每步奖励为 `100*(d_prev-d) - 0.002`，其中 `d=hypot(||p_F_P||, 0.0395*角度_rad)` 以米计。轴向误差绝对值 <0.2 mm、横向 <0.15 mm、旋转 <0.25°，连续保持 0.1 s 且两指载荷各 >0.05 N，终止加 10；过载、夹持滑移或失跟终止扣 1。各物理子步监测 plug–socket 法向载荷绝对值之和（6 N）和计入摩擦的合力范数（4 N），指端或 Hand 对 socket 的非预期法向载荷阈值为 0.02 N。夹持相对初态漂移上限 0.6 mm 或 2°。单回合上限 96 个动作；超时和批次边界截断用下一状态价值 bootstrap，真正终止则清零。
+
+`joint_ppo.py` 从 `sequence-pose/stability_temporal_best.pt` 初始化共享感知。Actor 使用 169 维，Critic 独立使用 35 维特权状态和共享点序的 64 维真实距离。动作使用对角高斯、可学习 log-std（初值 −1）和 tanh Jacobian 修正。联合 Adam 的感知/Actor 学习率分别为 1e−7/3e−4，独立价值 Adam 为 3e−4。每轮 256 个实际动作、一个 epoch，按 reset 内连续的至多 8 步分段，最多 8 段一次优化。优势按轮标准化，GAE 为 0.99/0.95，PPO 裁剪 0.2，梯度范数上限 1，熵附加权重 0。联合项为 `L_clip + L_p + 2000*L_R + 0.5*L_sdf`。前缀用当前参数重放，短段内保留梯度，每个时刻保留最近最多 30 帧观测。Critic 单独拟合停止梯度后的回报。
+
+原始按回合存档在 `~/.cache/pose_while_inserting/joint-ppo/{train*,eval*}.npz`，含首帧库索引、原始 RGB、有效信息、实发动作、压缩前高斯样本、旧概率和价值、终止与截断、同刻姿态与 SDF 标签。训练明细、参数变化及纯策略梯度见 `training.csv`、`updates.csv`、`actor_only_grad.csv`。评估用预先固定的 32101–32104 号 reset，执行 `tanh(mean)`。同一物理轨迹各分支使用同一个实际获选的完整初值；`evaluation.csv` 和 `pose_controls.csv` 保留运行和逐帧结果。
+
+实测完成 5 × 256 = 1280 个策略步，32 个训练 reset，每轮 5 次联合更新及 5 次独立价值更新。1280 步全部在新策略重放中有效。24 个回合因夹持滑移终止、2 个过载、1 个达到 96 步上限、5 个在 rollout 边界截断；初始化失败 0，插入成功 0。实际执行 6349 个物理子步（22 个动作因保护条件提前结束）。轻触检查的法向载荷峰值为 1.731 N，退离后为 0 N，末态两指配对载荷分别为 2.489 和 2.556 N。首个真实 minibatch 中，单独 Actor loss 的梯度范数为 z→Encoder 0.7571、pose→Decoder 0.002977、pose→Encoder 0.00001335；切断 pose 仅保留 z 时 Decoder 梯度为 0。五轮内四个网络的参数变化均非零。距离归一化沿用辅助 SDF 的 1 mm 和 Critic 的 10 mm。
+
+确定性评估共执行 232 步，四次均因夹持滑移终止，初始化及跟踪失败为 0，物理插入成功为 0/4。下表载荷为 plug–socket 的逐子步峰值，轴向与横向残差根据终止时 plug 的实测位姿计算。所有回合中指端及手掌对 socket 的监测载荷均为 0 N。
+
+| reset | 动作数 | 法向载荷和 / 合力峰值 (N) | 轴向 / 横向残差 (mm) | 姿态误差 (°) |
+|---|---:|---:|---:|---:|
+| 32101 | 11 | 0 / 0 | 24.731 / 0.833 | 1.688 |
+| 32102 | 81 | 3.777 / 3.781 | 20.118 / 2.380 | 7.851 |
+| 32103 | 73 | 3.149 / 3.164 | 20.040 / 1.914 | 7.275 |
+| 32104 | 67 | 0 / 0 | 20.620 / 1.984 | 6.709 |
+
+同轨迹感知对照包含 4 个 reset 的 236 帧，各分支覆盖均为 236/236。先在各回合内对有效时刻取均值，再对 4 个回合等权汇总。D 的力臂仍为 39.5 mm，共同初值的平均 D 为 0.802 mm。
+
+| 分支 | 平移 (mm) | 旋转 (°) | 全程 D (mm) | 末帧 D (mm) |
+|---|---:|---:|---:|---:|
+| 保持共同初值 | 0.6472 | 1.0510 | 0.97378 | 1.41541 |
+| 联合训练前递推 | 0.5356 | 0.8473 | 0.79538 | 0.99759 |
+| 联合训练后递推 | 0.5358 | 0.8478 | 0.79571 | 0.99856 |
+
+真实 in-hand pose 相对 reset 的最大变化为 0.636 mm、0.960°，最大 D 为 0.914 mm。联合前后误差接近，两者的平均 D 均低于保持初值。此对照反映 PPO、Pose 和 SDF 共同优化后的感知变化。完整在线前向包含同步成像、mask、历史编码、当前开度渲染、精化与 Actor 输出；评估的首帧检索前向中位 6.024 s，常规跟踪 P50/P95 为 38.95/45.33 ms。48 Hz 为仿真调度频率。计入物理抓持 reset、首帧、物理执行及跟踪的 4 次采集总墙钟时间为 93.87 s（2.47 个动作/s），离线对照和存盘另计。
+
+首次完整训练与四回合评估均在保存结果、打印 `APP_CLOSED` 后以 139 退出。原生回溯定位于 Python 最终 GC 析构尚存的 PhysX 张量绑定，属于 Isaac Sim 5.1 的关闭顺序。PPO 入口现在先释放抓持回调和配对视图，等待 stage 关闭后、插件卸载前释放共享 SimulationView 的原生绑定。修正后做了空评估关闭和同一 32101 回合的物理回归，两次进程均返回 0；后者见 `exit_regression.log`。训练和四回合统计沿用首次实跑记录，此回归未计入样本数。
+
+### 阶段 C　持物滑移诊断与联合续训
+
+旧 `train/evaluate` 使用夹持稳定结束、OSC 接管时的真实 plug-in-TCP 位姿作参考。每个 1/240 s 物理子步先检查过载与非预期接触；否则，CAD 原点位移范数 >0.6 mm **或**相对旋转测地角 >2° 即终止，单步触发，无持续计数。四个原回合都触发了原点平移项。下表在相同时间戳复算已有 CAD 抓持参考点 (0,0,39.5 mm)。位置变化均在当时的 TCP 系中比较，不受 TCP 在世界中的刚体运动影响。
+
+|旧 reset|原点 Δxyz (mm)|位移 (mm)|转角 (°)|抓持点位移 (mm)|qL / qR (mm)|
+|---|---|---:|---:|---:|---:|
+|32101|−0.596, +0.123, +0.001|0.609|0.891|0.0133|5.1196 / 5.1201|
+|32102|−0.602, −0.205, −0.019|0.636|0.953|0.0187|5.1292 / 5.1297|
+|32103|−0.586, −0.195, −0.035|0.619|0.882|0.0323|5.1258 / 5.1262|
+|32104|−0.619, −0.082, −0.005|0.625|0.960|0.0125|5.1132 / 5.1136|
+
+旧存档在终止时没有指端–plug 载荷和接触位置。32101 单独按存档原动作序列回放，在原终止对应的物理子步，配对法向力矢量模为左 2.402 N、右 2.561 N。有效接触点在各侧 NominalContact 系的包围范围为左 (4.267,−2.996,−0.084) 至 (10.569,−0.043,−0.004) mm，右 (4.264,−3.244,−0.214) 至 (10.897,2.720,−0.056) mm，均在原接触片范围。独立回放在这一刻的原点位移为 0.276 mm，未精确复现旧回合的阈值越线。其后固定 TCP 命令短持 24 个周期，末态双侧仍有约 2.43 / 2.51 N 的配对载荷。余下三个旧回合没有补采；抓持点位移和转角表明存在小角度枢转，无法从这些旧记录确定终帧的接触分布。
+
+32101 零动作 128 个周期中，接管目标与实测 TCP 重合；原显式阻抗的第七轴在相邻子步反向，速度峰值 5.260 rad/s，PhysX 回读的外加力矩峰值 16.53 N·m。续训的任务空间弹簧与阻尼改用单物理步隐式 Euler 离散。用实测七轴质量矩阵、同一 TCP 雅可比、原 K/D 与一次重力补偿修正 OSC 力矩，无需增大夹力或摩擦。相同零动作复核的第七轴速度 / 外加力矩峰值为 0.00118 rad/s / 0.0133 N·m，TCP 最大位置 / 姿态跟踪偏差为 0.0168 mm / 0.00358°，抓持点最大位移 0.0050 mm。诊断的逐子步实发与回读力矩、关节投影力矩、速度、TCP、两指力和接触点范围保存在 `joint-ppo/slip_32101_*.npz`。诊断保持段独立于策略回报。
+
+`continue` 用原 CAD 抓持参考点测量平移并保留 0.6 mm 门限，独立的 2° 转角门限、过载、近裁面和奖励定义沿用原值。其 grasp_slip 表示超过允许抓持运动范围。原模型的 32101–32104 结果保留原判据。续训从原 joint.pt 加载四个网络；原权重未保存 Adam 动量，续训起点新建 Adam。感知学习率 1e−6，Actor / Critic 均为 3e−4。40 轮预算，每轮新采 256 个动作，单 epoch。训练种子从 42010 起，新评估种子预先固定为 43101–43104。续训每轮在 `joint-ppo/continuation/joint.pt` 保存模型、优化器和随机数状态。完整轮之间可以从该权重恢复。评估的三条感知分支共用同一实际非真值初始 pose，联合训练前分支使用 `stability_temporal_best.pt`。
+
+```bash
+cd /home/rlc123/pose_while_inserting
+source ~/anaconda3/etc/profile.d/conda.sh
+conda activate pose2insert
+export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+asset_arg="--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+for mode in slip-check slip-recheck continue continue-eval; do
+  python -u scripts/run_00015.py --joint-ppo "$mode" --headless --enable_cameras --kit_args="$asset_arg" || break
+done
+```
+
+本次续训实际完成 40 × 256 = 10,240 步，全部进入当前参数重放。联合和价值优化器各 200 次更新。351 次 reset 的结局为过载 256、抓持运动越界 56、rollout 边界截断 39、超时 0、成功 0；56 次越界全部由 2° 转角项触发。训练轨迹真实 plug 轴向残差起始 / 末态的回合均值为 25.670 / 19.616 mm，全程最小绝对轴向残差 6.579 mm。每 10 轮分段的末态均值为 20.406、19.072、19.652、19.605 mm。10,591 帧全部得到合法 pose，以帧计的平移 / 旋转 / D 为 0.563 mm / 0.845° / 0.822 mm。动作分量平均绝对值 0.3173，61,440 个分量中有 1 个达到绝对值 0.95。
+
+进展权重沿用 100/m，真实装配距离 d 使用 plug 原点平移范数和 39.5 mm 力臂换算的转角。每一步进展奖励为 100(d_prev−d)，时间项 −0.002，成功 +10，失败 −1。上述训练的累计进展、时间、成功和失败回报分别为 +201.195、−20.480、0 和 −312，合计 −131.285。逐回合回报分项、动作和姿态统计在 `continuation/rollout_metrics.csv`，原始同步物理记录保留在同目录。
+
+新 reset 的确定性策略实际执行 206 步，插入成功 0/4。下表载荷为 plug–socket 的法向载荷绝对值之和与含摩擦合力的各自峰值；末态相对运动由同一回合初始真实 plug-in-TCP 计算。
+
+|reset|步数、终止|轴向 / 横向残差 (mm)、姿态 (°)|法向 / 合力峰值 (N)|抓持参考点位移 (mm)、转角 (°)|
+|---|---|---|---|---|
+|43101|62，转角|19.982 / 1.455，7.565|3.940 / 4.000（未超过 4）|0.301，2.005|
+|43102|43，过载|20.040 / 1.695，5.132|3.970 / 4.007|0.035，0.467|
+|43103|58，转角|19.874 / 1.272，7.255|3.653 / 3.934|0.090，2.005|
+|43104|43，过载|19.974 / 1.443，5.175|3.856 / 4.024|0.082，0.830|
+
+同轨迹保持 / 原联合训练前模型 / 本轮模型各覆盖 210/210 帧，无失跟。每回合内取均值再对回合等权；平移误差依次为 0.503 / 0.358 / 0.351 mm，旋转为 0.801 / 0.585 / 0.571°，D 为 0.749 / 0.545 / 0.532 mm。共同非真值初值平均 D 为 0.616 mm，末帧 D 为 1.512 / 0.797 / 0.712 mm。真实相对位姿的最大原点位移 / 转角 / D 为 1.422 mm / 2.005° / 1.984 mm。此对照描述这四条轨迹上的整体联合训练效果。训练和评估均写完结果并关闭应用。
+
+### 阶段 C　可达性与两种 reset 难度
+
+上一段 continuation 的每轮回合数、成功、过载、转角终止、起止轴向 / 横向 / 角误差以及回报分项保存在 `joint-ppo/mixed/prior_rounds.csv`。每个窗口均覆盖 2560 个策略步；每个起止误差分别按窗口内 reset 等权，回报取窗口总和。
+
+|原训练轮次|回合数|成功 / 过载 / 转角|轴向起→末 (mm)|横向起→末 (mm)|装配角起→末 (°)|进展 / 时间 / 终止 / 总回报|
+|---|---:|---|---|---|---|---|
+|1–10|64|0 / 40 / 14|25.680→20.406|0.232→2.159|0.409→2.937|31.974 / −5.120 / −54 / −27.146|
+|16–25|101|0 / 79 / 13|25.693→19.517|0.217→1.774|0.407→3.559|59.374 / −5.120 / −92 / −37.746|
+|31–40|87|0 / 63 / 14|25.659→19.605|0.215→1.890|0.395→4.698|48.880 / −5.120 / −77 / −33.240|
+
+43102 原回合以动作零起算。动作 36 所在的 1276–1280 物理步区间首次测得 plug–socket 法向载荷和 >0.0001 N；步 1280 的观测随后供 Actor 生成动作 37，从步 1281 开始执行。动作 37–42 一共六次，最终在动作 42 的第 2 子步（1307）触发 4 N 合力保护。单次按原动作补录首次接触于动作 36 第 3 子步，即相对 reset 的第 183 步，映射到旧计数为 1278。旧数据没有逐子步点位，故这一精度属于补录。该步主要承载点在 F 系为 (3.146,−1.968,20.022) mm，PhysX 返回的单位法向为 (−0.077,0.034,0.996)。对应旧终止子步的点位为 (3.150,−1.967,20.003) mm，法向 (−0.135,0.070,0.988)。该补录的力值没有完全复现原来的终止越线；原决策次数直接由原始动作、观测和物理步号计算。点位保存在 `continuation/contact_43102.npz`，列为动作索引、子步（1 起）、物理步号、法向载荷和、该点法向力 (N)、F 系位置 (m) 和 F 系法向。
+
+使用 `--joint-ppo reach` 从原始高度向 30 mm 对齐位置移动，按已测完整抓持变换构造 TCP 目标，再以 5 mm/s 沿 F 系 −Z 推进。每个目标增量经过实际 Leaky PLAI 和修复后的力矩 OSC，保持原夹持、硬接触保护与连续 0.1 s 的真实成功判据。单次检查在第 345 个控制周期触发 success，实际轴向 −0.194 mm、横向 0.041 mm、装配角 0.013°；该间隙配合的 plug–socket 和指端–socket 载荷峰值均为 0 N。对齐检查使用 reset 真值，只在诊断进程中执行。
+
+此前的混合初态尝试已停止，存档中有 5 个回合、143 个动作。停止时尚未完成第一轮优化，也未产生混合训练 checkpoint。原始难度曾从孔口附近自由空间开始，近到位分支曾将 fixture 放到部分插入位置；这两种策略初态已从当前 PPO 入口移除。旧训练、评估、可达性及轻触诊断数据按各自当时的初态解释。
+
+### 策略 reset 首帧的入口轻触
+
+当前 PPO reset 复用有重力随机抓持和修复后的 OSC。保持 fixture 固定，在孔口上方将 plug 移到既有的 F 系 +X 5.10 mm 偏置，保持抓持后的姿态错位，再沿 F 系 −Z 以 1 mm/s 建立轻触。按 240 Hz 物理步读取 plug–socket 法向载荷绝对值之和，连续五步落在 0.05–0.50 N 内后清零上一动作与策略步数，将累计目标设到实测 TCP。所有前奏运动均发生在首帧之前。后续感知使用原始双侧 RGB、实测开度和固定候选库。
+
+返回首帧时，检查载荷、有效承载点位于 +X 孔沿且法向朝向 +Z、横向偏置和姿态错位仍在、左右指端分别承载 plug，并复核真实 CAD 最低点与孔沿高度的关系。物理步号与 RGB 同步步号相同。有效点阈值为 0.0001 N；报告中的夹指载荷为每侧与 plug 配对的法向力矢量模。CAD 最低点按当前完整旋转投影，允许倾斜尖端在名义孔沿平面以下至多 0.05 mm，承载位置须位于上表面。位姿、接触点和载荷均为仿真诊断数据。
+
+在项目根目录独立检查 reset，不执行 Actor 动作：
+
+```bash
+source ~/anaconda3/etc/profile.d/conda.sh
+conda activate pose2insert
+export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+python -u scripts/run_00015.py --joint-ppo reset-check --headless --enable_cameras \
+  --kit_args="--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+```
+
+旧原始 reset 和指定旧近到位分支以同一抓持种子 51010 核对，plug–socket 均无承载点且载荷为 0 N。前者尖端高于孔沿 0.356 mm，后者尖端已低于孔沿 24.600 mm，两者的左右指端载荷均约 2.56 N。修正后两次独立 reset 的首帧记录如下。
+
+|种子 / 步号|plug 在 F 系的 xyz (mm)|相对转角 (°)|plug–socket 法向载荷和 / 合力 (N)|左 / 右指端对 plug 的载荷 (N)|尖端相对孔沿 (mm)|
+|---|---|---:|---|---|---:|
+|51010 / 1404|5.109, -0.013, 25.398|0.366|0.321 / 0.314|2.566 / 2.558|-0.021|
+|43102 / 2789|5.082, -0.024, 25.396|0.350|0.241 / 0.250|2.555 / 2.584|-0.023|
+
+两次各有两个承载点，均在 F 系 +X 孔沿上表面，单位法向约 (0,0,+1)。完整 wxyz、逐点坐标、法向与载荷见本机缓存 `joint-ppo/reset-check.json`；旧初态实测见 `reset-before.json`。两帧策略步计数均为 0，上一动作为全零，应用正常退出。
