@@ -97,6 +97,7 @@ def physical_hand(stage, root, *, gel_friction=None):
 
 
 def demonstrate(app, ctx, robot, socket, plug, steps, faces, insertion=None, touch=False, observation=None, mask_clip=None, first_frames=None, episode=None, sequence=None):
+    fast = getattr(sequence, "fast_reset", False)
     data, dt = robot.data, ctx.get_physics_dt()
     arm = robot.find_joints(ARM, preserve_order=True)[0]
     fingers = robot.find_joints(FINGERS, preserve_order=True)[0]
@@ -147,40 +148,42 @@ def demonstrate(app, ctx, robot, socket, plug, steps, faces, insertion=None, tou
         # Rotate about the CAD grip point, in the plane of the opposed flats.
         from isaaclab.utils.math import quat_mul
         plug_q = quat_mul(plug_q, tensor([math.cos(angle/2), 0, math.sin(angle/2), 0]))
-    ctx.set_camera_view(
-        eye=tuple((mid[0] + tensor([0.22, 0.05, -0.04])[0]).tolist()), target=tuple(mid[0].tolist())
-    )
+    if not fast:
+        ctx.set_camera_view(
+            eye=tuple((mid[0] + tensor([0.22, 0.05, -0.04])[0]).tolist()), target=tuple(mid[0].tolist())
+        )
 
     pv, rv = plug.root_physx_view, robot.root_physx_view
-    actual_mass = pv.get_masses().item()
-    inertia = pv.get_inertias()[0].reshape(3, 3)
-    actual_limit = rv.get_dof_max_forces()[0, fingers[0]].item()
-    gravity = ctx.cfg.gravity
-    print(
-        'PHYSICS plug_mass_kg',
-        actual_mass,
-        'inertia_kg_m2',
-        inertia.tolist(),
-        'gravity_m_s2',
-        gravity,
-        'disabled',
-        pv.get_disable_gravities().item(),
-        'finger_kg',
-        rv.get_masses()[0, links].tolist(),
-        'max_drive_N',
-        actual_limit,
-        flush=True,
-    )
-    assert (
-        not pv.get_disable_gravities().item()
-        and gravity[2] < 0
-        and torch.linalg.eigvalsh(inertia).min() > 0
-    )
-    assert (
-        math.isclose(actual_mass, plug.cfg.spawn.mass_props.mass, rel_tol=1e-5)
-        and actual_limit == FORCE_LIMIT
-    )
-    assert TCP not in robot.body_names and 'fr3_link8' not in robot.body_names
+    if not fast:
+        actual_mass = pv.get_masses().item()
+        inertia = pv.get_inertias()[0].reshape(3, 3)
+        actual_limit = rv.get_dof_max_forces()[0, fingers[0]].item()
+        gravity = ctx.cfg.gravity
+        print(
+            'PHYSICS plug_mass_kg',
+            actual_mass,
+            'inertia_kg_m2',
+            inertia.tolist(),
+            'gravity_m_s2',
+            gravity,
+            'disabled',
+            pv.get_disable_gravities().item(),
+            'finger_kg',
+            rv.get_masses()[0, links].tolist(),
+            'max_drive_N',
+            actual_limit,
+            flush=True,
+        )
+        assert (
+            not pv.get_disable_gravities().item()
+            and gravity[2] < 0
+            and torch.linalg.eigvalsh(inertia).min() > 0
+        )
+        assert (
+            math.isclose(actual_mass, plug.cfg.spawn.mass_props.mass, rel_tol=1e-5)
+            and actual_limit == FORCE_LIMIT
+        )
+        assert TCP not in robot.body_names and 'fr3_link8' not in robot.body_names
     views = [
         ctx.physics_sim_view.create_rigid_contact_view(
             f'{robot.cfg.prim_path}/{name}',
@@ -261,7 +264,7 @@ def demonstrate(app, ctx, robot, socket, plug, steps, faces, insertion=None, tou
         observation.capture(ctx, phase, joints, gap,
                             pair_load=contacts()[0], plug_tcp=torch.cat((pos, quat), dim=1)[0].cpu().numpy())
 
-    if observation is not None:
+    if observation is not None and (not fast or observation.reference is None):
         capture('no_contact')  # plug is still at its isolated scene start
     plug_default = plug.data.default_root_state
     plug_default[:, :3] = mid - quat_apply(plug_q, tensor([0, 0, GRIP_Z]))
@@ -269,17 +272,18 @@ def demonstrate(app, ctx, robot, socket, plug, steps, faces, insertion=None, tou
     reset_robot(robot, plug, q0, v0)
     ctx.forward()
 
-    print(
-        'PREGRASP head_z_mm',
-        GRIP_Z * 1000,
-        'head_width_mm',
-        FLAT_WIDTH * 1000,
-        'open_close_target_mm',
-        [opened * 1000, closed * 1000],
-        'plug_world_xyz',
-        plug_default[0, :3].tolist(),
-        flush=True,
-    )
+    if not fast:
+        print(
+            'PREGRASP head_z_mm',
+            GRIP_Z * 1000,
+            'head_width_mm',
+            FLAT_WIDTH * 1000,
+            'open_close_target_mm',
+            [opened * 1000, closed * 1000],
+            'plug_world_xyz',
+            plug_default[0, :3].tolist(),
+            flush=True,
+        )
     for i in range(1, math.ceil((opened - closed) / (CLOSE_SPEED * dt)) + 1):
         advance(max(closed, opened - i * CLOSE_SPEED * dt), 0)
         if mask_clip and i in (1, 3, 5, 7, 9, 12, 16):
@@ -288,6 +292,40 @@ def demonstrate(app, ctx, robot, socket, plug, steps, faces, insertion=None, tou
     for _ in range(math.ceil(0.07 / dt)):
         advance(closed, 0)
     reference = [v.clone() for v in relative()]
+    if fast:
+        from .ppo_env import RimResetFailure
+
+        consecutive = 0
+        previous = reference
+        for _ in range(sequence.cfg.fast_grip_limit):
+            advance(closed, 0)
+            pos, quat = relative()
+            loads = [v.get_contact_force_matrix(dt).norm().item() for v in views]
+            loaded = min(loads) > 0.05
+            stable = (
+                (pos - reference[0]).norm() < 0.0001
+                and quat_error_magnitude(quat, reference[1]).item() < math.radians(0.3)
+                and (pos - previous[0]).norm() / dt < 0.006
+                and quat_error_magnitude(quat, previous[1]).item() / dt < 0.12
+            )
+            previous = (pos.clone(), quat.clone())
+            consecutive = consecutive + 1 if loaded and stable else 0
+            if consecutive >= sequence.cfg.fast_window:
+                sequence.run(
+                    episode,
+                    ctx,
+                    robot,
+                    socket,
+                    plug,
+                    observation,
+                    tcp_pose,
+                    relative,
+                    lambda p, q: drive(closed, p, q),
+                    lambda: capture("sample"),
+                    contacts,
+                )
+                return
+        raise RimResetFailure(f"short grasp window: {loads=} rel_m={(pos-reference[0]).norm().item():.6g} rel_rad={quat_error_magnitude(quat,reference[1]).item():.6g} v={plug.data.root_link_lin_vel_w.norm().item():.6g} omega={plug.data.root_link_ang_vel_w.norm().item():.6g}")
     plug_start_z = plug.data.root_link_pos_w[0, 2].item()
     phases = [('HOLD', round(1.5 / dt))]
     if insertion is None:

@@ -115,6 +115,10 @@ class GelSightProxy:
         return np.stack([cv2.remap(im, *self.to_ws, cv2.INTER_LINEAR) for im in rgb])
 
 
+class UnloadedReferenceError(RuntimeError):
+    """A specific unloaded camera pair failed its fixed depth calibration."""
+
+
 class PairedObservation:
     def __init__(self, sensor, *, rgb_device=None, robot_path=None):
         self.robot_path = robot_path
@@ -138,19 +142,28 @@ class PairedObservation:
         else:
             links = [p.split('/')[-5] for p in paths]
             order = [links.index(link) for link in LINKS]
+        # A cloned scene renders the entire camera tile in a single Kit frame.
+        # A new render serial also distinguishes different reset writes at the same tick.
+        serial = getattr(ctx, 'tile_serial', None)
+        if serial is not None and getattr(sensor, '_last_tile_serial', None) != serial:
+            sensor.update(ctx.get_physics_dt(), force_recompute=True)
+            sensor._last_tile_serial = serial
         if set_reference:
             if self.robot_path:
                 camera = sensor._camera_sensor
-                camera.update(ctx.get_physics_dt(), force_recompute=True)
+                if serial is None:
+                    camera.update(ctx.get_physics_dt(), force_recompute=True)
                 self.reference = camera.data.output[KEY][order, :, :, 0].cpu().numpy()
                 if not np.allclose(self.reference, STANDOFF + ENVELOPE, atol=5e-6, rtol=0):
-                    raise RuntimeError(f'{self.robot_path}: optical datum missing at an unloaded camera: '
-                                       f'{np.percentile(self.reference, [0, 50, 95])}')
+                    extrema = np.percentile(self.reference, [0, 50, 100])
+                    self.reference = None
+                    raise UnloadedReferenceError(f"{self.robot_path}: unloaded depth min/median/max {extrema}")
             else:
                 self.reference = sensor.get_initial_render()[KEY][order, :, :, 0].cpu().numpy()
         if self.reference is None:
             raise RuntimeError('Capture a no-contact reference before sampling the WS pair')
-        sensor.update(ctx.get_physics_dt(), force_recompute=True)
+        if serial is None:
+            sensor.update(ctx.get_physics_dt(), force_recompute=True)
         raw = sensor.data.tactile_depth_image[order, :, :, 0].cpu().numpy()
         if step != ctx.current_time_step_index:
             raise RuntimeError('Physics advanced while acquiring the paired images')

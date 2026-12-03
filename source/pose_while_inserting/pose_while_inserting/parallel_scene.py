@@ -95,14 +95,18 @@ def batch_call(model, method, items):
     return call(*args).split(sizes, dim=0)
 
 
-def run_clones(app, sim, scene, robot, socket, plug, faces, mode):
+def run_clones(app, sim, scene, robot, socket, plug, faces, mode, rollout_budget=None):
     greenlets()
     scene.clone_environments(copy_from_source=True)
     scene.filter_collisions([])
     sensor = sensor_for_root(scene.env_regex_ns + "/FR3")
 
+    from .ws_observation import GelSightProxy
+    optics = GelSightProxy(sim.device)
     def pair(arm):
-        return PairedObservation(sensor, rgb_device=sim.device, robot_path=arm.cfg.prim_path)
+        obs = PairedObservation(sensor, robot_path=arm.cfg.prim_path)
+        obs.optics = optics
+        return obs
 
     groups = [(robot, socket, plug, pair(robot))]
 
@@ -153,8 +157,11 @@ def run_clones(app, sim, scene, robot, socket, plug, faces, mode):
                 raise RuntimeError("Expected one body and this slot's socket per contact view")
             print("PHYSICAL_SLOT", i, paths, cameras, scene.env_origins[i].tolist(), flush=True)
             slots.append(env)
-        if mode == "near-hole-parallel-train":
-            p.run(slots[0], "parallel-train", slots=slots)
+        if mode in ("fast-reset-bench", "near-hole-parallel-train"):
+            for env in slots:
+                env.fast_reset = True
+            budget = rollout_budget if mode=="near-hole-parallel-train" else None
+            p.run(slots[0], "fast-reset", slots=slots, rollout_budget=budget)
         else:
             from .infra_bench import run_benchmark
             run_benchmark(slots[0], mode, slots=slots)
@@ -314,7 +321,7 @@ def collect_slots(slots, models, renderer, library, extractor, bg, cfg, *, rng_s
     )
 
 
-def dispatch_models(pending, resume, shared, counts):
+def dispatch_models(pending, resume, shared, counts, max_batch=None):
     groups = {}
     for i, (kind, data) in pending.items():
         if kind == "model":
@@ -322,7 +329,10 @@ def dispatch_models(pending, resume, shared, counts):
             groups.setdefault((name, method), []).append((i, args))
     for (name, method), requests in groups.items():
         counts[f"{name}.{method}/slots={len(requests)}"] += 1
-        out = batch_call(shared[name], method, [args for _, args in requests])
-        for (i, _), value in zip(requests, out):
-            resume(i, value)
+        limit = max_batch or len(requests)
+        for first in range(0,len(requests),limit):
+            chunk = requests[first:first+limit]
+            out = batch_call(shared[name], method, [args for _, args in chunk])
+            for (i, _), value in zip(chunk, out):
+                resume(i, value)
     return bool(groups)

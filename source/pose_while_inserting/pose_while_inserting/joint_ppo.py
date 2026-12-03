@@ -136,6 +136,7 @@ class Episode:
         self.d = {}
         self.n = 0
         self.transitions = []
+        self.update_start = 0
         self.reward_fields = REWARD_FIELDS
         self.status = []
         self.online_pose = []
@@ -244,7 +245,8 @@ def csvout(name, rows):
 
 
 @torch.no_grad()
-def collect(env, models, renderer, library, extractor, bg, seed, limit, deterministic, *, initial_only=False, batched_retrieval=True, reserve_action=None):
+def collect(env, models, renderer, library, extractor, bg, seed, limit, deterministic, *, initial_only=False, batched_retrieval=True, reserve_action=None, policy_boundary=None):
+    from .ws_observation import UnloadedReferenceError
     wall_start = perf_counter()
     enc, dec, actor, critic = models
     enc.eval()
@@ -256,7 +258,9 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
     try:
         with region("reset"):
             obs = env.reset(seed)
-    except RimResetFailure as exc:
+    except (RimResetFailure, UnloadedReferenceError) as exc:
+        if isinstance(exc, UnloadedReferenceError) and not env.fast_reset:
+            raise
         e.reason, e.reset_error = "reset_failed", str(exc)
         e.init_id, e.first_precise_s = -1, None
         e.wall_s = perf_counter() - wall_start
@@ -309,7 +313,7 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
             e.init_id = detail.get("id", -1)
         if initial_only:
             return e
-        if status == "ok":
+        def sample_action():
             with region("actor"):
                 mean = actor(detail["memory"][:, -1], d["low"][t : t + 1], pose)
             if deterministic:
@@ -321,6 +325,10 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
                 pre = actor.dist(mean).sample()
             action = pre.tanh()[0].cpu().numpy()
             logp = actor.logprob(mean, pre).item()
+            return pre, action, logp
+
+        if status == "ok" and policy_boundary is None:
+            pre, action, logp = sample_action()
         elapsed = (perf_counter() - tic) * 1000
         e.forward_ms.append(elapsed + e.sense_ms[-1])
         v = value_at(critic, d, t).item()
@@ -341,6 +349,33 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
                 )
             )
             break
+        if policy_boundary is not None:
+            if policy_boundary(e, t):
+                # The optimizer changed both encoder and tracker. Rebuild from this
+                # physical reset with the recorded actions, including the boundary frame.
+                pose, features, detail = None, {}, {}
+                for j in range(t + 1):
+                    pose, status = advance(
+                        renderer,
+                        enc,
+                        dec,
+                        d,
+                        j,
+                        pose,
+                        features,
+                        enc.cfg.history,
+                        details=detail if j == t else None,
+                    )
+                    if status != "ok":
+                        break
+                if status != "ok":
+                    e.reason = status
+                    e.status[t] = status
+                    e.online_pose[t] = np.full(7, np.nan)
+                    break
+                e.online_pose[t] = pose[0].detach().cpu().numpy().copy()
+                v = value_at(critic, d, t).item()
+            pre, action, logp = sample_action()
         if reserve_action is not None and not reserve_action(t):
             # The next observation and its privileged bootstrap were just computed.
             e.transitions[-1]["truncated"] = True
@@ -391,7 +426,7 @@ def gae(episodes, c):
     hybrid = "first_capture_reward" in episodes[0].transitions[0]
     for e in episodes:
         adv = adv_without_events = 0.0
-        for r in reversed(e.transitions):
+        for r in reversed(e.transitions[e.update_start:]):
             boot = not r["terminated"]
             trace = boot and not r["truncated"]
             delta = r["reward"] + c.gamma * boot * r["next_value"] - r["value"]
@@ -405,7 +440,7 @@ def gae(episodes, c):
                 differences.append(adv - adv_without_events)
     mean, std = np.mean(raw), np.std(raw)
     for e in episodes:
-        for r in e.transitions:
+        for r in e.transitions[e.update_start:]:
             r["adv"] = (r["adv"] - mean) / max(std, 1e-8)
     if hybrid:
         return dict(event_adv_rms=float(np.sqrt(np.mean(np.square(differences)))),
@@ -433,12 +468,13 @@ def grad_norm(loss, module):
 def value_fit(critic, episodes):
     old_values, targets, new_values = [], [], []
     for e in episodes:
-        rows, d = e.transitions, e.d
+        start = e.update_start
+        rows, d = e.transitions[start:], e.d
         old_values.extend(r["value"] for r in rows)
         targets.extend(r["ret"] for r in rows)
         n = len(rows)
         dev = d["low"].device
-        values = critic(d["low"][:n], *(as_tensor(d[k][:n], dev) for k in ("arm_dq", "label_pose", "label_sdf_m")))
+        values = critic(d["low"][start:start+n], *(as_tensor(d[k][start:start+n], dev) for k in ("arm_dq", "label_pose", "label_sdf_m")))
         new_values.extend(values.cpu().tolist())
     target = np.asarray(targets, dtype=np.float64)
     target_var = target.var()
@@ -478,7 +514,7 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
     chunks = [
         (e, t, min(t + BPTT, len(e.transitions)))
         for e in episodes
-        for t in range(0, len(e.transitions), BPTT)
+        for t in range(e.update_start, len(e.transitions), BPTT)
     ]
     rng.shuffle(chunks)
     before = [module_vector(m) for m in models]
@@ -578,7 +614,7 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
     result = dict(
         round=round_id,
         **advantage_diagnostics,
-        actions=sum(len(e.transitions) for e in episodes),
+        actions=sum(len(e.transitions)-e.update_start for e in episodes),
         replayed=len(m),
         joint_steps=joint_steps,
         minibatches=math.ceil(len(chunks) / (c.minibatch // BPTT)),
@@ -824,12 +860,15 @@ def summarize_previous_rounds():
     csvout("prior_rounds.csv", rows)
 
 
-def run(env, mode, *, slots=None):
+def run(env, mode, *, slots=None, rollout_budget=None):
     global CACHE
     mode = mode.removeprefix("hybrid-")
     original = JOINT_CACHE / env.experiment
-    parallel = mode in ("parallel-train", "parallel-evaluate")
+    fast = mode == "fast-reset"
+    parallel = fast or mode in ("parallel-train", "parallel-evaluate")
     CACHE = JOINT_CACHE / "near-hole-parallel-v1" if parallel else original
+    if fast:
+        CACHE = JOINT_CACHE / "fast-reset-parallel-v1" / (f"train-env{len(slots)}" if rollout_budget else f"env{len(slots)}")
     CACHE.mkdir(parents=True, exist_ok=True)
     continuing = mode in ("continue", "continue-eval")
     c = replace(Config(), rounds=20, batch=1024, seed=70001) if parallel else Config()
@@ -859,7 +898,7 @@ def run(env, mode, *, slots=None):
                 raise RuntimeError(f"Near-hole check failed for {seed}: {e.reason}, {e.status}")
             print("NEAR_RESET_OK", seed, e.init_id, json.dumps(e.reset_boundary), flush=True)
         return
-    if mode in ("train","continue","parallel-train"):
+    if fast or mode in ("train","continue","parallel-train"):
         joint = torch.optim.Adam(
             [
                 dict(params=[*enc.parameters(), *dec.parameters()], lr=c.perception_lr),
@@ -867,6 +906,9 @@ def run(env, mode, *, slots=None):
             ]
         )
         val = torch.optim.Adam(critic.parameters(), lr=c.value_lr)
+        if fast:
+            from .fast_parallel import run_batches
+            return run_batches(slots,models,(joint,val),renderer,library,extractor,bg,c,rng,rollout_budget)
         if parallel:
             from .parallel_train import train
             return train(slots, models, (joint, val), renderer, library, extractor, bg, c, rng)

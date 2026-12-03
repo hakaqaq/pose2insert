@@ -7,8 +7,11 @@ from isaaclab.app import AppLauncher
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--steps', type=int, default=120, help='Total physics steps; reset halfway (minimum 2).')
+    parser.add_argument('--num-envs', type=int, default=None, help='Physical clones for fast-reset bench or parallel training')
+    parser.add_argument('--rollout-actions', type=int, help='Global action target per PPO batch')
+    parser.add_argument('--rollouts', type=int, help='Number of batches in a bounded training run')
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument('--joint-ppo', choices=('check', 'train', 'evaluate', 'slip-check', 'slip-recheck', 'continue', 'continue-eval', 'contact-timing', 'reach', 'reset-check', 'reward-check', 'hybrid-check', 'hybrid-train', 'hybrid-continue', 'hybrid-evaluate', 'hybrid-v2-train', 'hybrid-v2-continue', 'hybrid-v2-evaluate', 'near-hole-check', 'near-hole-train', 'near-hole-continue', 'near-hole-evaluate', 'near-hole-parallel-train', 'near-hole-parallel-evaluate', 'infra-original', 'infra-single', 'infra-initial', 'infra-trained', 'infra-double', 'infra-four', 'infra-regression', 'infra-activity'),
+    mode.add_argument('--joint-ppo', choices=('check', 'train', 'evaluate', 'slip-check', 'slip-recheck', 'continue', 'continue-eval', 'contact-timing', 'reach', 'reset-check', 'reward-check', 'hybrid-check', 'hybrid-train', 'hybrid-continue', 'hybrid-evaluate', 'hybrid-v2-train', 'hybrid-v2-continue', 'hybrid-v2-evaluate', 'near-hole-check', 'near-hole-train', 'near-hole-continue', 'near-hole-evaluate', 'fast-reset-bench', 'near-hole-parallel-train', 'near-hole-parallel-evaluate', 'infra-original', 'infra-single', 'infra-initial', 'infra-trained', 'infra-double', 'infra-four', 'infra-regression', 'infra-activity'),
                       help='Check effort control, train the joint policy, or execute four fixed evaluation resets.')
     mode.add_argument('--sequences', action='store_true', help='Collect the fixed stage-B 12/4/4 physical resets.')
     mode.add_argument('--reset-frames', nargs='?', const='original', choices=['original','expanded'], help='Record first perception frames after independent grasp preparations.')
@@ -25,6 +28,13 @@ def main():
     args = parser.parse_args()
     if args.steps < 2:
         parser.error('--steps must be at least 2')
+    if args.num_envs is not None and (args.num_envs < 2 or args.joint_ppo not in ("fast-reset-bench","near-hole-parallel-train")):
+        parser.error("--num-envs requires a parallel run with at least two slots")
+    if args.joint_ppo == "near-hole-parallel-train":
+        if not all(x is not None and x > 0 for x in (args.rollouts,args.rollout_actions)):
+            parser.error("parallel training requires explicit positive --rollouts and --rollout-actions")
+    elif args.rollouts is not None or args.rollout_actions is not None:
+        parser.error("rollout budgets apply to near-hole-parallel-train")
     observe = bool(args.joint_ppo) or args.sequences or args.reset_frames or args.observe or args.observe_rgb or bool(args.mask_clip)
     if observe and not args.enable_cameras:
         parser.error('WS observation requires --enable_cameras')
@@ -34,7 +44,7 @@ def main():
     try:
         if args.fr3 or args.xense or args.grasp or args.insert or args.touch or observe:
             from pose_while_inserting.fr3 import run_scene
-            stop_reason = run_scene(app, args.steps, args.device, xense=args.xense, grasp=args.grasp, insert=args.insert, touch=args.touch, observe=observe, sequences=args.sequences, joint_ppo=args.joint_ppo, rgb=bool(args.joint_ppo) or args.sequences or args.reset_frames or args.observe_rgb or bool(args.mask_clip), mask_clip=args.mask_clip, reset_frames=args.reset_frames)
+            stop_reason = run_scene(app, args.steps, args.device, xense=args.xense, grasp=args.grasp, insert=args.insert, touch=args.touch, observe=observe, sequences=args.sequences, joint_ppo=args.joint_ppo, num_envs=args.num_envs, rollout_budget=(args.rollouts,args.rollout_actions), rgb=bool(args.joint_ppo) or args.sequences or args.reset_frames or args.observe_rgb or bool(args.mask_clip), mask_clip=args.mask_clip, reset_frames=args.reset_frames)
         else:
             from pose_while_inserting.automate_00015 import run_scene
             run_scene(app, args.steps, args.device)

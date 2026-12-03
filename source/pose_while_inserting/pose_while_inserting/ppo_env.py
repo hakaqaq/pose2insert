@@ -58,6 +58,10 @@ class Task:
     near_xy_m: float = .0005
     near_rot_rad: float = math.radians(1)
     near_gap_m: float = .001
+    fast_grip_limit: int = 48
+    fast_settle_limit: int = 38
+    fast_window: int = 6
+    fast_gap_tol_m: float = .00012
     horizon: int = 256
     evaluation_seeds: tuple = (65201, 65202, 65203, 65204)
 
@@ -72,6 +76,7 @@ class RimResetFailure(RuntimeError):
 
 class AssemblyEnv:
     def __init__(self, app, ctx, robot, socket, plug, faces, obs, *, stabilized=True, entry_reset=True, hybrid=False, scaled_hybrid=False, near_hole=False):
+        self.fast_reset = False
         self.trace = None
         self.combine_contact_reads = True
         self.entry_reset = entry_reset
@@ -136,6 +141,11 @@ class AssemblyEnv:
         self.views.clear()
 
     def reset(self, seed):
+        self.reset_tick = self.ctx.current_time_step_index
+        self.reset_clock = perf_counter()
+        if self.fast_reset:
+            self.boundary = {}
+            self.near_sample = {}
         self.first_precise_step = None
         self.in_prelude = True
         self.reward.reset()
@@ -207,6 +217,8 @@ class AssemblyEnv:
                 raise RimResetFailure("Rim reset already satisfies capture")
         self.start_physics_step = self.ctx.current_time_step_index
         self.in_prelude = False
+        if self.fast_reset:
+            self.boundary["physical_reset_s"] = perf_counter()-self.reset_clock
         return observation
 
     def near_geometry(self):
@@ -228,6 +240,8 @@ class AssemblyEnv:
         bottom = (self.plug_vertices @ self.plug_vertices.new_tensor(target[2, :3])).min().item()
         target[2, 3] = self.reward.top + cfg.near_gap_m - bottom
         self.near_sample = dict(sample_xy_mm=(1000 * xy).tolist(), sample_rotvec_rad=rv.tolist())
+        if self.fast_reset:
+            return self.place_fast(target)
         stable = 0
         bias = np.zeros(6)
         for _ in range(240):
@@ -264,18 +278,115 @@ class AssemblyEnv:
                 raise RimResetFailure(f"Near-hole preparation stopped: {info}")
         raise RimResetFailure(f"Near-hole handoff did not settle: {offset=}, {gap=}, {rot=}")
 
+    def place_fast(self, target):
+        # Reset-only IK. Retain the measured grasp and reconstruct the plug from actual FK.
+        from isaaclab.utils.math import quat_from_matrix
+
+        robot, plug = self.robot, self.plug
+        target = robot.data.joint_pos.new_tensor(target)
+        grip = tuple(v.clone() for v in self.relative())
+        world_goal = combine_frame_transforms(
+            *self.fixture, target[None, :3, 3], quat_from_matrix(target[None, :3, :3])
+        )
+        desired = _matrix(*world_goal) @ torch.linalg.inv(_matrix(*grip))
+        desired = desired.to(robot.device, dtype=target.dtype)
+        goal, orient = desired[None, :3, 3], quat_from_matrix(desired[None, :3, :3])
+        dt = self.ctx.get_physics_dt()
+        for _ in range(8):
+            p, q = self.tcp()
+            err = torch.cat((goal - p, quat_box_minus(orient, q)), 1)
+            if err[:, :3].norm() < 1e-5 and err[:, 3:].norm() < 0.0002:
+                break
+            jac = robot.root_physx_view.get_jacobians()[
+                :, self.hand - 1, :, self.arm
+            ].clone()
+            lever = p - robot.data.body_link_pos_w[:, self.hand]
+            jac[:, :3] += torch.cross(jac[:, 3:].mT, lever[:, None, :], dim=-1).mT
+            dq = jac.mT @ torch.linalg.solve(
+                jac @ jac.mT + 0.0001 * torch.eye(6, device=robot.device),
+                err[:, :, None],
+            )
+            joints = robot.data.joint_pos[:, self.arm] + dq.squeeze(-1)
+            robot.write_joint_state_to_sim(
+                joints, torch.zeros_like(joints), joint_ids=self.arm
+            )
+            robot.set_joint_position_target(joints, joint_ids=self.arm)
+            self.ctx.forward()
+            robot.update(dt)
+        p, q = self.tcp()
+        if (goal - p).norm() > 0.00005 or quat_error_magnitude(
+            orient, q
+        ).item() > 0.001:
+            raise RimResetFailure("reset IK missed target")
+        pp, pq = combine_frame_transforms(p, q, *grip)
+        plug.write_root_pose_to_sim(torch.cat((pp, pq), 1))
+        plug.write_root_velocity_to_sim(torch.zeros_like(plug.data.root_vel_w))
+        self.desired = tuple(v.clone() for v in self.measured())
+        self.osc.reset()
+        good = 0
+        prior = (pp.clone(), pq.clone())
+        for _ in range(self.cfg.fast_settle_limit):
+            self._effort()
+            gp, gq = self.relative()
+            now = (plug.data.root_link_pos_w, plug.data.root_link_quat_w)
+            steady = (
+                (gp - grip[0]).norm() < 0.00015
+                and quat_error_magnitude(gq, grip[1]).item() < 0.008
+                and (now[0] - prior[0]).norm() / dt < 0.006
+                and quat_error_magnitude(now[1], prior[1]).item() / dt < 0.12
+            )
+            prior = tuple(v.clone() for v in now)
+            good = good + 1 if steady else 0
+            if (
+                good >= self.cfg.fast_window
+                and self.ctx.current_time_step_index % STRIDE == 0
+            ):
+                return
+        raise RimResetFailure("grasp drift or speed after reset IK")
+
     def validate_near_boundary(self, obs):
         snap = self.contact_snapshot()
         pose, gap, rot = self.near_geometry()
         offset = pose[:2, 3] - self.reward.goal[:2, 3]
-        if not (np.isfinite(pose).all() and np.max(abs(offset)) <= self.cfg.near_xy_m
-                and np.max(abs(rot)) <= self.cfg.near_rot_rad
-                and abs(gap - self.cfg.near_gap_m) < .00002 and min(snap["finger_pair_normal_N"]) > .05
-                and obs["reset"] and snap["step"] == int(obs["physics_step"])
-                and self.count == 0 and not self.previous.any() and self.first_precise_step is None):
-            raise RimResetFailure(f"Invalid near-hole first frame: {snap}, {gap=}, {rot=}")
-        snap.update(self.near_sample, xy_mm=(1000 * offset).tolist(), rotvec_deg=np.rad2deg(rot).tolist(),
-                    clearance_to_rim_mm=1000 * gap)
+        snap.update(
+            self.near_sample,
+            xy_mm=(1000 * offset).tolist(),
+            rotvec_deg=np.rad2deg(rot).tolist(),
+            clearance_to_rim_mm=1000 * gap,
+        )
+        if self.fast_reset:
+            self.boundary = snap
+        if not (
+            np.isfinite(pose).all()
+            and np.max(abs(offset)) <= self.cfg.near_xy_m
+            and np.max(abs(rot)) <= self.cfg.near_rot_rad
+            and abs(gap - self.cfg.near_gap_m)
+            < (self.cfg.fast_gap_tol_m if self.fast_reset else 0.00002)
+            and min(snap["finger_pair_normal_N"]) > 0.05
+            and obs["reset"]
+            and snap["step"] == int(obs["physics_step"])
+            and self.count == 0
+            and not self.previous.any()
+            and self.first_precise_step is None
+        ):
+            raise RimResetFailure(
+                f"Invalid near-hole first frame: {snap}, {gap=}, {rot=}"
+            )
+        if self.fast_reset and (
+            snap["socket_normal_load_N"] > 0.0001
+            or any(
+                v.get_contact_force_matrix(self.ctx.get_physics_dt()).norm() > 0.0001
+                for v in self.views[1:]
+            )
+        ):
+            raise RimResetFailure("unexpected fixture contact after direct placement")
+        if self.fast_reset:
+            pad_mm = np.array([PAD_SIZE[0] * 500 + 0.1, PAD_SIZE[1] * 500 + 0.1, 0.65])
+            if any(
+                not pts or not np.all(np.abs(pts) <= pad_mm)
+                for pts in snap["finger_points_pad_mm"]
+            ):
+                raise RimResetFailure("loaded contact outside tactile patch at handoff")
         return snap
 
     def prepare_rim_contact(self):

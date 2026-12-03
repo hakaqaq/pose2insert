@@ -151,7 +151,7 @@ def exercise(app, sim_ctx, robot, socket, plug, steps):
     print("FR3_OK", flush=True)
 
 
-def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, touch=False, observe=False, rgb=False, mask_clip=None, reset_frames=False, sequences=False, joint_ppo=None):
+def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, touch=False, observe=False, rgb=False, mask_clip=None, reset_frames=False, sequences=False, joint_ppo=None, num_envs=None, rollout_budget=None):
     insert = insert or touch or sequences or bool(joint_ppo)
     grasp = grasp or insert or observe
     cfg = (SceneConfig(disable_plug_gravity=False, dt=1/240, contact_offset=0.00025)
@@ -172,7 +172,7 @@ def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, tou
         socket_world = np.array([1.04318035,0.,.54356784])-rotation.apply([.00510 if sequences or joint_ppo=='check' else .00015,0.,.0264])
         cfg = replace(cfg, socket_pos=tuple(socket_world))
     sim_ctx = sim.SimulationContext(sim.SimulationCfg(dt=cfg.dt, device=device))
-    nenv = {"infra-double": 2, "infra-four": 4, "near-hole-parallel-train": 4}.get(joint_ppo, 1)
+    nenv = num_envs or {"fast-reset-bench": 4, "infra-double": 2, "infra-four": 4, "near-hole-parallel-train": 4}.get(joint_ppo, 1)
     scene = None
     root = "/World"
     if nenv > 1:
@@ -209,7 +209,7 @@ def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, tou
                 observation = PairedObservation(sensor, rgb_device=device if rgb else None)
         if scene is not None:
             from .parallel_scene import run_clones
-            return run_clones(app, sim_ctx, scene, robot, socket, plug, faces, joint_ppo)
+            return run_clones(app, sim_ctx, scene, robot, socket, plug, faces, joint_ppo,rollout_budget)
         sim_ctx.reset()
         if joint_ppo:
             from .ppo_env import AssemblyEnv
