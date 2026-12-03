@@ -4,6 +4,8 @@ import math
 from dataclasses import asdict
 from time import perf_counter
 
+from .infra_timing import region
+
 import numpy as np
 import torch
 from torch.utils.checkpoint import checkpoint
@@ -63,7 +65,7 @@ def memory_at(encoder,d,t,history,features):
         js=missing[offset:offset+4]
         rgb=d['images'][js].to(d['low'].device)
         low=d['low'][js]
-        if torch.is_grad_enabled():
+        if torch.is_grad_enabled() and not getattr(encoder, "external_checkpoint", False):
             tokens=checkpoint(encoder.frame_tokens,rgb,low,use_reentrant=False)
         else:
             tokens=encoder.frame_tokens(rgb,low)
@@ -74,7 +76,7 @@ def memory_at(encoder,d,t,history,features):
     keys=sorted(features)
     frames=torch.stack([features[j] for j in keys])[None]
     lag=torch.tensor([t-j for j in keys],device=frames.device)
-    if torch.is_grad_enabled():
+    if torch.is_grad_enabled() and not getattr(encoder, "external_checkpoint", False):
         memory,_=checkpoint(encoder.history_memory,frames,lag,use_reentrant=False)
     else:
         memory,_=encoder.history_memory(frames,lag)
@@ -86,12 +88,14 @@ def advance(renderer,encoder,decoder,d,t,pose,features,history,*,details=None):
         return None,'missing_image'
     if t==0 and (not len(d['initial_pose']) or not d['observed'][0].any()):
         return None,'initial_no_evidence'
-    memory=memory_at(encoder,d,t,history,features)
+    with region("encoder"):
+        memory=memory_at(encoder,d,t,history,features)
     if details is not None:
         details['memory']=memory
     dev=memory.device
     if t==0:
-        path,s,_=two_passes(renderer,decoder,memory,d,0,as_tensor(d['initial_pose'],dev),d['initial_mask'])
+        with region("two_refinements"):
+            path,s,_=two_passes(renderer,decoder,memory,d,0,as_tensor(d['initial_pose'],dev),d['initial_mask'])
         usable=np.flatnonzero(np.isfinite(s['cost']))
         if not len(usable):
             return None,'initial_illegal'
@@ -108,7 +112,8 @@ def advance(renderer,encoder,decoder,d,t,pose,features,history,*,details=None):
     pred=masks[0] & valid
     pair=np.stack((obs,pred),axis=1).astype(np.float32)
     channels=np.concatenate((pair,(pair[:,0]-pair[:,1])[:,None]),axis=1)
-    output=decoder(memory,as_tensor(channels[None],dev),pose,as_tensor(d['opening_m'][t:t+1],dev))
+    with region("decoder"):
+        output=decoder(memory,as_tensor(channels[None],dev),pose,as_tensor(d['opening_m'][t:t+1],dev))
     _,legal=render_masks(renderer,output.detach().cpu().double().numpy(),d,t)
     return output, 'ok' if legal[0] else 'illegal_update'
 

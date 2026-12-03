@@ -939,3 +939,103 @@ Critic 的 target 为同批未标准化 GAE 加旧 value。前后用旧 value �
 旧孔沿 v1 的训练 Capture 为 2/74、评估 0/4。该实验的密集权重为 1，采用原孔沿初态及 v1 捕获计奖规则。旧孔沿 v2 使用相同的 0.01 权重与失败子步规则，中断前 3 轮全部 60 次尝试均未捕获。近孔口训练在首轮更新前的 5 个可执行回合已经全部捕获，最终确定性评估为 Capture 3/4、精密成功 0/4。初态分布和评估种子均已变化。本次结果说明近孔口分布更容易产生捕获，尚无精密插入成功证据。
 
 本实验训练用时 27 分 08 秒，确定性评估及同轨迹重放用时 3 分 23 秒。两者均正常退出。第 5 轮模型及两套优化器状态位于 `~/.cache/pose_while_inserting/joint-ppo/near-hole-reset-v1/joint.pt`，同目录的 `training.csv`、`updates.csv`、`evaluation.csv`、`pose_controls.csv` 和逐回合 NPZ 保留实测数据。
+
+## 阶段 C · 近孔口任务的并行采集与 PPO 基准
+
+基线为 `f904d59`。各吞吐档从 `continuation/joint.pt` 加载感知模型和 Actor，使用相同初始化的新 Critic。每档采满 256 个实际动作，执行一个 PPO epoch。就绪环境从全局动作预算中取下一步，已经下发的动作完成后按各自下一观测计算 bootstrap。预算耗尽时，进行中的前奏单列为中断。此前的 `near-hole-reset-v1` 保留。结果目录为 `~/.cache/pose_while_inserting/joint-ppo/parallel-infra-v1/`。
+
+`InteractiveScene` 在同一个应用中克隆物理场景并过滤跨环境碰撞。每个 FR3 有独立的关节状态、OSC、配对接触视图、参考深度、历史、递推、动作随机数生成器和奖励状态。所有左右相机进入同一个 RTX tiled render product，按完整 prim 路径拆分，重置时逐像素核对空载参考面。各环境在物理步、渲染及网络调用处交还控制权。同一时刻就绪的环境共用一次 PhysX 步进与一批网络前向，一个环境的前奏可以和另一个环境的策略动作重叠。首条近孔口前奏命令对齐到共同的五子步边界，交接仍须通过原容差与夹持检查。每个子步均执行原接触保护。
+
+每帧只提取一次观测 mask；全库按 32 个候选分块光线查询，缓存该帧的有效域、边界和边界距离场。双向欧式边界距离、Dice、合法性、固定行号同分排序及 pose 去重均沿用原定义。PPO 按 episode 单独计算 GAE，每个 minibatch 按其最新参数重放一次各自所需的最长前缀，保留片段起点的分离状态。梯度片段重新计算最长 30 帧的特征和当前 log-prob，最多连续回传 8 步。联合优化器一更新即丢弃该组前缀。训练以两个片段为一组聚合有梯度前向，Critic 使用整个 minibatch 的对应特权状态和价值目标。
+
+复现时在项目根目录使用已激活的 `pose2insert`，沿用本机缓存的官方资产根目录。各模式只写本基准的同名子目录。对照档次应依序运行并检查上一档结果。
+
+```bash
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2
+infra() {
+  python -u scripts/run_00015.py --joint-ppo "infra-$1" --headless --enable_cameras \
+    --kit_args="--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+}
+infra original
+infra regression
+infra single
+infra double
+infra four
+infra regression
+infra initial
+infra trained
+```
+
+每个采集更新档的 `episodes.csv`、`updates.csv`、`profile.json`、逐回合 NPZ 与 `benchmark.pt` 可分别核对动作、更新和耗时。多环境另存 `concurrency.json`（共享物理步上各环境所处阶段和实际网络批大小）与 `actor_only_grad.csv`。checkpoint 含模型、两套优化器、打乱采样 RNG 与各环境的下一 reset seed 和动作 RNG。每卡显存与利用率用 `nvidia-smi --query-gpu=timestamp,memory.used,utilization.gpu --format=csv,noheader,nounits -l 1` 每秒采样；下表按基准工作区间筛选，包含同卡其他进程。
+
+单环境按作用域同时记录 `perf_counter` 和 CUDA Event，结束时同步再读取。嵌套区间允许重叠，CUDA Event 的流时间包含提交间隙。单独的 40 动作 CUPTI 采样将 CUDA 内核、内存复制及显式主机等待分别按时间区间取并集；RTX 图形队列使用墙钟计时。编译与运行命令如下。
+
+```bash
+P="$CONDA_PREFIX/lib/python3.11/site-packages"
+D="$P/nvidia"
+B="$HOME/.cache/pose_while_inserting/joint-ppo/parallel-infra-v1"
+mkdir -p "$B"
+g++ -O2 -std=c++17 -shared -fPIC scripts/cuda_intervals.cpp \
+  -I"$D/cuda_cupti/include" -I"$D/cuda_runtime/include" -I"$P/triton/backends/nvidia/include" \
+  -L"$D/cuda_cupti/lib" -Wl,-rpath,"$D/cuda_cupti/lib" -l:libcupti.so.12 -o "$B/cuda_intervals.so"
+infra activity
+```
+
+原始单环境 256 动作的墙钟计时如下。Encoder 和 Decoder 包含采集、前缀和有梯度训练中的调用；活动采样的 `rollout/*` 可单独核对在线阶段。因保护条件提前结束的动作保留其实际子步数。
+
+|作用域|次数|P50 ms|P95 ms|合计 s|
+|---|---:|---:|---:|---:|
+|物理 reset 全流程|8|34974.16|36946.17|277.882|
+|有重力抓持|8|8523.79|8802.12|68.498|
+|近孔口前奏|8|26455.77|28141.56|209.239|
+|首帧 RGB 采集|5|21.32|23.23|0.109|
+|接触 mask|261|10.68|13.78|2.913|
+|全库 Top-8|5|6227.54|6349.14|31.088|
+|首帧两轮精化|40|48.61|92.11|2.425|
+|历史 Encoder|1421|1.18|2.53|2.467|
+|单轮 Decoder|1381|1.29|1.88|2.015|
+|Actor|261|0.54|1.40|0.174|
+|一策略动作的物理子步及监测|256|123.97|194.60|34.954|
+|PPO 无梯度前缀|35|200.46|505.32|7.836|
+|TBPTT 正反向|35|197.24|440.46|7.179|
+|Critic 正反向|35|1.74|2.91|0.064|
+|Critic optimizer step|5|0.21|0.36|0.001|
+|保存 checkpoint|1|26.15|26.15|0.026|
+
+在原始路径单独采集的 40 动作 GPU 活动探针中，物理 reset 墙钟 40.00 s，CUDA 内核活跃 26.89 s，显式主机同步 0.57 s；全库检索分别为 6.55、2.48、2.56 s；PPO 更新分别为 2.35、0.84、0.27 s。在线历史 Encoder 的墙钟 P50/P95 为 1.88/2.66 ms，递推 Decoder 为 1.82/4.12 ms。每次 WS 四次视图渲染的墙钟 P50/P95 为 16.66/18.18 ms，后续光学映射为 1.48/2.75 ms。各作用域的 GPU、复制、同步、墙钟 P50/P95 与总量见 `activity/profile.json`。这次额外跟踪不计入 256 动作吞吐比较。
+
+固定观测回归使用 64102、64103 的 118 个真实动作。逐候选全库代价、几何有效数、Top-8 的固定 ID 和 mask 均通过对照；两个真实首帧的标量/分块检索分别耗时 6.30/0.65 s 和 6.07/0.63 s。在相同输入和 minibatch 下，精化 pose、Actor 均值、新 log-prob、参数梯度最大绝对差分别为 5.96e-8、2.98e-8、2.98e-7、6.76e-8。实际训练批上前缀重放由 7.84 降至 4.64 s，整个更新由 15.14 降至 11.89 s。两次单环境物理运行中 256 个动作、旧 log-prob、旧 value、奖励、在线 pose、事件与物理步号均逐步相同。
+
+初始 Actor 与 `near-hole-reset-v1/joint.pt` 第 5 轮 Actor 都在同一组近孔口 reset 上重新确定性执行。第 5 轮的动作数、终止原因、初始化 ID、事件步号、峰值载荷、末态误差和回报与旧评估逐回合一致。下表列出首次 Capture 动作号、实际动作数和结束原因，四个尝试均计入分母。
+
+|seed|初始策略|第 5 轮策略|
+|---|---|---|
+|66201|13 / 42 / 过载|19 / 64 / 过载|
+|66202|13 / 51 / 过载|19 / 70 / 持物越界|
+|66203|无 / 0 / reset 未交接|无 / 0 / reset 未交接|
+|66204|12 / 43 / 过载|18 / 70 / 过载|
+
+两种策略均为 Capture 3/4、精密 Success 0/4。起始策略已经能在这三个 reset 取得 Capture，这组结果没有显示五轮 PPO 提高了捕获率。
+
+采集吞吐包含 reset、失败前奏、实时感知和轨迹保存。端到端吞吐额外包含一个 PPO epoch 与 checkpoint 写入，两个口径均从模型和场景就绪开始计时。显存与利用率取本次基准工作区间的每秒整卡样本。回合耗时取实际有动作、完整结束回合的中位数，首帧耗时取成功交接回合的中位数。
+
+|物理环境|入批/重放动作|有效回合/reset 失败|采集 s|采集 actions/s|回合/首帧 s|PPO 更新 s|联合/Critic 步|端到端 actions/s|峰值 GiB / 平均 GPU 利用率|
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+|原始单环境|256/256|5/3|356.91|0.717|48.37/6.31|15.14|5/5|0.688|9.74 / 78.0%|
+|优化单环境|256/256|5/3|331.53|0.772|42.84/0.72|11.89|5/5|0.745|9.74 / 81.3%|
+|双环境|256/256|6/3|231.37|1.106|48.52/0.73|11.31|5/5|1.055|10.03 / 73.5%|
+|四环境|256/256|7/1|122.62|2.088|65.52/0.76|10.72|5/5|1.919|10.25 / 64.2%|
+
+双环境各槽动作数为 [208, 48]。共享物理步共 7857 次，至少两槽同时处于策略阶段 159 次，策略/前奏并存 948 次，预算末中断前奏 1 个。Actor 的实际批大小与调用数为单槽 200 次、双槽 31 次。共享仿真步 P50/P95 19.60/20.62 ms，单次共享 RTX 渲染 4.35/5.55 ms，minibatch 2.41/3.11 s。
+
+双环境 Actor-only 梯度范数分别为 z→Encoder 0.4613、pose→Encoder 1.193e-05、pose→Decoder 0.003772。Pose 与 SDF 对 Decoder 的梯度范数为 0.8232 和 0.1425。槽 0,1 分别求出的 Actor 输出层梯度与实际 minibatch 聚合梯度最大差 1.5e-08；Critic 单独反传对共享模型和 Actor 无梯度。
+
+四环境各槽动作数为 [91, 16, 79, 70]。共享物理步共 3097 次，至少两槽同时处于策略阶段 442 次，策略/前奏并存 598 次，预算末中断前奏 1 个。Actor 的实际批大小与调用数为单槽 55 次、双槽 74 次、四槽 15 次。共享仿真步 P50/P95 19.96/29.35 ms，单次共享 RTX 渲染 4.65/5.97 ms，minibatch 2.29/3.11 s。
+
+四环境 Actor-only 梯度范数分别为 z→Encoder 1.149、pose→Encoder 3.493e-05、pose→Decoder 0.01056。Pose 与 SDF 对 Decoder 的梯度范数为 0.7873 和 0.1536。槽 0,1,2,3 分别求出的 Actor 输出层梯度与实际 minibatch 聚合梯度最大差 1.5e-08；Critic 单独反传对共享模型和 Actor 无梯度。
+
+原始、优化单环境、双环境、四环境的总墙钟依次为 372.10、343.45、242.76、133.40 s。相同的 256 动作预算下，四环境采集吞吐为原始单环境的 2.91 倍，端到端为 2.79 倍。各档遇到的失败数和前奏长度不同，速度比对应本批实际工作量。物理时钟维持 240 Hz，策略每 5 个物理步下发，仿真策略频率 48 Hz。采集每一秒墙钟，四档共享物理时钟分别推进 0.156、0.168、0.141、0.105 秒；动作吞吐计入同时执行策略的所有环境。
+
+各环境沿用相同固定 seed 的目标采样规则。与单环境共同成功交接的 seed 上，双／四环境实测 XY 分量最大差 0.0078／0.0048 mm、旋转向量分量最大差 0.0050／0.0096°、间隙最大差 0.0236／0.0159 mm。各自都通过原始首帧检查。用各环境归档的动作后真值重查 SDF/SAPU 并加回各子步事件，双／四环境与所发奖励的最大差为 2.77e-7／1.83e-6。把各槽的观测和已执行动作分开逐帧重放，两个档次各核对 256 个动作，首帧入选 ID 全部相同。双／四环境在线 pose 分量的最大差为 5.97e-8／2.61e-5，拆槽重放与在线采集的 log-prob 最大差为 4.77e-7／5.01e-6，value 最大差均为 7.46e-9。详见 `regression/physical_comparison.json`。
+
+在这套 Sim 5.1 安装中，原生物理复制绑定在解释器退出时仍持有 Python 对象。最终使用 `InteractiveScene.clone_environments` 克隆 USD、显式过滤碰撞，PhysX 将各副本解析到同一 GPU 场景（`replicate_physics=False`）。双、四环境都已走完物理采集、反传、保存、关闭并以状态 0 退出。

@@ -90,7 +90,7 @@ def select_distinct(poses, cost, *, top_k=8, position_m=0.0004, rotation_rad=np.
     return np.array(keep, dtype=np.intp)
 
 
-def retrieve_top8(renderer, poses, observed, joints, reference_m, valid, available):
+def retrieve_top8(renderer, poses, observed, joints, reference_m, valid, available, *, batched=True):
     """Exact retrieval at this frame's measured aperture. Indices are immutable library rows."""
     if poses.ndim != 2 or poses.shape[1] != 7 or not len(poses):
         raise ValueError('Expected a nonempty fixed Nx7 pose library')
@@ -103,14 +103,30 @@ def retrieve_top8(renderer, poses, observed, joints, reference_m, valid, availab
     normalized = np.empty_like(dice)
     flags = np.empty(n, bool)
     packed = np.empty((n, *observed.shape[:-1], (observed.shape[-1]+7)//8), dtype=np.uint8)
-    for i, pose in enumerate(poses):
-        rendering = renderer.render_contact(pose, joints, reference_m, valid)
-        flags[i] = rendering['candidate_valid']
-        mask = rendering['contact']
-        score = compare_masks(observed, mask, valid, available, flags[i], return_channels=False)
-        cost[i], dice[i] = score['cost'], score['dice']
-        boundary[i], normalized[i] = score['boundary_px'], score['boundary_norm']
-        packed[i] = np.packbits(mask, axis=-1)
+    if batched and str(renderer.device).startswith("cuda"):
+        import torch
+        from .library_cuda import FrameScore
+        scorer = FrameScore(observed, valid, available, renderer.device)
+        ref = torch.as_tensor(reference_m, device=renderer.device)
+        domain = torch.as_tensor(valid, device=renderer.device)
+        for j in range(0,n,32):
+            sl = slice(j,min(j+32,n))
+            masks, legal = renderer.contact_batch(poses[sl], joints, ref, domain)
+            c, d, dist = scorer(masks,legal)
+            results = torch.cat((c[:,None],d,dist,legal[:,None]),1).cpu().numpy()
+            cost[sl], dice[sl], boundary[sl], flags[sl] = results[:,0],results[:,1:3],results[:,3:5],results[:,5]
+            packed[sl] = np.packbits(masks.cpu().numpy(),axis=-1)
+        normalized[:] = boundary / scorer.diag
+        score = dict(available=scorer.usable, contact_evidence=(observed & valid).any(axis=(1,2)) & scorer.usable)
+    else:
+        for i, pose in enumerate(poses):
+            rendering = renderer.render_contact(pose, joints, reference_m, valid)
+            flags[i] = rendering['candidate_valid']
+            mask = rendering['contact']
+            score = compare_masks(observed, mask, valid, available, flags[i], return_channels=False)
+            cost[i], dice[i] = score['cost'], score['dice']
+            boundary[i], normalized[i] = score['boundary_px'], score['boundary_norm']
+            packed[i] = np.packbits(mask, axis=-1)
     ids = select_distinct(poses, cost)
     masks = np.unpackbits(packed[ids], axis=-1, count=observed.shape[-1]).astype(bool)
     channels = compare_masks(observed, masks, valid, available, flags[ids])['channels']

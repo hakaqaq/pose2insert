@@ -11,6 +11,7 @@ from isaaclab.sensors import TiledCamera, TiledCameraCfg
 from isaaclab.sim import PinholeCameraCfg
 from isaaclab_contrib.sensors.tacsl_sensor import VisuoTactileSensor, VisuoTactileSensorCfg
 
+from .infra_timing import region
 from .contact_masks import CONTACT_M, geometric_mask
 from .grasp_00015 import PAD_SIZE
 from .xense import LINKS
@@ -40,7 +41,7 @@ class WSDepthSensor(VisuoTactileSensor):
         self._data.tactile_depth_image = self._camera_sensor.data.output[KEY]
 
 
-def install(stage, root):
+def install(stage, root, *, create_sensor=True):
     for link in LINKS:
         base = f'{root}/{link}/WS/Sensor'
         face = base + '/NominalContact'
@@ -66,6 +67,10 @@ def install(stage, root):
         datum.CreateFaceVertexIndicesAttr([0, 1, 2, 3])
         datum.CreateFaceVertexCountsAttr([4])
         datum.CreateSubdivisionSchemeAttr('none')
+    return sensor_for_root(root) if create_sensor else None
+
+
+def sensor_for_root(root):
     # A single RTX tiled product captures both moving cameras in the same render.
     pair = f'{root}/fr3_.*finger/WS/Sensor/NominalContact'
     camera = TiledCameraCfg(
@@ -111,7 +116,8 @@ class GelSightProxy:
 
 
 class PairedObservation:
-    def __init__(self, sensor, *, rgb_device=None):
+    def __init__(self, sensor, *, rgb_device=None, robot_path=None):
+        self.robot_path = robot_path
         self.sensor = sensor
         self.reference = None
         self.optics = GelSightProxy(rgb_device) if rgb_device is not None else None
@@ -121,14 +127,27 @@ class PairedObservation:
         """Return synchronized CPU arrays. Set the reference only with an empty view."""
         # Render both views at the same completed physics tick, including after teleports.
         step = ctx.current_time_step_index
-        for _ in range(4):
-            ctx.render()
+        with region("rgb_views"):
+            for _ in range(4):
+                ctx.render()
         sensor = self.sensor
         # Read the actual tiled-camera order and expose a fixed left/right interface.
-        links = [str(camera.GetPath()).split('/')[-5] for camera in sensor._camera_sensor._sensor_prims]
-        order = [links.index(link) for link in LINKS]
+        paths = [str(camera.GetPath()) for camera in sensor._camera_sensor._sensor_prims]
+        if self.robot_path:
+            order = [paths.index(f'{self.robot_path}/{link}/WS/Sensor/NominalContact/DepthCamera') for link in LINKS]
+        else:
+            links = [p.split('/')[-5] for p in paths]
+            order = [links.index(link) for link in LINKS]
         if set_reference:
-            self.reference = sensor.get_initial_render()[KEY][order, :, :, 0].cpu().numpy()
+            if self.robot_path:
+                camera = sensor._camera_sensor
+                camera.update(ctx.get_physics_dt(), force_recompute=True)
+                self.reference = camera.data.output[KEY][order, :, :, 0].cpu().numpy()
+                if not np.allclose(self.reference, STANDOFF + ENVELOPE, atol=5e-6, rtol=0):
+                    raise RuntimeError(f'{self.robot_path}: optical datum missing at an unloaded camera: '
+                                       f'{np.percentile(self.reference, [0, 50, 95])}')
+            else:
+                self.reference = sensor.get_initial_render()[KEY][order, :, :, 0].cpu().numpy()
         if self.reference is None:
             raise RuntimeError('Capture a no-contact reference before sampling the WS pair')
         sensor.update(ctx.get_physics_dt(), force_recompute=True)
@@ -145,7 +164,8 @@ class PairedObservation:
                     depth_delta_m=diff, height_m=height, valid=valid)
 
         if self.optics:
-            frame['rgb'] = self.optics.render(np.where(valid, height, 0))
+            with region('rgb_optics'):
+                frame['rgb'] = self.optics.render(np.where(valid, height, 0))
         return frame
 
     def capture(self, ctx, phase, joints, gap, *, pair_load, plug_tcp):

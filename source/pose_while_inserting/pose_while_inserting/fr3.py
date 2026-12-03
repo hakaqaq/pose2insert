@@ -172,8 +172,17 @@ def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, tou
         socket_world = np.array([1.04318035,0.,.54356784])-rotation.apply([.00510 if sequences or joint_ppo=='check' else .00015,0.,.0264])
         cfg = replace(cfg, socket_pos=tuple(socket_world))
     sim_ctx = sim.SimulationContext(sim.SimulationCfg(dt=cfg.dt, device=device))
-    socket, plug = create_scene(sim_ctx, cfg)
-    robot_cfg = ROBOT.copy()
+    nenv = {"infra-double": 2, "infra-four": 4}.get(joint_ppo, 1)
+    scene = None
+    root = "/World"
+    if nenv > 1:
+        from isaaclab.scene import InteractiveScene, InteractiveSceneCfg
+        # Clone the USDs and parse each into the same GPU PhysX scene. The Sim 5.1
+        # native replication binding retains a Python callback past interpreter teardown.
+        scene = InteractiveScene(InteractiveSceneCfg(num_envs=nenv, env_spacing=2.0, replicate_physics=False))
+        root = scene.env_prim_paths[0]
+    socket, plug = create_scene(sim_ctx, cfg, root)
+    robot_cfg = ROBOT.replace(prim_path=root + "/FR3")
     if xense or grasp:
         from .xense import INITIAL, install, check_motion
         robot_cfg.init_state.joint_pos.update(dict.fromkeys(FINGERS, INITIAL))
@@ -195,10 +204,18 @@ def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, tou
         observation = None
         if observe:
             from .ws_observation import PairedObservation, install as install_observation
-            observation = PairedObservation(install_observation(sim_ctx.stage, robot_cfg.prim_path), rgb_device=device if rgb else None)
+            sensor = install_observation(sim_ctx.stage, robot_cfg.prim_path, create_sensor=scene is None)
+            if sensor is not None:
+                observation = PairedObservation(sensor, rgb_device=device if rgb else None)
+        if scene is not None:
+            from .parallel_scene import run_clones
+            return run_clones(app, sim_ctx, scene, robot, socket, plug, faces, joint_ppo)
         sim_ctx.reset()
         if joint_ppo:
             from .ppo_env import AssemblyEnv
+            infra = joint_ppo if joint_ppo.startswith('infra-') else None
+            if infra:
+                joint_ppo = 'near-hole-train'
             near_hole = joint_ppo.startswith('near-hole-')
             if near_hole:
                 joint_ppo = joint_ppo.replace('near-hole-', 'hybrid-v2-', 1)
@@ -210,7 +227,10 @@ def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, tou
                             stabilized=joint_ppo not in ('check', 'slip-check'),
                             entry_reset=joint_ppo in ('train', 'evaluate', 'continue', 'continue-eval', 'reset-check', 'reward-check', 'hybrid-check', 'hybrid-train', 'hybrid-continue', 'hybrid-evaluate'))
             try:
-                if near_hole and joint_ppo == 'hybrid-check':
+                if infra:
+                    from .infra_bench import run_benchmark
+                    run_benchmark(env, infra)
+                elif near_hole and joint_ppo == 'hybrid-check':
                     from .joint_ppo import run
                     run(env, 'near-hole-check')
                 elif joint_ppo == 'hybrid-check':

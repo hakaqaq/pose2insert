@@ -7,6 +7,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import perf_counter
 
+from .infra_timing import region
+
 import numpy as np
 import torch
 from isaaclab.utils.math import quat_apply, quat_conjugate, quat_mul
@@ -143,7 +145,8 @@ class Episode:
     def append(self, obs, extractor, background, device):
         d = self.d
         i = self.n
-        observed = extractor.extract(obs["rgb"], background, obs["valid"], obs["available"])
+        with region("mask"):
+            observed = extractor.extract(obs["rgb"], background, obs["valid"], obs["available"])
         low = np.r_[obs["arm_q"], obs["tcp_in_fixture"], obs["opening_m"], obs["previous_action"]]
         if i == 0:
             d["images"] = torch.empty((self.capacity, *obs["rgb"].shape), dtype=torch.uint8)
@@ -241,7 +244,7 @@ def csvout(name, rows):
 
 
 @torch.no_grad()
-def collect(env, models, renderer, library, extractor, bg, seed, limit, deterministic, *, initial_only=False):
+def collect(env, models, renderer, library, extractor, bg, seed, limit, deterministic, *, initial_only=False, batched_retrieval=True, reserve_action=None):
     wall_start = perf_counter()
     enc, dec, actor, critic = models
     enc.eval()
@@ -251,7 +254,8 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
     e.reward_fields = (*REWARD_FIELDS, *env.reward.extra_fields)
     e.difficulty = "near_hole" if env.near_hole else "rim_contact"
     try:
-        obs = env.reset(seed)
+        with region("reset"):
+            obs = env.reset(seed)
     except RimResetFailure as exc:
         e.reason, e.reset_error = "reset_failed", str(exc)
         e.init_id, e.first_precise_s = -1, None
@@ -272,15 +276,16 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
         e.append(obs, extractor, bg, device)
         d = e.d
         if t == 0:
-            r = retrieve_top8(
-                renderer,
-                library,
-                d["observed"][0],
-                obs["joint_position_m"],
-                obs["reference_m"],
-                obs["valid"],
-                obs["available"],
-            )
+            with region("retrieve"):
+                r = retrieve_top8(
+                    renderer,
+                    library,
+                    d["observed"][0],
+                    obs["joint_position_m"],
+                    obs["reference_m"],
+                    obs["valid"],
+                    obs["available"], batched=batched_retrieval,
+                )
             d.update(
                 initial_ids=r["index"], initial_mask=r["candidate_mask"], initial_pose=library[r["index"]]
             )
@@ -305,8 +310,15 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
         if initial_only:
             return e
         if status == "ok":
-            mean = actor(detail["memory"][:, -1], d["low"][t : t + 1], pose)
-            pre = mean if deterministic else actor.dist(mean).sample()
+            with region("actor"):
+                mean = actor(detail["memory"][:, -1], d["low"][t : t + 1], pose)
+            if deterministic:
+                pre = mean
+            elif hasattr(env, "action_rng"):
+                noise = torch.randn(mean.shape, device=mean.device, generator=env.action_rng)
+                pre = mean + actor.dist(mean).scale * noise
+            else:
+                pre = actor.dist(mean).sample()
             action = pre.tanh()[0].cpu().numpy()
             logp = actor.logprob(mean, pre).item()
         elapsed = (perf_counter() - tic) * 1000
@@ -328,6 +340,11 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
                     (env.distance()[1] * 1000, env.distance()[2] * 1000, math.degrees(env.distance()[3])),
                 )
             )
+            break
+        if reserve_action is not None and not reserve_action(t):
+            # The next observation and its privileged bootstrap were just computed.
+            e.transitions[-1]["truncated"] = True
+            e.reason = "batch_cut"
             break
         obs, reward, term, trunc, info = env.step(action)
         trunc = bool(not term and (trunc or t + 1 == limit))
@@ -434,7 +451,24 @@ def value_fit(critic, episodes):
     return fit
 
 
-def update(episodes, models, opts, renderer, sdf, round_id, c, rng):
+@torch.no_grad()
+def prefix_states(group, renderer, enc, dec):
+    starts = {}
+    for episode, start, _ in group:
+        starts.setdefault(episode, set()).add(start)
+    states = {}
+    for episode, times in starts.items():
+        pose, status, features = None, "ok", {}
+        last = max(times)
+        for t in range(last+1):
+            if t in times:
+                states[episode,t] = (pose,status)
+            if t != last and status == "ok":
+                pose,status = advance(renderer,enc,dec,episode.d,t,pose,features,enc.cfg.history)
+    return states
+
+
+def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_prefix=True, parallel_training=False):
     enc, dec, actor, critic = models
     joint_opt, value_opt = opts
     enc.train()
@@ -452,78 +486,93 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng):
     audit = {}
     joint_steps = 0
     for offset in range(0, len(chunks), c.minibatch // BPTT):
-        group = chunks[offset : offset + c.minibatch // BPTT]
-        size = sum(end - start for _, start, end in group)
-        joint_opt.zero_grad()
-        value_opt.zero_grad()
-        used = 0
-        for e, start, end in group:
-            d = e.d
-            pose = None
-            feat = {}
-            with torch.no_grad():
-                for i in range(start):
-                    pose, status = advance(renderer, enc, dec, d, i, pose, feat, enc.cfg.history)
-                    if status != "ok":
-                        break
-            # A newly illegal replay has no action density under this tracker.
-            # Report its count explicitly. Its privileged value target is still trainable.
-            reachable = start == 0 or status == "ok"
-            feat.clear()
-            pi = []
-            aux = []
-            for t in range(start, end):
-                if not reachable:
-                    break
-                detail = {}
-                pose, status = advance(
-                    renderer, enc, dec, d, t, pose, feat, enc.cfg.history, details=detail
-                )
-                if status != "ok":
-                    break
-                r = e.transitions[t]
-                z = detail["memory"][:, -1]
-                low = d["low"][t : t + 1]
-                pre = as_tensor(r["pre"], z.device)[None]
+        with region("minibatch"):
+            group = chunks[offset : offset + c.minibatch // BPTT]
+            size = sum(end - start for _, start, end in group)
+            joint_opt.zero_grad()
+            value_opt.zero_grad()
+            used = 0
+            states = {}
+            if shared_prefix:
+                with region("prefix"):
+                    states = prefix_states(group, renderer, enc, dec)
+            if parallel_training:
+                from .parallel_update import backward_group
+                used = backward_group(group, states, models, renderer, sdf, c, size, metrics, audit)
+            for e, start, end in (() if parallel_training else group):
+                d = e.d
+                pose = None
+                feat = {}
+                if shared_prefix:
+                    pose, status = states[e, start]
+                else:
+                    status = "ok"
+                    with region("prefix"), torch.no_grad():
+                        for i in range(start):
+                            pose, status = advance(renderer, enc, dec, d, i, pose, feat, enc.cfg.history)
+                            if status != "ok":
+                                break
+                # A newly illegal replay has no action density under this tracker.
+                # Report its count explicitly. Its privileged value target is still trainable.
+                reachable = start == 0 or status == "ok"
+                feat.clear()
+                pi = []
+                aux = []
+                with region("tbptt"):
+                    for t in range(start, end):
+                        if not reachable:
+                            break
+                        detail = {}
+                        pose, status = advance(
+                            renderer, enc, dec, d, t, pose, feat, enc.cfg.history, details=detail
+                        )
+                        if status != "ok":
+                            break
+                        r = e.transitions[t]
+                        z = detail["memory"][:, -1]
+                        low = d["low"][t : t + 1]
+                        pre = as_tensor(r["pre"], z.device)[None]
 
-                loss, ratio = ppo_loss(actor, z, low, pose, pre, r, c.clip)
-                if round_id == 1 and not audit and c.seed == 32010:
-                    direct, _ = ppo_loss(actor, z, low, pose.detach(), pre, r, c.clip)
-                    via_pose, _ = ppo_loss(actor, z.detach(), low, pose, pre, r, c.clip)
-                    audit = dict(
-                        z_to_encoder=grad_norm(direct, enc),
-                        pose_to_decoder=grad_norm(via_pose, dec),
-                        pose_to_encoder=grad_norm(via_pose, enc),
-                        z_only_to_decoder=grad_norm(direct, dec),
+                        loss, ratio = ppo_loss(actor, z, low, pose, pre, r, c.clip)
+                        if round_id == 1 and not audit and c.seed == 32010:
+                            direct, _ = ppo_loss(actor, z, low, pose.detach(), pre, r, c.clip)
+                            via_pose, _ = ppo_loss(actor, z.detach(), low, pose, pre, r, c.clip)
+                            audit = dict(
+                                z_to_encoder=grad_norm(direct, enc),
+                                pose_to_decoder=grad_norm(via_pose, dec),
+                                pose_to_encoder=grad_norm(via_pose, enc),
+                                z_only_to_decoder=grad_norm(direct, dec),
+                            )
+                            print("ACTOR_ONLY_GRAD", audit, flush=True)
+                        losses = terms(sdf, d, t, pose, enc.cfg)
+                        aux.append(
+                            c.pose_weight * (losses[0] + c.rot_weight * losses[1]) + c.sdf_weight * losses[2]
+                        )
+                        pi.append(loss)
+                        metrics.append((loss.item(), *losses.detach().tolist(), ratio.item()))
+                    if pi:
+                        (torch.stack(pi).sum() / size + torch.stack(aux).sum() / size).backward()
+                        used += len(pi)
+                with region("critic_backward"):
+                    ids = slice(start, end)
+                    dev = d["low"].device
+                    v = critic(
+                        d["low"][ids],
+                        *(as_tensor(d[k][ids], dev) for k in ("arm_dq", "label_pose", "label_sdf_m")),
                     )
-                    print("ACTOR_ONLY_GRAD", audit, flush=True)
-                losses = terms(sdf, d, t, pose, enc.cfg)
-                aux.append(
-                    c.pose_weight * (losses[0] + c.rot_weight * losses[1]) + c.sdf_weight * losses[2]
+                    target = as_tensor([r["ret"] for r in e.transitions[ids]], dev)
+                    ((v - target).square().sum() / size).backward()
+            if used:
+                torch.nn.utils.clip_grad_norm_(
+                    [*enc.parameters(), *dec.parameters(), *actor.parameters()],
+                    c.grad_limit,
+                    error_if_nonfinite=True,
                 )
-                pi.append(loss)
-                metrics.append((loss.item(), *losses.detach().tolist(), ratio.item()))
-            if pi:
-                (torch.stack(pi).sum() / size + torch.stack(aux).sum() / size).backward()
-                used += len(pi)
-            ids = slice(start, end)
-            dev = d["low"].device
-            v = critic(
-                d["low"][ids],
-                *(as_tensor(d[k][ids], dev) for k in ("arm_dq", "label_pose", "label_sdf_m")),
-            )
-            target = as_tensor([r["ret"] for r in e.transitions[ids]], dev)
-            ((v - target).square().sum() / size).backward()
-        if used:
-            torch.nn.utils.clip_grad_norm_(
-                [*enc.parameters(), *dec.parameters(), *actor.parameters()],
-                c.grad_limit,
-                error_if_nonfinite=True,
-            )
-            joint_opt.step()
-            joint_steps += 1
-        torch.nn.utils.clip_grad_norm_(critic.parameters(), c.grad_limit, error_if_nonfinite=True)
-        value_opt.step()
+                joint_opt.step()
+                joint_steps += 1
+            torch.nn.utils.clip_grad_norm_(critic.parameters(), c.grad_limit, error_if_nonfinite=True)
+            with region("critic_step"):
+                value_opt.step()
     m = np.array(metrics)
     delta = [(module_vector(module) - x).norm().item() for module, x in zip(models, before)]
     result = dict(

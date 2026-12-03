@@ -94,6 +94,32 @@ class CandidateRenderer:
                        + np.sum(a*c, axis=1)*lb + np.sum(b*c, axis=1)*la)
         return abs(np.arctan2(numerator, denominator).sum()) > np.pi
 
+    def contact_batch(self, poses, joints, reference, valid):
+        """Paired pinhole rays for one block, same scalar geometry and clipping tests."""
+        finite = np.isfinite(poses).all(1) & (np.linalg.norm(poses[:,3:],axis=1) >= 1e-12)
+        safe = poses.copy()
+        safe[~finite] = [0,0,0,1,0,0,0]
+        T = np.broadcast_to(np.eye(4), (len(safe),4,4)).copy()
+        T[:,:3,:3] = Rotation.from_quat(safe[:,[4,5,6,3]]).as_matrix()
+        T[:,:3,3] = safe[:,:3]
+        sensor = self.zero.copy()
+        sensor[:,:3,3] += self.axes * joints[:,None]
+        inv = np.linalg.inv(np.linalg.inv(sensor) @ T[:,None])
+        rot = inv[:,:,:3,:3].swapaxes(-2,-1)
+        origin = inv[:,:,:3,3] - STANDOFF * rot[:,:,2]
+        for i,side in np.argwhere(((origin >= self.bounds[0]) & (origin <= self.bounds[1])).all(-1)):
+            finite[i] &= not self._inside_plug(origin[i,side])
+        if not hasattr(self, '_device_rays'):
+            self._device_rays = torch.as_tensor(self.dirs,device=self.device)
+        direction = (self._device_rays @ torch.as_tensor(rot,device=self.device)).float().contiguous()
+        start = torch.as_tensor(origin,device=self.device,dtype=torch.float32)[:,:,None].expand_as(direction).contiguous()
+        _,t,_,_ = raycast_mesh(start.flatten(0,1),direction.flatten(0,1),self.mesh,max_dist=CLIP[1]/self.dirs[:,2].min(),return_distance=True)
+        axial = (t.view(len(poses),2,-1)*self._device_rays[:,2]).reshape(len(poses),2,HEIGHT,WIDTH)
+        ok = torch.as_tensor(finite,device=self.device) & ~((axial < CLIP[0]) | axial.isnan()).flatten(1).any(1)
+        h = (reference-torch.minimum(reference,axial).float()-ENVELOPE).clamp_min(0)
+        ok &= ~((h > STANDOFF-CLIP[0]) & valid).flatten(1).any(1) & (reference.isfinite() | ~valid).all()
+        return (h > CONTACT_M) & valid & ok[:,None,None,None],ok
+
     def render_contact(self, pose, joints, reference_m, valid):
         """Recast from the pinholes so foreground beyond the allowed gel depth is observable."""
         return self._render(pose, joints, reference_m, valid, mask_only=True)

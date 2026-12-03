@@ -6,6 +6,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from time import perf_counter
 
+from .infra_timing import region
+
 import numpy as np
 import torch
 from scipy.spatial.transform import Rotation
@@ -71,6 +73,7 @@ class RimResetFailure(RuntimeError):
 class AssemblyEnv:
     def __init__(self, app, ctx, robot, socket, plug, faces, obs, *, stabilized=True, entry_reset=True, hybrid=False, scaled_hybrid=False, near_hole=False):
         self.trace = None
+        self.combine_contact_reads = True
         self.entry_reset = entry_reset
         from .candidate_00015 import cad_triangles
 
@@ -149,18 +152,19 @@ class AssemblyEnv:
         self.plug.data.default_root_state.copy_(self.parked)
         reset_robot(r, self.plug, r.data.default_joint_pos, r.data.default_joint_vel)
         self.ctx.forward()
-        demonstrate(
-            self.app,
-            self.ctx,
-            r,
-            self.socket,
-            self.plug,
-            120,
-            self.faces,
-            observation=self.obs,
-            sequence=self,
-            episode=0,
-        )
+        with region("gravity_grasp"):
+            demonstrate(
+                self.app,
+                self.ctx,
+                r,
+                self.socket,
+                self.plug,
+                120,
+                self.faces,
+                observation=self.obs,
+                sequence=self,
+                episode=0,
+            )
         if self.probe_rows is not None:
             self.probe_rows.append(self.probe_state("ik_end", self.measured()))
         r.write_joint_stiffness_to_sim(torch.zeros_like(self.k), joint_ids=self.arm)
@@ -180,7 +184,8 @@ class AssemblyEnv:
         self.last_distance = self.distance()[0]
         if self.entry_reset:
             if self.near_hole:
-                self.prepare_near_hole(rng)
+                with region("near_hole"):
+                    self.prepare_near_hole(rng)
             else:
                 self.prepare_rim_contact()
             self.desired = tuple(x.clone() for x in self.measured())
@@ -189,7 +194,8 @@ class AssemblyEnv:
             self.last_distance = self.distance()[0]
             self.initial_grasp = tuple(x.clone() for x in self.relative())
             self.initial_point = self.initial_grasp[0] + quat_apply(self.initial_grasp[1], self.grip_P)
-        observation = self.observe()
+        with region("first_rgb"):
+            observation = self.observe()
         if self.entry_reset:
             self.boundary = (self.validate_near_boundary(observation) if self.near_hole
                              else self.validate_rim_boundary(observation))
@@ -248,7 +254,12 @@ class AssemblyEnv:
             angular = Rotation.from_matrix(target_tcp[:3, :3] @ commanded[:3, :3].T).as_rotvec() + bias[3:]
             action = np.r_[np.clip(.5 * linear, -.00010, .00010) / ACTION_M,
                            np.clip(.5 * angular, -.0008, .0008) / ACTION_RAD]
-            _, _, term, _, info = self.step(action, image=False)
+            substeps = STRIDE
+            # Align only the first approach command; subsequent full five-tick commands
+            # share a policy clock while each clone keeps its own settling criterion.
+            if getattr(self.ctx, "align_policy_ticks", False):
+                substeps = -self.ctx.current_time_step_index % STRIDE or STRIDE
+            _, _, term, _, info = self.step(action, image=False, substeps=substeps)
             if term:
                 raise RimResetFailure(f"Near-hole preparation stopped: {info}")
         raise RimResetFailure(f"Near-hole handoff did not settle: {offset=}, {gap=}, {rot=}")
@@ -404,7 +415,8 @@ class AssemblyEnv:
             self.probe_cmd = tau[0].cpu().numpy().copy()
         r.set_joint_effort_target(tau, joint_ids=arm)
         r.write_data_to_sim()
-        self.ctx.step(render=False)
+        with region("physx_step"):
+            self.ctx.step(render=False)
         for entity in (r, self.socket, self.plug):
             entity.update(self.ctx.get_physics_dt())
 
@@ -424,73 +436,84 @@ class AssemblyEnv:
         dt = self.ctx.get_physics_dt()
         peak = net_peak = other_peak = 0.0
         reason = ""
-        for substep in range(substeps):
-            self._effort()
-            loads = []
-            for view in self.views:
-                f, _, _, _, n, off = view.get_contact_data(dt)
-                loads.append(f[off.item() : off.item() + n.item()].abs().sum().item())
-            v = self.views[0]
-            if self.trace is not None and loads[0] > 1.0e-4:
-                f, pts, normals, _, n, off = v.get_contact_data(dt)
-                i = off.item() + int(f[off.item() : off.item() + n.item()].abs().argmax())
-                point = quat_apply_inverse(self.fixture[1], pts[i : i + 1] - self.fixture[0])
-                normal = quat_apply_inverse(self.fixture[1], normals[i : i + 1])
-                self.trace.append(
-                    [
-                        self.count,
-                        substep + 1,
-                        self.ctx.current_time_step_index,
-                        loads[0],
-                        f[i].item(),
-                        *point[0].tolist(),
-                        *normal[0].tolist(),
-                    ]
+        with region("physics_policy" if not self.in_prelude else "physics_prelude"):
+            for substep in range(substeps):
+                self._effort()
+                loads = []
+                if self.combine_contact_reads:
+                    # Every view contains one body/filter pair. Mask the reported slice;
+                    # transfer all normal sums once without reading four CUDA counts separately.
+                    for view in self.views:
+                        f, _, _, _, n, off = view.get_contact_data(dt)
+                        ids = torch.arange(f.shape[0], device=f.device)
+                        active = (ids >= off.flatten()[0]) & (ids < (off+n).flatten()[0])
+                        loads.append(torch.where(active, f.flatten().abs(), 0.).sum())
+                    loads = torch.stack(loads).tolist()
+                else:
+                    for view in self.views:
+                        f, _, _, _, n, off = view.get_contact_data(dt)
+                        loads.append(f[off.item() : off.item() + n.item()].abs().sum().item())
+                v = self.views[0]
+                if self.trace is not None and loads[0] > 1.0e-4:
+                    f, pts, normals, _, n, off = v.get_contact_data(dt)
+                    i = off.item() + int(f[off.item() : off.item() + n.item()].abs().argmax())
+                    point = quat_apply_inverse(self.fixture[1], pts[i : i + 1] - self.fixture[0])
+                    normal = quat_apply_inverse(self.fixture[1], normals[i : i + 1])
+                    self.trace.append(
+                        [
+                            self.count,
+                            substep + 1,
+                            self.ctx.current_time_step_index,
+                            loads[0],
+                            f[i].item(),
+                            *point[0].tolist(),
+                            *normal[0].tolist(),
+                        ]
+                    )
+                friction, _, n, off = v.get_friction_data(dt)
+                net = (
+                    (
+                        v.get_contact_force_matrix(dt)[0, 0]
+                        + friction[off.item() : off.item() + n.item()].sum(0)
+                    )
+                    .norm()
+                    .item()
                 )
-            friction, _, n, off = v.get_friction_data(dt)
-            net = (
-                (
-                    v.get_contact_force_matrix(dt)[0, 0]
-                    + friction[off.item() : off.item() + n.item()].sum(0)
+                peak = max(peak, loads[0])
+                net_peak = max(net_peak, net)
+                other_peak = max(other_peak, max(loads[1:]))
+                dist, ax, lat, ang = self.distance()
+                rel = self.relative()
+                if not np.isfinite([*loads, net, dist]).all():
+                    raise FloatingPointError("Nonfinite physics state")
+                if net > 4 or loads[0] > 6 or max(loads[1:]) > 0.02:
+                    reason = "overload" if max(loads[1:]) <= 0.02 else "hand_socket"
+                else:
+                    displacement = (
+                        (rel[0] + quat_apply(rel[1], self.grip_P) - self.initial_point)
+                        if self.stabilized
+                        else rel[0] - self.initial_grasp[0]
+                    )
+                    if displacement.norm() > 0.0006 or quat_error_magnitude(
+                        rel[1], self.initial_grasp[1]
+                    ) > math.radians(2):
+                        reason = "grasp_slip"
+                self.settled = (
+                    self.settled + 1 if abs(ax) < 0.0002 and lat < 0.00015 and ang < math.radians(0.25) else 0
                 )
-                .norm()
-                .item()
-            )
-            peak = max(peak, loads[0])
-            net_peak = max(net_peak, net)
-            other_peak = max(other_peak, max(loads[1:]))
-            dist, ax, lat, ang = self.distance()
-            rel = self.relative()
-            if not np.isfinite([*loads, net, dist]).all():
-                raise FloatingPointError("Nonfinite physics state")
-            if net > 4 or loads[0] > 6 or max(loads[1:]) > 0.02:
-                reason = "overload" if max(loads[1:]) <= 0.02 else "hand_socket"
-            else:
-                displacement = (
-                    (rel[0] + quat_apply(rel[1], self.grip_P) - self.initial_point)
-                    if self.stabilized
-                    else rel[0] - self.initial_grasp[0]
-                )
-                if displacement.norm() > 0.0006 or quat_error_magnitude(
-                    rel[1], self.initial_grasp[1]
-                ) > math.radians(2):
-                    reason = "grasp_slip"
-            self.settled = (
-                self.settled + 1 if abs(ax) < 0.0002 and lat < 0.00015 and ang < math.radians(0.25) else 0
-            )
-            if (not self.in_prelude and self.first_precise_step is None and not reason
-                    and self.settled * dt >= 0.1 and min(self.contacts()[0]) > 0.05):
-                self.first_precise_step = self.ctx.current_time_step_index
-            if self.hybrid and not self.in_prelude:
-                pose = subtract_frame_transforms(*self.fixture, self.plug.data.root_link_pos_w, self.plug.data.root_link_quat_w)
-                self.reward.substep(_matrix(*pose).detach().numpy(), self.count + 1, self.ctx.current_time_step_index,
-                                    self.first_precise_step is not None, failed=bool(reason))
-            if slip_probe:
-                self.probe_rows.append(self.probe_state(reason or "running", self.desired))
-                if reason == "grasp_slip":
-                    reason = ""
-            if reason:
-                break
+                if (not self.in_prelude and self.first_precise_step is None and not reason
+                        and self.settled * dt >= 0.1 and min(self.contacts()[0]) > 0.05):
+                    self.first_precise_step = self.ctx.current_time_step_index
+                if self.hybrid and not self.in_prelude:
+                    pose = subtract_frame_transforms(*self.fixture, self.plug.data.root_link_pos_w, self.plug.data.root_link_quat_w)
+                    self.reward.substep(_matrix(*pose).detach().numpy(), self.count + 1, self.ctx.current_time_step_index,
+                                        self.first_precise_step is not None, failed=bool(reason))
+                if slip_probe:
+                    self.probe_rows.append(self.probe_state(reason or "running", self.desired))
+                    if reason == "grasp_slip":
+                        reason = ""
+                if reason:
+                    break
         self.count += 1
         self.previous = action.copy()
         self.last_distance = dist

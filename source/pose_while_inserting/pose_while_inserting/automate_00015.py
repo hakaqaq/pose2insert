@@ -44,7 +44,7 @@ def plug_world_pose(cfg, target=False):
     return tuple(p.tolist()), tuple(q.tolist())
 
 
-def create_scene(sim, cfg):
+def create_scene(sim, cfg, root="/World"):
     """Spawn two real USDs; override collision meshes in the session stage only."""
     material = sim_utils.RigidBodyMaterialCfg(
         static_friction=cfg.friction, dynamic_friction=cfg.friction, restitution=0.0,
@@ -65,7 +65,7 @@ def create_scene(sim, cfg):
     socket_spawn = spawn('socket', cfg.socket_mass, False)
     socket_spawn.articulation_props = sim_utils.ArticulationRootPropertiesCfg(fix_root_link=True)
     socket = Articulation(ArticulationCfg(
-        prim_path='/World/Socket', spawn=socket_spawn,
+        prim_path=f'{root}/Socket', spawn=socket_spawn,
         init_state=ArticulationCfg.InitialStateCfg(
             pos=cfg.socket_pos, rot=cfg.socket_quat, joint_pos={}, joint_vel={},
         ),
@@ -73,7 +73,7 @@ def create_scene(sim, cfg):
     ))
     initial_pos, initial_quat = plug_world_pose(cfg)
     plug = RigidObject(RigidObjectCfg(
-        prim_path='/World/Plug', spawn=spawn('plug', cfg.plug_mass, cfg.disable_plug_gravity),
+        prim_path=f'{root}/Plug', spawn=spawn('plug', cfg.plug_mass, cfg.disable_plug_gravity),
         init_state=RigidObjectCfg.InitialStateCfg(pos=initial_pos, rot=initial_quat),
     ))
     stage = sim.stage
