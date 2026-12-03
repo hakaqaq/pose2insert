@@ -153,16 +153,18 @@ def run_clones(app, sim, scene, robot, socket, plug, faces, mode):
                 raise RuntimeError("Expected one body and this slot's socket per contact view")
             print("PHYSICAL_SLOT", i, paths, cameras, scene.env_origins[i].tolist(), flush=True)
             slots.append(env)
-        from .infra_bench import run_benchmark
-
-        run_benchmark(slots[0], mode, slots=slots)
+        if mode == "near-hole-parallel-train":
+            p.run(slots[0], "parallel-train", slots=slots)
+        else:
+            from .infra_bench import run_benchmark
+            run_benchmark(slots[0], mode, slots=slots)
     finally:
         for env in slots:
             env.close()
 
 
 @torch.no_grad()
-def collect_slots(slots, models, renderer, library, extractor, bg, cfg, *, rng_states=None):
+def collect_slots(slots, models, renderer, library, extractor, bg, cfg, *, rng_states=None, round_id=None):
     gr = greenlets()
     names = ("encoder", "decoder", "actor", "critic")
     shared = dict(zip(names, models))
@@ -238,16 +240,18 @@ def collect_slots(slots, models, renderer, library, extractor, bg, cfg, *, rng_s
                         initial_id=ep.init_id,
                     )
                 )
-            row = dict(p.episode_stats(ep, 1), slot=i)
+            row = {k: v.item() if isinstance(v, np.generic) else v
+                   for k, v in dict(p.episode_stats(ep, round_id or 1), slot=i).items()}
             rows.append(row)
-            ep.save("bench")
+            ep.save(f"train{round_id}" if round_id else "bench", row if round_id else None)
             k += 1
             if ep.transitions:
                 episodes.append(ep)
                 unavailable = 0
             else:
                 unavailable += 1
-            p.csvout("episodes.csv", rows)
+            if round_id is None:
+                p.csvout("episodes.csv", rows)
             if unavailable >= 8:
                 break
         next_states[i] = dict(next_seed=first_seed + k * len(slots), action_rng=env.action_rng.get_state())

@@ -41,7 +41,7 @@ def backward_group(group, states, models, renderer, sdf, c, size, metrics, audit
             loss = pi + c.pose_weight * (aux[0] + c.rot_weight * aux[1]) + c.sdf_weight * aux[2]
             losses.append(loss)
             metrics.append((pi.item(), *aux.detach().tolist(), ratio.item()))
-            if "z_to_encoder" not in audit and probe is None:
+            if audit is not None and "z_to_encoder" not in audit and probe is None:
                 probe = (z, low, pose, pre, r, aux)
         return losses, probe
 
@@ -60,8 +60,8 @@ def backward_group(group, states, models, renderer, sdf, c, size, metrics, audit
     group = paired
     used = 0
     head = actor.head[-1].weight
-    checked = {int(s) for s in audit.get("aggregation_slots", "").split(",") if s}
-    check_sum = bool({ep.slot for ep, _, _ in group} - checked)
+    checked = {int(s) for s in (audit or {}).get("aggregation_slots", "").split(",") if s}
+    check_sum = audit is not None and bool({ep.slot for ep, _, _ in group} - checked)
     by_slot = {}
     # Two independent gradient-bearing 30-frame windows fit even with 4 physics slots.
     with region("tbptt"):
@@ -85,7 +85,7 @@ def backward_group(group, states, models, renderer, sdf, c, size, metrics, audit
                     raise RuntimeError("Unexpected physics call during gradient replay")
             sums = [torch.stack(losses).sum() for losses, _ in results.values() if losses]
             used += sum(len(losses) for losses, _ in results.values())
-            if len(sums) == 2 and len({e.slot for e, _, _ in chunks}) == 2 and "z_to_encoder" not in audit:
+            if audit is not None and len(sums) == 2 and len({e.slot for e, _, _ in chunks}) == 2 and "z_to_encoder" not in audit:
                 z, low, pose, pre, r, aux = next(iter(results.values()))[1]
                 direct, _ = p.ppo_loss(actor, z, low, pose.detach(), pre, r, c.clip)
                 through, _ = p.ppo_loss(actor, z.detach(), low, pose, pre, r, c.clip)

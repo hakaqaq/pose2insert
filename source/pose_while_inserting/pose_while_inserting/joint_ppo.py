@@ -3,7 +3,7 @@
 import csv
 import json
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from time import perf_counter
 
@@ -468,7 +468,7 @@ def prefix_states(group, renderer, enc, dec):
     return states
 
 
-def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_prefix=True, parallel_training=False):
+def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_prefix=True, parallel_training=False, gradient_probe=True):
     enc, dec, actor, critic = models
     joint_opt, value_opt = opts
     enc.train()
@@ -483,7 +483,7 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
     rng.shuffle(chunks)
     before = [module_vector(m) for m in models]
     metrics = []
-    audit = {}
+    audit = {} if gradient_probe else None
     joint_steps = 0
     for offset in range(0, len(chunks), c.minibatch // BPTT):
         with region("minibatch"):
@@ -824,14 +824,15 @@ def summarize_previous_rounds():
     csvout("prior_rounds.csv", rows)
 
 
-def run(env, mode):
+def run(env, mode, *, slots=None):
     global CACHE
     mode = mode.removeprefix("hybrid-")
     original = JOINT_CACHE / env.experiment
-    CACHE = original
+    parallel = mode in ("parallel-train", "parallel-evaluate")
+    CACHE = JOINT_CACHE / "near-hole-parallel-v1" if parallel else original
     CACHE.mkdir(parents=True, exist_ok=True)
     continuing = mode in ("continue", "continue-eval")
-    c = Config()
+    c = replace(Config(), rounds=20, batch=1024, seed=70001) if parallel else Config()
     torch.manual_seed(c.seed)
     rng = np.random.default_rng(c.seed)
     dev = env.robot.device
@@ -858,7 +859,7 @@ def run(env, mode):
                 raise RuntimeError(f"Near-hole check failed for {seed}: {e.reason}, {e.status}")
             print("NEAR_RESET_OK", seed, e.init_id, json.dumps(e.reset_boundary), flush=True)
         return
-    if mode in ("train","continue"):
+    if mode in ("train","continue","parallel-train"):
         joint = torch.optim.Adam(
             [
                 dict(params=[*enc.parameters(), *dec.parameters()], lr=c.perception_lr),
@@ -866,6 +867,9 @@ def run(env, mode):
             ]
         )
         val = torch.optim.Adam(critic.parameters(), lr=c.value_lr)
+        if parallel:
+            from .parallel_train import train
+            return train(slots, models, (joint, val), renderer, library, extractor, bg, c, rng)
         stats = []
         updates = []
         start = 1
@@ -953,21 +957,31 @@ def run(env, mode):
             tmp.replace(CACHE / "joint.pt")
         return
     weights = torch.load(CACHE / "joint.pt", map_location=dev, weights_only=True)
+    if parallel and weights["added_round"] != c.rounds:
+        raise ValueError("Final parallel evaluation requires the last completed continuation round")
     for k, m in zip(("encoder", "decoder", "actor", "critic"), models):
         m.load_state_dict(weights[k])
         m.eval()
     _, old_enc, old_dec = load_model(DIRECTORY, "stability_temporal_best.pt", dev)
-    before = torch.load(JOINT_CACHE / "continuation/joint.pt", map_location=dev, weights_only=True)
+    before_path = "near-hole-reset-v1/joint.pt" if parallel else "continuation/joint.pt"
+    before = torch.load(JOINT_CACHE / before_path, map_location=dev, weights_only=True)
     old_enc.load_state_dict(before["encoder"])
     old_dec.load_state_dict(before["decoder"])
     old_enc.eval()
     old_dec.eval()
     stats = []
     controls = []
-    for seed in env.cfg.evaluation_seeds:
+    seeds = env.cfg.evaluation_seeds
+    if parallel:
+        from .parallel_train import NEW_SEEDS, eval_geometry
+        seeds = (*seeds, *NEW_SEEDS)
+    for seed in seeds:
         e = collect(env, models, renderer, library, extractor, bg, seed, env.cfg.horizon - 1, True)
         e.save("eval")
-        stats.append(episode_stats(e, "eval"))
+        row = episode_stats(e, "eval")
+        if parallel:
+            row.update(split="new" if seed in NEW_SEEDS else "regression", **eval_geometry(e, env))
+        stats.append(row)
         controls.extend(pose_controls(e, models, (old_enc, old_dec), renderer))
         csvout("evaluation.csv", stats)
         csvout("pose_controls.csv", controls)

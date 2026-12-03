@@ -172,7 +172,7 @@ def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, tou
         socket_world = np.array([1.04318035,0.,.54356784])-rotation.apply([.00510 if sequences or joint_ppo=='check' else .00015,0.,.0264])
         cfg = replace(cfg, socket_pos=tuple(socket_world))
     sim_ctx = sim.SimulationContext(sim.SimulationCfg(dt=cfg.dt, device=device))
-    nenv = {"infra-double": 2, "infra-four": 4}.get(joint_ppo, 1)
+    nenv = {"infra-double": 2, "infra-four": 4, "near-hole-parallel-train": 4}.get(joint_ppo, 1)
     scene = None
     root = "/World"
     if nenv > 1:
@@ -225,7 +225,7 @@ def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, tou
             env=AssemblyEnv(app,sim_ctx,robot,socket,plug,faces,observation,
                             hybrid=joint_ppo.startswith('hybrid-'), scaled_hybrid=scaled_hybrid, near_hole=near_hole,
                             stabilized=joint_ppo not in ('check', 'slip-check'),
-                            entry_reset=joint_ppo in ('train', 'evaluate', 'continue', 'continue-eval', 'reset-check', 'reward-check', 'hybrid-check', 'hybrid-train', 'hybrid-continue', 'hybrid-evaluate'))
+                            entry_reset=joint_ppo in ('train', 'evaluate', 'continue', 'continue-eval', 'reset-check', 'reward-check', 'hybrid-check', 'hybrid-train', 'hybrid-continue', 'hybrid-evaluate', 'hybrid-parallel-evaluate'))
             try:
                 if infra:
                     from .infra_bench import run_benchmark

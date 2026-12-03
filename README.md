@@ -1039,3 +1039,21 @@ infra activity
 各环境沿用相同固定 seed 的目标采样规则。与单环境共同成功交接的 seed 上，双／四环境实测 XY 分量最大差 0.0078／0.0048 mm、旋转向量分量最大差 0.0050／0.0096°、间隙最大差 0.0236／0.0159 mm。各自都通过原始首帧检查。用各环境归档的动作后真值重查 SDF/SAPU 并加回各子步事件，双／四环境与所发奖励的最大差为 2.77e-7／1.83e-6。把各槽的观测和已执行动作分开逐帧重放，两个档次各核对 256 个动作，首帧入选 ID 全部相同。双／四环境在线 pose 分量的最大差为 5.97e-8／2.61e-5，拆槽重放与在线采集的 log-prob 最大差为 4.77e-7／5.01e-6，value 最大差均为 7.46e-9。详见 `regression/physical_comparison.json`。
 
 在这套 Sim 5.1 安装中，原生物理复制绑定在解释器退出时仍持有 Python 对象。最终使用 `InteractiveScene.clone_environments` 克隆 USD、显式过滤碰撞，PhysX 将各副本解析到同一 GPU 场景（`replicate_physics=False`）。双、四环境都已走完物理采集、反传、保存、关闭并以状态 0 退出。
+
+## 阶段 C · 四环境正式续训
+
+`near-hole-parallel-v1` 从 `near-hole-reset-v1/joint.pt` 第 5 轮恢复 Encoder、Decoder、Actor、Critic 及两套 Adam 的参数组、步数和动量。首次恢复时两套优化器的步数均为 25。新增 20 轮，每轮四个物理环境合计采集 1,024 个动作，执行一个 PPO epoch。沿用原学习率（感知 1e-6，Actor/Critic 3e-4）、目标 minibatch 64、30 帧历史和最多 8 步 TBPTT。近孔口物理初态、六维控制和奖励保持原配置，SBC 关闭。
+
+已激活 `pose2insert` 时，从项目根目录运行以下命令。训练命令也用于从最近完整新增轮次继续运行。
+
+```bash
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2
+python -u scripts/run_00015.py --joint-ppo near-hole-parallel-train --headless --enable_cameras \
+  --kit_args="--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+python -u scripts/run_00015.py --joint-ppo near-hole-parallel-evaluate --headless --enable_cameras \
+  --kit_args="--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+```
+
+结果位于 `~/.cache/pose_while_inserting/joint-ppo/near-hole-parallel-v1/`。每轮的 `round_XX.pt` 保存模型、两套优化器、打乱采样状态、每个槽的下一 reset seed 与动作采样 RNG。`joint.pt` 原子指向最近完成的轮次。历史轮数为 5，`added_round` 为新增轮号，总轮号为两者之和。`training.csv` 与轨迹文件用新增轮号，`updates.csv` 同时记录两种轮号、采集与更新动作数、墙钟及终止分类。训练 seed 从 70001 开始按槽间隔 4 推进。批次边界按各槽下一观测 bootstrap；未交接的前奏中断单列，其 seed 和槽号随该轮 checkpoint 保存。
+
+最终确定性评估先执行回归种子 66201–66204，再执行训练前固定的新种子 69001–69004。`evaluation.csv` 给出每回合的交接、Capture、Success、终止、横向及姿态误差；捕获后推进量从首次合法 Capture 动作结束的同步观测起算，沿 Fixture 局部 −Z 推进为正。`pose_controls.csv` 在同一物理轨迹、同一完整非真值初值上给出保持初值、续训前模型和续训后模型三条感知输出。
