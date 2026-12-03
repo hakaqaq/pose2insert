@@ -137,12 +137,18 @@ def check(v, f, socket, dest):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build', action='store_true', help='Regenerate the fixed asset from official CAD')
+    parser.add_argument('--reward-points-only', action='store_true', help='Generate only the 1000 task reward points')
     AppLauncher.add_app_launcher_args(parser)
     args = parser.parse_args()
     app = AppLauncher(args,fast_shutdown=False).app
     try:
         from pose_while_inserting.candidate_00015 import cad_triangles
         v, f = cad_triangles('plug')
+        if args.reward_points_only:
+            from pose_while_inserting.reward_00015 import prepare_points, RESOURCE
+            prepare_points((v, f))
+            print('REWARD_POINTS', RESOURCE, flush=True)
+            return
         fixture = cad_triangles('socket')
         if args.build:
             bake(fixture, args.device)

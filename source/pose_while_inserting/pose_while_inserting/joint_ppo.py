@@ -1,8 +1,9 @@
 """Single-environment recurrent PPO with an independent privileged value function."""
 
 import csv
+import json
 import math
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import perf_counter
 
@@ -16,7 +17,8 @@ from .candidate_00015 import CandidateRenderer
 from .contact_masks import RGBSupport
 from .first_frame_training import as_tensor, terms
 from .inhand_library import pose_errors, retrieve_top8
-from .ppo_env import CACHE as JOINT_CACHE
+from .ppo_env import CACHE as JOINT_CACHE, RimResetFailure
+from .reward_00015 import EXPERIMENT, REWARD_FIELDS
 from .sdf_00015 import FixtureSDF
 from .sequence_capture import DIRECTORY
 from .sequence_pose import BPTT, GRIP_Z, advance, load_model
@@ -27,14 +29,14 @@ CACHE = JOINT_CACHE
 
 @dataclass(frozen=True)
 class Config:
-    seed: int = 32010
+    seed: int = 64101
     rounds: int = 5
     batch: int = 256
     minibatch: int = 64
     gamma: float = 0.99
     gae: float = 0.95
     clip: float = 0.2
-    perception_lr: float = 1e-7
+    perception_lr: float = 1e-6
     actor_lr: float = 3e-4
     value_lr: float = 3e-4
     initial_log_std: float = -1.0
@@ -156,7 +158,27 @@ class Episode:
         self.sense_ms.append(obs["sense_ms"])
         self.n += 1
 
-    def save(self, tag):
+    @classmethod
+    def restore(cls, data, device):
+        n = len(data["action"])
+        ep = cls(int(data["seed"]), n)
+        ep.d = {k: data[k] for k in ("valid", "available", "reference_m", "joint_position_m",
+            "label_pose", "label_T_F_TCP", "label_sdf_m", "arm_dq", "opening_m", "observed",
+            "initial_ids", "initial_mask", "initial_pose")}
+        low = np.column_stack([data[k] for k in ("arm_q", "tcp_in_fixture", "opening_m", "previous_action")])
+        ep.d.update(images=torch.from_numpy(data["rgb"]), low=as_tensor(low, device))
+        keys = ("action", "pre", "logp", "value", "next_value", "terminated", "truncated", "reward")
+        arrays = {k: data[k] for k in keys}
+        ep.transitions = [{k: v[t] for k, v in arrays.items()} for t in range(n)]
+        ep.n = n + 1
+        return ep
+
+    def save(self, tag, row=None):
+        saved_row = {} if row is None else {"episode_stats": json.dumps(row)}
+        if self.n == 0:
+            np.savez_compressed(CACHE / f"{tag}_{self.seed}.npz", seed=self.seed, reason=self.reason,
+                                reset_error=self.reset_error, **saved_row)
+            return
         d = self.d
         fields = {
             k: v[: self.n]
@@ -172,6 +194,7 @@ class Episode:
             "value",
             "next_value",
             "reward",
+            *REWARD_FIELDS,
             "terminated",
             "truncated",
             "lip_N",
@@ -191,7 +214,7 @@ class Episode:
             init_id=self.init_id,
         )
         fields.update(getattr(self, "terminal_contact", {}))
-        np.savez_compressed(CACHE / f"{tag}_{self.seed}.npz", **fields)
+        np.savez_compressed(CACHE / f"{tag}_{self.seed}.npz", **fields, **saved_row)
 
 
 def value_at(critic, d, t):
@@ -218,8 +241,18 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
     dec.eval()
     device = env.robot.device
     e = Episode(seed, limit)
-    obs = env.reset(seed)
     e.difficulty = "rim_contact"
+    try:
+        obs = env.reset(seed)
+    except RimResetFailure as exc:
+        e.reason, e.reset_error = "reset_failed", str(exc)
+        e.init_id, e.first_precise_s = -1, None
+        e.wall_s = perf_counter() - wall_start
+        d, ax, lat, ang = env.distance()
+        e.start_distance = e.end_distance = d
+        e.final_info = dict(axial_mm=ax * 1000, lateral_mm=lat * 1000, angle_deg=math.degrees(ang))
+        print("RESET_FAILED", seed, str(exc), flush=True)
+        return e
     e.start_distance = env.last_distance
     features = {}
     pose = None
@@ -271,9 +304,7 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
             prev = e.transitions[-1]
             prev["next_value"] = v
             if status != "ok" and not prev["terminated"]:
-                prev.update(
-                    terminated=True, truncated=False, reward=prev["reward"] - env.cfg.failure_cost
-                )
+                prev.update(terminated=True, truncated=False)
                 e.reason = status
             if prev["terminated"] or prev["truncated"]:
                 break
@@ -288,9 +319,7 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
             break
         obs, reward, term, trunc, info = env.step(action)
         trunc = bool(not term and (trunc or t + 1 == limit))
-        e.reason = info["reason"] or (
-            "horizon" if env.count == env.cfg.horizon else "batch_cut" if trunc else ""
-        )
+        e.reason = info["reason"] or ("batch_cut" if trunc else "")
         e.final_info = info
         e.transitions.append(
             dict(
@@ -301,7 +330,7 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
                 reward=reward,
                 terminated=term,
                 truncated=trunc,
-                **{k: info[k] for k in ("lip_N", "net_N", "hand_N", "substeps")},
+                **{k: info[k] for k in ("lip_N", "net_N", "hand_N", "substeps", *REWARD_FIELDS)},
             )
         )
     if deterministic and env.stabilized:
@@ -311,6 +340,8 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
             "terminal_left_points_m": points[0].cpu().numpy(),
             "terminal_right_points_m": points[1].cpu().numpy(),
         }
+    e.first_precise_s = ((env.first_precise_step - env.start_physics_step) * env.ctx.get_physics_dt()
+                         if env.first_precise_step is not None else None)
     e.end_distance = env.last_distance
     e.wall_s = perf_counter() - wall_start
     print(
@@ -374,6 +405,7 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng):
     before = [module_vector(m) for m in models]
     metrics = []
     audit = {}
+    joint_steps = 0
     for offset in range(0, len(chunks), c.minibatch // BPTT):
         group = chunks[offset : offset + c.minibatch // BPTT]
         size = sum(end - start for _, start, end in group)
@@ -410,7 +442,7 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng):
                 pre = as_tensor(r["pre"], z.device)[None]
 
                 loss, ratio = ppo_loss(actor, z, low, pose, pre, r, c.clip)
-                if round_id == 1 and not audit and c.seed == Config.seed:
+                if round_id == 1 and not audit and c.seed == 32010:
                     direct, _ = ppo_loss(actor, z, low, pose.detach(), pre, r, c.clip)
                     via_pose, _ = ppo_loss(actor, z.detach(), low, pose, pre, r, c.clip)
                     audit = dict(
@@ -444,6 +476,7 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng):
                 error_if_nonfinite=True,
             )
             joint_opt.step()
+            joint_steps += 1
         torch.nn.utils.clip_grad_norm_(critic.parameters(), c.grad_limit, error_if_nonfinite=True)
         value_opt.step()
     m = np.array(metrics)
@@ -452,6 +485,7 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng):
         round=round_id,
         actions=sum(len(e.transitions) for e in episodes),
         replayed=len(m),
+        joint_steps=joint_steps,
         minibatches=math.ceil(len(chunks) / (c.minibatch // BPTT)),
         actor_loss=m[:, 0].mean(),
         Lp=m[:, 1].mean(),
@@ -479,12 +513,17 @@ def episode_stats(e, round_id):
         wall_s=e.wall_s,
         reason=e.reason,
         init_id=e.init_id,
+        first_precise_s=e.first_precise_s,
+        inserted_final=e.final_info.get("inserted"),
+        official_last_inserted=(e.final_info["inserted"] if e.final_info.get("natural_last")
+                                and e.final_info["penetration_m"] <= .001 else None),
+        engagement_reward=sum(x["engagement_reward"] for x in tr),
         reward=sum(x["reward"] for x in tr),
         lip_N=max((x["lip_N"] for x in tr), default=0.0),
         net_N=max((x["net_N"] for x in tr), default=0.0),
         hand_N=max((x["hand_N"] for x in tr), default=0.0),
         **{k: e.final_info[k] for k in ("axial_mm", "lateral_mm", "angle_deg")},
-        init_ms=e.forward_ms[0],
+        init_ms=e.forward_ms[0] if e.n else None,
         tracking_ms=np.mean(e.forward_ms[1:]) if len(tr) else np.nan,
     )
 
@@ -565,12 +604,18 @@ def pose_controls(e, models, before, renderer):
     return rows
 
 
-def summarize_rollouts(directory, task):
+def summarize_rollouts(directory):
     """Summarize recorded physics and reward components, preserving every reset."""
     with (directory / "training.csv").open() as stream:
         episodes = list(csv.DictReader(stream))
     result = []
     for row in episodes:
+        if row["reason"] == "reset_failed":
+            result.append(dict(seed=row["seed"], round=row["round"], steps=0, reason=row["reason"],
+                               dense_reward=0., engagement_reward=0., start_z_mm=None, end_z_mm=None,
+                               min_abs_z_mm=None, abs_action_sum=0., saturated_components=0,
+                               valid_frames=0, frames=0, pose_mm_sum=0., pose_deg_sum=0., pose_D_sum=0.))
+            continue
         with np.load(directory / f"train{row['round']}_{row['seed']}.npz") as data:
             a = data["action"]
             actual, predicted = data["label_pose"].astype(float), data["online_pose"].astype(float)
@@ -583,25 +628,17 @@ def summarize_rollouts(directory, task):
             angle = 2 * np.arccos(cosine.clip(0, 1))
             tcp = data["label_T_F_TCP"]
             z_mm = 1000 * ((tcp[:, 2, :3] * actual[:, :3]).sum(1) + tcp[:, 2, 3])
-            progress = (float(row["start_D_mm"]) - float(row["end_D_mm"])) * 0.001 * task.progress_per_m
-            time_reward = -len(a) * task.time_cost
-            terminal_reward = (
-                (task.success_reward if row["reason"] == "success" else -task.failure_cost)
-                if len(a) and data["terminated"][-1]
-                else 0.0
-            )
-            np.testing.assert_allclose(
-                data["reward"].sum(), progress + time_reward + terminal_reward, atol=1e-6
-            )
+            dense_reward = data["dense_reward"].sum()
+            engagement_reward = data["engagement_reward"].sum()
+            np.testing.assert_allclose(data["reward"], data["dense_reward"] + data["engagement_reward"])
             result.append(
                 dict(
                     seed=row["seed"],
                     round=row["round"],
                     steps=len(a),
                     reason=row["reason"],
-                    progress_reward=progress,
-                    time_reward=time_reward,
-                    terminal_reward=terminal_reward,
+                    dense_reward=dense_reward,
+                    engagement_reward=engagement_reward,
                     start_z_mm=z_mm[0],
                     end_z_mm=z_mm[-1],
                     min_abs_z_mm=np.abs(z_mm).min(),
@@ -676,15 +713,11 @@ def summarize_previous_rounds():
 
 def run(env, mode):
     global CACHE
-    original = JOINT_CACHE
+    original = JOINT_CACHE / EXPERIMENT
     CACHE = original
+    CACHE.mkdir(parents=True, exist_ok=True)
     continuing = mode in ("continue", "continue-eval")
     c = Config()
-    if continuing:
-        CACHE = original / "continuation"
-        CACHE.mkdir(parents=True, exist_ok=True)
-        c = replace(c, seed=42010, rounds=40, perception_lr=1e-6)
-        env.cfg = replace(env.cfg, evaluation_seeds=(43101, 43102, 43103, 43104))
     torch.manual_seed(c.seed)
     rng = np.random.default_rng(c.seed)
     dev = env.robot.device
@@ -697,10 +730,10 @@ def run(env, mode):
     with np.load(DIRECTORY.parent / "ws-rgb/no_contact.npz") as f:
         bg = f["rgb"]
     extractor = RGBSupport()
-    if mode == "continue":
-        source = original
+    if mode in ("train", "continue"):
+        source = JOINT_CACHE / "continuation"
         weights = torch.load(source / "joint.pt", map_location=dev, weights_only=True)
-        for key, model in zip(("encoder", "decoder", "actor", "critic"), models):
+        for key, model in zip(("encoder", "decoder", "actor"), models[:3]):
             model.load_state_dict(weights[key])
     if mode in ("train","continue"):
         joint = torch.optim.Adam(
@@ -727,6 +760,22 @@ def run(env, mode):
         for i in range(start, c.rounds + 1):
             batch = []
             n = 0
+            if continuing and i == start:
+                for path in sorted(CACHE.glob(f"train{i}_*.npz")):
+                    with np.load(path) as archive:
+                        row = json.loads(archive["episode_stats"].item())
+                        if row["seed"] != c.seed + len(stats):
+                            raise ValueError(f"Noncontiguous partial rollout at {path}")
+                        stats.append(row)
+                        if row["steps"]:
+                            ep = Episode.restore(archive, dev)
+                            batch.append(ep)
+                            n += len(ep.transitions)
+                            # Restore action-sampling RNG after these already recorded observations.
+                            for status in archive["pose_status"]:
+                                if status == "ok":
+                                    actor.dist(torch.zeros((1, 6), device=dev)).sample()
+                print("RESTORED_ON_POLICY", i, n, flush=True)
             while n < c.batch:
                 seed = c.seed + len(stats)
                 e = collect(
@@ -737,12 +786,12 @@ def run(env, mode):
                     extractor,
                     bg,
                     seed,
-                    min(env.cfg.horizon, c.batch - n),
+                    env.cfg.horizon - 1,
                     False,
                 )
                 row = episode_stats(e, i)
                 stats.append({k: v.item() if isinstance(v, np.generic) else v for k, v in row.items()})
-                e.save(f"train{i}")
+                e.save(f"train{i}", stats[-1])
                 if e.transitions:
                     batch.append(e)
                     n += len(e.transitions)
@@ -759,21 +808,17 @@ def run(env, mode):
                 dict(
                     round=i,
                     config=asdict(c),
+                    reward_experiment=EXPERIMENT,
+                    warm_start="continuation/joint.pt",
                     task=asdict(env.cfg),
                     perception_config=asdict(pc),
-                    **(
-                        dict(
-                            joint_optimizer=joint.state_dict(),
-                            value_optimizer=val.state_dict(),
-                            stats=stats,
-                            updates=updates,
-                            numpy_rng=rng.bit_generator.state,
-                            torch_rng=torch.get_rng_state(),
-                            cuda_rng=torch.cuda.get_rng_state(dev),
-                        )
-                        if continuing
-                        else {}
-                    ),
+                    joint_optimizer=joint.state_dict(),
+                    value_optimizer=val.state_dict(),
+                    stats=stats,
+                    updates=updates,
+                    numpy_rng=rng.bit_generator.state,
+                    torch_rng=torch.get_rng_state(),
+                    cuda_rng=torch.cuda.get_rng_state(dev),
                     **{
                         k: m.state_dict()
                         for k, m in zip(("encoder", "decoder", "actor", "critic"), models)
@@ -788,12 +833,15 @@ def run(env, mode):
         m.load_state_dict(weights[k])
         m.eval()
     _, old_enc, old_dec = load_model(DIRECTORY, "stability_temporal_best.pt", dev)
+    before = torch.load(JOINT_CACHE / "continuation/joint.pt", map_location=dev, weights_only=True)
+    old_enc.load_state_dict(before["encoder"])
+    old_dec.load_state_dict(before["decoder"])
     old_enc.eval()
     old_dec.eval()
     stats = []
     controls = []
     for seed in env.cfg.evaluation_seeds:
-        e = collect(env, models, renderer, library, extractor, bg, seed, env.cfg.horizon, True)
+        e = collect(env, models, renderer, library, extractor, bg, seed, env.cfg.horizon - 1, True)
         e.save("eval")
         stats.append(episode_stats(e, "eval"))
         controls.extend(pose_controls(e, models, (old_enc, old_dec), renderer))
@@ -801,4 +849,4 @@ def run(env, mode):
         csvout("pose_controls.csv", controls)
 
     if mode == "continue-eval":
-        summarize_rollouts(CACHE, env.cfg)
+        summarize_rollouts(CACHE)

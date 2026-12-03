@@ -26,6 +26,7 @@ from isaaclab.utils.math import (
 from .fr3 import ARM, reset_robot
 from .grasp_00015 import GRIP_Z, PAD_SIZE, demonstrate
 from .sdf_00015 import FixtureSDF
+from .reward_00015 import AssemblyReward, EXPERIMENT
 from .sequence_capture import ACTION_M, ACTION_RAD, STRIDE
 from .ws_observation import _matrix
 from .xense import LINKS
@@ -39,36 +40,46 @@ class Task:
     damping: tuple = (95.0, 95.0, 95.0, 3.0, 3.0, 3.0)
     leak_m: float = 0.0015
     leak_rad: float = math.radians(1.0)
-    progress_per_m: float = 100.0
-    time_cost: float = 0.002
-    success_reward: float = 10.0
-    failure_cost: float = 1.0
+    sdf_reward_scale: float = 10.0
+    sdf_log_floor_m: float = 1e-6
+    interpen_thresh_m: float = 0.001
+    num_keypoints: int = 4
+    keypoint_scale: float = 0.5
+    close_error_thresh: float = 0.15
+    success_height_thresh: float = 0.003
+    engagement_bonus: float = 10.
+    socket_base_height: float = 0.003
     rim_offset_m: float = 0.00510
     rim_z_m: float = 0.025384
     rim_touch_N: tuple = (0.05, 0.50)
-    horizon: int = 96
-    evaluation_seeds: tuple = (32101, 32102, 32103, 32104)
+    horizon: int = 256
+    evaluation_seeds: tuple = (65201, 65202, 65203, 65204)
 
 
 def vec(pq):
     return torch.cat(pq, dim=1)[0].detach().cpu().numpy().copy()
 
 
+class RimResetFailure(RuntimeError):
+    """The pre-policy motion did not establish an admissible entry contact."""
+
+
 class AssemblyEnv:
     def __init__(self, app, ctx, robot, socket, plug, faces, obs, *, stabilized=True, entry_reset=True):
         self.trace = None
         self.entry_reset = entry_reset
-        if entry_reset:
-            from .candidate_00015 import cad_triangles
+        from .candidate_00015 import cad_triangles
 
-            vertices, _ = cad_triangles("plug")
-            self.plug_vertices = robot.data.joint_pos.new_tensor(vertices)
+        plug_cad = cad_triangles("plug")
+        if entry_reset:
+            self.plug_vertices = robot.data.joint_pos.new_tensor(plug_cad[0])
         self.stabilized = stabilized
         self.probe_rows = None
         self.app, self.ctx, self.robot, self.socket, self.plug = app, ctx, robot, socket, plug
         self.faces, self.obs = faces, obs
         self.cfg = Task()
-        self.sdf = FixtureSDF()
+        self.reward = AssemblyReward(plug_cad, cad_triangles('socket'), robot.device, self.cfg)
+        self.sdf = FixtureSDF(self.reward.fixture_nodes)
         self.arm = robot.find_joints(ARM, preserve_order=True)[0]
         self.hand = robot.find_bodies("fr3_hand")[0][0]
         self.grip_P = robot.data.joint_pos.new_tensor([[0.0, 0.0, GRIP_Z]])
@@ -76,6 +87,7 @@ class AssemblyEnv:
         self.k = robot.data.joint_stiffness[:, self.arm].clone()
         self.b = robot.data.joint_damping[:, self.arm].clone()
         self.fixture = (socket.data.root_link_pos_w.clone(), socket.data.root_link_quat_w.clone())
+        self.T_W_F = _matrix(*self.fixture).numpy()
         kp = np.array(self.cfg.stiffness)
         cfg = OperationalSpaceControllerCfg(
             target_types=["pose_abs"],
@@ -108,6 +120,9 @@ class AssemblyEnv:
         self.views.clear()
 
     def reset(self, seed):
+        self.first_precise_step = None
+        self.in_prelude = True
+        self.reward.reset()
         r = self.robot
         rng = np.random.default_rng(seed)
         self.placements = [
@@ -161,6 +176,8 @@ class AssemblyEnv:
         observation = self.observe()
         if self.entry_reset:
             self.boundary = self.validate_rim_boundary(observation)
+        self.start_physics_step = self.ctx.current_time_step_index
+        self.in_prelude = False
         return observation
 
     def prepare_rim_contact(self):
@@ -178,9 +195,9 @@ class AssemblyEnv:
                 action[axis] = np.clip(0.2 * error, -0.00016, 0.00016) / ACTION_M
                 _, _, term, _, info = self.step(action, image=False)
                 if term or info["lip_N"] > 1e-4 or (axis == 0 and info["axial_mm"] < 27.5):
-                    raise RuntimeError(f"Unexpected state moving above the rim: {info}")
+                    raise RimResetFailure(f"Unexpected state moving above the rim: {info}")
             else:
-                raise RuntimeError(f"Reset waypoint axis {axis}, residual {1000 * error:.3f} mm")
+                raise RimResetFailure(f"Reset waypoint axis {axis}, residual {1000 * error:.3f} mm")
         low, high = self.cfg.rim_touch_N
         load = 0.0
         held = 0
@@ -193,11 +210,11 @@ class AssemblyEnv:
             _, _, term, _, info = self.step(a, image=False, substeps=1)
             load = info["lip_N"]
             if term or info["axial_mm"] < 1000 * self.cfg.rim_z_m - 0.15:
-                raise RuntimeError(f"Failed to establish contact on the top lip: {info}")
+                raise RimResetFailure(f"Failed to establish contact on the top lip: {info}")
             held = held + 1 if low <= load <= high else 0
             if held >= STRIDE:
                 return
-        raise RuntimeError(f"Could not sustain light rim contact: {info}")
+        raise RimResetFailure(f"Could not sustain light rim contact: {info}")
 
     def validate_rim_boundary(self, obs):
         snap = self.contact_snapshot()
@@ -223,7 +240,7 @@ class AssemblyEnv:
             and obs["reset"]
             and not self.previous.any()
         ):
-            raise RuntimeError(f"Invalid first policy frame: {snap}")
+            raise RimResetFailure(f"Invalid first policy frame: {snap}")
         return snap
 
     def measured(self):
@@ -374,8 +391,9 @@ class AssemblyEnv:
             self.settled = (
                 self.settled + 1 if abs(ax) < 0.0002 and lat < 0.00015 and ang < math.radians(0.25) else 0
             )
-            if self.settled * dt >= 0.1 and min(self.contacts()[0]) > 0.05 and not reason:
-                reason = "success"
+            if (not self.in_prelude and self.first_precise_step is None and not reason
+                    and self.settled * dt >= 0.1 and min(self.contacts()[0]) > 0.05):
+                self.first_precise_step = self.ctx.current_time_step_index
             if slip_probe:
                 self.probe_rows.append(self.probe_state(reason or "running", self.desired))
                 if reason == "grasp_slip":
@@ -384,10 +402,15 @@ class AssemblyEnv:
                 break
         self.count += 1
         self.previous = action.copy()
-        reward = self.cfg.progress_per_m * (self.last_distance - dist) - self.cfg.time_cost
         self.last_distance = dist
-        if reason:
-            reward += self.cfg.success_reward if reason == "success" else -self.cfg.failure_cost
+        parts = {}
+        if not self.in_prelude:
+            with torch.no_grad():
+                pose = subtract_frame_transforms(*self.fixture, self.plug.data.root_link_pos_w,
+                                                 self.plug.data.root_link_quat_w)
+                parts = self.reward.step(_matrix(*pose).numpy(), self.T_W_F, self.count, bool(reason))
+                if parts["natural_last"] and self.entry_reset:
+                    reason = "horizon"
         info = dict(
             reason=reason,
             lip_N=peak,
@@ -397,12 +420,13 @@ class AssemblyEnv:
             lateral_mm=1000 * lat,
             angle_deg=math.degrees(ang),
             substeps=substep + 1,
+            **parts,
         )
         return (
             self.observe() if image else None,
-            reward,
+            parts.get("total_reward", 0.0),
             bool(reason),
-            self.count >= self.cfg.horizon and not reason,
+            False,  # external rollout cuts are handled by the collector
             info,
         )
 
@@ -440,6 +464,20 @@ class AssemblyEnv:
             finger_pair_normal_N=grip,
             finger_points_pad_mm=[(1000 * x).tolist() for x in finger_pts],
         )
+
+    @torch.no_grad()
+    def check_reward(self):
+        # End-of-episode settlement on a known engaged pose; prelude and actor are unnecessary.
+        pose = self.reward.goal
+        r = self.reward
+        for progress, aborted, pays in ((1, False, False), (254, False, False), (255, True, False),
+                                        (255, False, True), (256, False, False)):
+            parts = r.step(pose, self.T_W_F, progress, aborted)
+            assert parts["engaged"] and parts["inserted"] and parts["natural_last"] == pays
+            expected = self.cfg.engagement_bonus / (.1 - self.cfg.success_height_thresh) if pays else 0.
+            np.testing.assert_allclose(parts["total_reward"] - parts["dense_reward"], expected)
+        r.reset()
+        print("OFFICIAL_FINAL_STEP_OK", flush=True)
 
     def check_reset(self, mode):
         results = []
@@ -514,10 +552,10 @@ class AssemblyEnv:
             action = torch.cat((dp / dp.norm().clamp_min(1.0), dr / dr.norm().clamp_min(1.0)), 1)
             _, _, term, _, info = self.step(action[0].cpu().numpy(), image=False)
             peak = np.maximum(peak, [info[k] for k in ("lip_N", "net_N", "hand_N")])
-            if term:
+            if term or self.first_precise_step is not None:
                 break
         ok = (
-            info["reason"] == "success"
+            self.first_precise_step is not None
             if height == 0.0
             else (
                 not term

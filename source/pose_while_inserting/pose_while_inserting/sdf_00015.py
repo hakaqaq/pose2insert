@@ -14,8 +14,9 @@ ELL_C_M = 0.010     # 1 cm of true distance is one critic input unit
 class FixtureSDF(nn.Module):
     """One fixed point ordering and one grid for both geometry consumers."""
 
-    def __init__(self):
+    def __init__(self, exterior_nodes=None):
         super().__init__()
+        self.exterior_nodes = exterior_nodes
         with np.load(RESOURCE.parent / 'automate/00015.npz') as points:
             self.register_buffer('query_points_P', torch.from_numpy(points['query_points_P']), persistent=False)
         with np.load(RESOURCE) as a:
@@ -33,8 +34,26 @@ class FixtureSDF(nn.Module):
         index = (xyz_F - self.origin_F_m) / self.spacing_xyz_m
         # Allow only rounding of a grid endpoint. No extrapolated supervision.
         eps = 4 * torch.finfo(index.dtype).eps * last
-        if not ((index >= -eps) & (index <= last + eps)).all():
-            raise ValueError('Fixture query outside the baked 00015 SDF or non-finite')
+        inside = ((index >= -eps) & (index <= last + eps)).all(-1)
+        if not inside.all():
+            if self.exterior_nodes is None or not torch.isfinite(index).all():
+                raise ValueError('Fixture query outside the baked 00015 SDF or non-finite')
+            # Continue the same nodal SDF at its original pitch, without clipping positions.
+            flat = xyz_F.reshape(-1, 3)
+            mask = inside.flatten()
+            result = xyz_F.new_empty(len(flat))
+            if mask.any():
+                result[mask] = self.query(flat[mask])
+            xi = index.reshape(-1, 3)[~mask]
+            base = xi.detach().floor()
+            frac = xi - base
+            offsets = xi.new_tensor([[x,y,z] for z in (0,1) for y in (0,1) for x in (0,1)])
+            nodes = base[:, None, :] + offsets
+            u = self.origin_F_m + self.spacing_xyz_m * nodes
+            vals = xi.new_tensor(self.exterior_nodes(u.detach().cpu().numpy().reshape(-1, 3))).reshape(-1, 8)
+            weights = torch.where(offsets.bool(), frac[:,None,:], 1-frac[:,None,:]).prod(-1)
+            result[~mask] = (weights * vals).sum(-1)
+            return result.reshape(xyz_F.shape[:-1])
         grid = (2 * index / last - 1).reshape(1, 1, 1, -1, 3)
         values = F.grid_sample(self.sdf_m[None, None], grid, mode='bilinear',
                                padding_mode='border', align_corners=True)

@@ -566,7 +566,7 @@ done
 
 每个策略动作执行最多 5 个 1/240 s 的物理步。Fixture 系平移按 0.8 mm 缩放，旋转向量按 0.5° 缩放并左乘累计朝向。Leaky PLAI 将累计目标相对实测 TCP 的位置与旋转偏差范数分别限制到 1.5 mm、1°。将目标、实测位姿和移至 TCP 的雅可比变换到基座系，交给 Isaac Lab `OperationalSpaceController` 的任务空间阻抗模式。平移刚度/阻尼为 2200 N/m、95 N·s/m，旋转为 45 N·m/rad、3 N·m·s/rad。使用实测关节速度计算 TCP 速度，由控制器加入一次 PhysX 重力补偿，关闭惯性解耦；策略期间七轴位置刚度和阻尼在 PhysX 内读回为零。主动夹指保留 8 N 上限和原 mimic。
 
-每步奖励为 `100*(d_prev-d) - 0.002`，其中 `d=hypot(||p_F_P||, 0.0395*角度_rad)` 以米计。轴向误差绝对值 <0.2 mm、横向 <0.15 mm、旋转 <0.25°，连续保持 0.1 s 且两指载荷各 >0.05 N，终止加 10；过载、夹持滑移或失跟终止扣 1。各物理子步监测 plug–socket 法向载荷绝对值之和（6 N）和计入摩擦的合力范数（4 N），指端或 Hand 对 socket 的非预期法向载荷阈值为 0.02 N。夹持相对初态漂移上限 0.6 mm 或 2°。单回合上限 96 个动作；超时和批次边界截断用下一状态价值 bootstrap，真正终止则清零。
+该轮历史实验的每步奖励为 `100*(d_prev-d) - 0.002`，其中 `d=hypot(||p_F_P||, 0.0395*角度_rad)` 以米计。轴向误差绝对值 <0.2 mm、横向 <0.15 mm、旋转 <0.25°，连续保持 0.1 s 且两指载荷各 >0.05 N，终止加 10；过载、夹持滑移或失跟终止扣 1。各物理子步监测 plug–socket 法向载荷绝对值之和（6 N）和计入摩擦的合力范数（4 N），指端或 Hand 对 socket 的非预期法向载荷阈值为 0.02 N。夹持相对初态漂移上限 0.6 mm 或 2°。单回合上限 96 个动作；超时和批次边界截断用下一状态价值 bootstrap，真正终止则清零。
 
 `joint_ppo.py` 从 `sequence-pose/stability_temporal_best.pt` 初始化共享感知。Actor 使用 169 维，Critic 独立使用 35 维特权状态和共享点序的 64 维真实距离。动作使用对角高斯、可学习 log-std（初值 −1）和 tanh Jacobian 修正。联合 Adam 的感知/Actor 学习率分别为 1e−7/3e−4，独立价值 Adam 为 3e−4。每轮 256 个实际动作、一个 epoch，按 reset 内连续的至多 8 步分段，最多 8 段一次优化。优势按轮标准化，GAE 为 0.99/0.95，PPO 裁剪 0.2，梯度范数上限 1，熵附加权重 0。联合项为 `L_clip + L_p + 2000*L_R + 0.5*L_sdf`。前缀用当前参数重放，短段内保留梯度，每个时刻保留最近最多 30 帧观测。Critic 单独拟合停止梯度后的回报。
 
@@ -625,7 +625,7 @@ done
 
 本次续训实际完成 40 × 256 = 10,240 步，全部进入当前参数重放。联合和价值优化器各 200 次更新。351 次 reset 的结局为过载 256、抓持运动越界 56、rollout 边界截断 39、超时 0、成功 0；56 次越界全部由 2° 转角项触发。训练轨迹真实 plug 轴向残差起始 / 末态的回合均值为 25.670 / 19.616 mm，全程最小绝对轴向残差 6.579 mm。每 10 轮分段的末态均值为 20.406、19.072、19.652、19.605 mm。10,591 帧全部得到合法 pose，以帧计的平移 / 旋转 / D 为 0.563 mm / 0.845° / 0.822 mm。动作分量平均绝对值 0.3173，61,440 个分量中有 1 个达到绝对值 0.95。
 
-进展权重沿用 100/m，真实装配距离 d 使用 plug 原点平移范数和 39.5 mm 力臂换算的转角。每一步进展奖励为 100(d_prev−d)，时间项 −0.002，成功 +10，失败 −1。上述训练的累计进展、时间、成功和失败回报分别为 +201.195、−20.480、0 和 −312，合计 −131.285。逐回合回报分项、动作和姿态统计在 `continuation/rollout_metrics.csv`，原始同步物理记录保留在同目录。
+该轮旧奖励的进展权重为 100/m，真实装配距离 d 使用 plug 原点平移范数和 39.5 mm 力臂换算的转角。每一步进展奖励为 100(d_prev−d)，时间项 −0.002，成功 +10，失败 −1。上述训练的累计进展、时间、成功和失败回报分别为 +201.195、−20.480、0 和 −312，合计 −131.285。逐回合回报分项、动作和姿态统计在 `continuation/rollout_metrics.csv`，原始同步物理记录保留在同目录。
 
 新 reset 的确定性策略实际执行 206 步，插入成功 0/4。下表载荷为 plug–socket 的法向载荷绝对值之和与含摩擦合力的各自峰值；末态相对运动由同一回合初始真实 plug-in-TCP 计算。
 
@@ -678,3 +678,71 @@ python -u scripts/run_00015.py --joint-ppo reset-check --headless --enable_camer
 |43102 / 2789|5.082, -0.024, 25.396|0.350|0.241 / 0.250|2.555 / 2.584|-0.023|
 
 两次各有两个承载点，均在 F 系 +X 孔沿上表面，单位法向约 (0,0,+1)。完整 wxyz、逐点坐标、法向与载荷见本机缓存 `joint-ppo/reset-check.json`；旧初态实测见 `reset-before.json`。两帧策略步计数均为 0，上一动作为全零，应用正常退出。
+
+### 00015 历史移植检查 `industreal-sdf-sapu-v1`
+
+在每个策略动作最后一个实际物理子步之后，用同一时刻的真实 Plug 与 Fixture 位姿结算一次奖励。`data/00015_reward.npz` 保存 `reward_points_P[1000,3]`，种子 1729，按三角形面积在整件 Plug CAD 表面采样，单位 m。任务奖励和 SAPU 共用这些点。Pose 辅助监督与 Critic 继续读取 `data/automate/00015.npz` 中原顺序的 64 点。奖励几何仅由环境读取。
+
+令 `T = inverse(T_W_F) @ T_gt_W_P`，`G = T_F_P_target`，两种 CAD 实体的有符号距离均为外正内负。下式对全部 1000 个原始 CAD 点 `x` 聚合，距离以米计。
+
+```text
+m = mean(max(phi_plug(inverse(G) @ T @ x), 0))
+sdf_reward = -10 * log(max(m, 1e-6))
+p = max_x(max(-phi_fixture(T @ x), 0))
+dense_reward = (1 - tanh(p / 0.001)) * sdf_reward    当 p <= 0.001
+dense_reward = prev_sapu_dense_reward                当 p > 0.001
+total_reward = dense_reward + terminal_reward
+```
+
+参考版本为 IsaacGymEnvs 的 `aeed298638a1f7b5421b38f5f3cc2d1079b6d9c3`，比例、采样数和穿透阈值沿用官方配置。项目添加 `1e-6 m` 的对数下限，避免目标重合时发散。reset 时清零上一密集奖励，孔沿接触准备期间不更新缓存。高穿透保留 transition 并沿用现有 PPO/GAE，日志中的权重 0 表示当前原始奖励的系数，返回值取上一密集奖励。[几何算法](https://github.com/isaac-sim/IsaacGymEnvs/blob/aeed298638a1f7b5421b38f5f3cc2d1079b6d9c3/isaacgymenvs/tasks/industreal/industreal_algo_utils.py) · [环境结算](https://github.com/isaac-sim/IsaacGymEnvs/blob/aeed298638a1f7b5421b38f5f3cc2d1079b6d9c3/isaacgymenvs/tasks/industreal/industreal_task_pegs_insert.py) · [官方参数](https://github.com/isaac-sim/IsaacGymEnvs/blob/aeed298638a1f7b5421b38f5f3cc2d1079b6d9c3/isaacgymenvs/cfg/task/IndustRealTaskPegsInsert.yaml)
+
+项目终止项为成功 +10、失败 −1、普通步和截断 0。旧进展项和时间项已停用。成功提前终止会减少后续可累计的正密集奖励。入口轻触附近单步已约为 44.79，旧终止系数尚未经新尺度下的训练评估。新实验输出在 `~/.cache/pose_while_inserting/joint-ppo/industreal-sdf-sapu-v1/`，逐步记录 `mean_distance_m`、`sdf_reward`、`penetration_m`、`sapu_branch`、`sapu_weight`、`dense_reward`、`terminal_reward` 和 `total_reward`。
+
+在项目根目录的 `pose2insert` 环境中运行短检查。已附带奖励点，需要重新生成时使用 `scripts/prepare_sdf_00015.py --reward-points-only --headless` 并传入相同的资产根路径参数。
+
+```bash
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2
+python -u scripts/run_00015.py --joint-ppo reward-check --headless --enable_cameras \
+  --kit_args="--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+```
+
+目标、横移 0.5 mm、绕 Fixture Y 旋转 1° 的原始奖励依次为 138.155、87.821、89.871。采样穿透 0.07837 mm 时密集奖励为 79.170，1.07454 mm 时保持 79.170。孔沿 reset 51010 在物理步 1404 建立 0.321 N 的 plug–socket 法向载荷，缓存为零。四次控制动作在物理步 1409–1424 的总奖励为 44.7881–44.7900。逐步用同步观测中的两个变换独立重建 Plug 位姿，平均外部距离及穿透与环境结果在 0.2 µm 容差内一致。完整数据在新实验目录的 `reward-check.json`。
+
+### IndustReal reward，SBC disabled
+
+00015 保留未对准的孔沿轻接触 reset。每个策略步按上一节的 1000 点 SDF 和 SAPU 计算密集奖励，保留 `1e-6 m` 的对数下限和每个 reset 清零的密集奖励缓存。项目精密插入成功仅记录首次达成的仿真时间，之后继续执行 Actor 动作。过载、持物越界和失跟触发运行中止。奖励只包含 SAPU 密集项，以及自然末步的官方接合项。参考 IsaacGymEnvs 提交 `aeed298638a1f7b5421b38f5f3cc2d1079b6d9c3`。[奖励结算与计数](https://github.com/isaac-sim/IsaacGymEnvs/blob/aeed298638a1f7b5421b38f5f3cc2d1079b6d9c3/isaacgymenvs/tasks/industreal/industreal_task_pegs_insert.py) · [接合函数](https://github.com/isaac-sim/IsaacGymEnvs/blob/aeed298638a1f7b5421b38f5f3cc2d1079b6d9c3/isaacgymenvs/tasks/industreal/industreal_algo_utils.py) · [原始参数](https://github.com/isaac-sim/IsaacGymEnvs/blob/aeed298638a1f7b5421b38f5f3cc2d1079b6d9c3/isaacgymenvs/cfg/task/IndustRealTaskPegsInsert.yaml)
+
+四个虚拟点沿 Plug 局部 Z 等距分布在 [−0.25, +0.25] m，分别用实测 Plug 位姿和目标装配位姿变换到世界系。四对点的欧氏距离之和严格小于 0.15 m 时为 `close`。00015 装配目标为 Plug 与 Fixture 原点和朝向重合。`socket_top` 取实际孔沿中心 `T_W_F @ [0,0,0.025384,1]`；倾斜 Fixture 下高度比较沿世界 Z。令 `h = plug_world_z − goal_origin_world_z`。`engaged = close and plug_world_z + 0.003 < socket_top_world_z`，`inserted = close and h < 0.003`。0.003 m 底座偏置仅用于接合比较。末步且 engaged 时额外奖励 `10 / (h − 0.003 + 0.1)`，其余情况额外奖励为零。末步官方 inserted 汇总只包含穿透不超过 1 mm 的自然末帧，另记所有实际结束帧的 inserted 状态和项目精密成功事件。
+
+`max_episode_length=256`。前奏结束后进度为 0，每个实际动作后加一，进度 255 为自然末步。自然末步结清本有限时域任务回报，提前中止保留该步密集奖励，外部截断以观测价值 bootstrap。每轮采集到接近 256 个动作且回合结束再更新。Encoder、Decoder、Actor 从旧 `continuation/joint.pt` 热启动，Critic 和两个 Adam 优化器重新初始化。感知学习率 1e-6，Actor/Critic 3e-4。每轮一个 PPO epoch，历史 30 帧、TBPTT 最多 8 步。
+
+在项目根目录执行。新实验缓存为 `~/.cache/pose_while_inserting/joint-ppo/industreal-reward-sbc-disabled/`。
+
+```bash
+source ~/anaconda3/etc/profile.d/conda.sh
+conda activate pose2insert
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2
+for mode in reward-check train evaluate; do
+  python -u scripts/run_00015.py --joint-ppo "$mode" --headless --enable_cameras \
+    --kit_args="--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official" || break
+done
+```
+
+本次五轮完整回合采集分别为 260、265、282、287、307 个有效入批动作，1401 个动作全部参与当前参数重放。联合优化器和 Critic 优化器各更新 29 次。80 个进入策略阶段的训练回合中，69 个过载、10 个持物越界、1 个 pose 更新越过近裁面。另有 1 个 reset 未能持续建立轻触，策略步数为 0。训练中精密成功和末步接合奖励均为零。训练首启至结束共 64 分 54 秒（含中断恢复），确定性评估 5 分 34 秒。第 2 轮恢复同一权重已采的 167 步，第 5 轮恢复 143 步。第 5 轮中断时未落盘的那段动作未进入批次，步数未知。对于超过已烘焙 SDF 范围的点，以同一 Fixture CAD 补查原间距网格节点并三线性插值。保留原 64 个点及共享标签。截取原网格验证交界插值时，距离最大差 1.2e-10 m，坐标梯度最大差 5.4e-7。
+
+|新 reset|动作数|末态轴向 / 横向误差 (mm)|角误差 (°)|plug–socket 峰值法向载荷和 / 合力 (N)|结束原因|
+|---|---:|---:|---:|---:|---|
+|65201|183|36.03 / 8.66|24.99|0.695 / 0.721|预测压入超过近裁面|
+|65202|255|43.82 / 14.04|33.46|0.323 / 0.342|自然末步|
+|65203|255|43.62 / 13.74|33.76|0.628 / 0.640|自然末步|
+|65204|255|43.32 / 13.38|34.17|0.620 / 0.634|自然末步|
+
+精密成功 0/4，四例均无首次达成时刻。四例结束帧 `inserted` 都为假，符合官方自然末步统计要求的三例为 0/3。三例末步接合奖励均为 0。同轨迹、同一完整非真值初值下，先按回合平均有效帧误差，再对四个回合等权平均，得到下表。变化来自 PPO、Pose 和 SDF 联合训练。
+
+|感知分支|平移 (mm)|旋转 (°)|D (mm)|有效帧|
+|---|---:|---:|---:|---:|
+|保持初值|0.552|1.072|0.929|952/952|
+|联合训练前递推|1.199|1.898|1.790|952/952|
+|联合训练后递推|1.248|1.960|1.854|951/952|
+
+归档目录中的 `joint.pt` 为第 5 轮权重及两套优化器状态。详见同目录 `evaluation.csv`、`updates.csv` 和 `pose_controls.csv`。

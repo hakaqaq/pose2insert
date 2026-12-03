@@ -13,4 +13,4 @@ where = ["."]
 include = ["pose_while_inserting*"]
 
 [tool.setuptools.package-data]
-pose_while_inserting = ["data/00015_geometry.npz", "data/automate/*.npz", "data/r15_mask_weights.npy", "data/inhand_00015.npz"]
+pose_while_inserting = ["data/00015_geometry.npz", "data/00015_reward.npz", "data/automate/*.npz", "data/r15_mask_weights.npy", "data/inhand_00015.npz"]
