@@ -218,6 +218,8 @@ class Episode:
             reason=self.reason,
             init_id=self.init_id,
         )
+        if hasattr(self, "reset_boundary"):
+            fields["reset_boundary"] = json.dumps(self.reset_boundary)
         fields.update(getattr(self, "terminal_contact", {}))
         np.savez_compressed(CACHE / f"{tag}_{self.seed}.npz", **fields, **saved_row)
 
@@ -239,7 +241,7 @@ def csvout(name, rows):
 
 
 @torch.no_grad()
-def collect(env, models, renderer, library, extractor, bg, seed, limit, deterministic):
+def collect(env, models, renderer, library, extractor, bg, seed, limit, deterministic, *, initial_only=False):
     wall_start = perf_counter()
     enc, dec, actor, critic = models
     enc.eval()
@@ -247,7 +249,7 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
     device = env.robot.device
     e = Episode(seed, limit)
     e.reward_fields = (*REWARD_FIELDS, *env.reward.extra_fields)
-    e.difficulty = "rim_contact"
+    e.difficulty = "near_hole" if env.near_hole else "rim_contact"
     try:
         obs = env.reset(seed)
     except RimResetFailure as exc:
@@ -259,6 +261,8 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
         e.final_info = dict(axial_mm=ax * 1000, lateral_mm=lat * 1000, angle_deg=math.degrees(ang))
         print("RESET_FAILED", seed, str(exc), flush=True)
         return e
+    if env.near_hole:
+        e.reset_boundary = env.boundary
     e.start_distance = env.last_distance
     features = {}
     pose = None
@@ -298,6 +302,8 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
         e.online_pose.append(pose[0].cpu().numpy().copy() if status == "ok" else np.full(7, np.nan))
         if t == 0:
             e.init_id = detail.get("id", -1)
+        if initial_only:
+            return e
         if status == "ok":
             mean = actor(detail["memory"][:, -1], d["low"][t : t + 1], pose)
             pre = mean if deterministic else actor.dist(mean).sample()
@@ -772,7 +778,7 @@ def summarize_previous_rounds():
 def run(env, mode):
     global CACHE
     mode = mode.removeprefix("hybrid-")
-    original = JOINT_CACHE / env.reward.experiment
+    original = JOINT_CACHE / env.experiment
     CACHE = original
     CACHE.mkdir(parents=True, exist_ok=True)
     continuing = mode in ("continue", "continue-eval")
@@ -789,11 +795,20 @@ def run(env, mode):
     with np.load(DIRECTORY.parent / "ws-rgb/no_contact.npz") as f:
         bg = f["rgb"]
     extractor = RGBSupport()
-    if mode in ("train", "continue"):
+    if mode in ("train", "continue", "near-hole-check"):
         source = JOINT_CACHE / "continuation"
         weights = torch.load(source / "joint.pt", map_location=dev, weights_only=True)
         for key, model in zip(("encoder", "decoder", "actor"), models[:3]):
             model.load_state_dict(weights[key])
+    if mode == "near-hole-check":
+        for seed in (66191, 66192):
+            e = collect(env, models, renderer, library, extractor, bg, seed, 1, True, initial_only=True)
+            if (e.n != 1 or e.status != ["ok"] or e.init_id < 0 or e.transitions or env.count
+                    or env.reward.edge_state["captured"] or env.reward.capture_step >= 0
+                    or env.reward.success_step >= 0 or env.reward.prev_sapu_dense_reward != 0):
+                raise RuntimeError(f"Near-hole check failed for {seed}: {e.reason}, {e.status}")
+            print("NEAR_RESET_OK", seed, e.init_id, json.dumps(e.reset_boundary), flush=True)
+        return
     if mode in ("train","continue"):
         joint = torch.optim.Adam(
             [
@@ -868,6 +883,7 @@ def run(env, mode):
                     round=i,
                     config=asdict(c),
                     reward_experiment=env.reward.experiment,
+                    experiment=env.experiment,
                     warm_start="continuation/joint.pt",
                     task=asdict(env.cfg),
                     perception_config=asdict(pc),

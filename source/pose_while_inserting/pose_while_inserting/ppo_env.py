@@ -2,12 +2,13 @@
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from time import perf_counter
 
 import numpy as np
 import torch
+from scipy.spatial.transform import Rotation
 from isaaclab.controllers import (
     OperationalSpaceController,
     OperationalSpaceControllerCfg,
@@ -52,6 +53,9 @@ class Task:
     rim_offset_m: float = 0.00510
     rim_z_m: float = 0.025384
     rim_touch_N: tuple = (0.05, 0.50)
+    near_xy_m: float = .0005
+    near_rot_rad: float = math.radians(1)
+    near_gap_m: float = .001
     horizon: int = 256
     evaluation_seeds: tuple = (65201, 65202, 65203, 65204)
 
@@ -65,7 +69,7 @@ class RimResetFailure(RuntimeError):
 
 
 class AssemblyEnv:
-    def __init__(self, app, ctx, robot, socket, plug, faces, obs, *, stabilized=True, entry_reset=True, hybrid=False, scaled_hybrid=False):
+    def __init__(self, app, ctx, robot, socket, plug, faces, obs, *, stabilized=True, entry_reset=True, hybrid=False, scaled_hybrid=False, near_hole=False):
         self.trace = None
         self.entry_reset = entry_reset
         from .candidate_00015 import cad_triangles
@@ -78,12 +82,16 @@ class AssemblyEnv:
         self.app, self.ctx, self.robot, self.socket, self.plug = app, ctx, robot, socket, plug
         self.faces, self.obs = faces, obs
         self.cfg = Task()
+        self.near_hole = near_hole
+        if near_hole:
+            self.cfg = replace(self.cfg, evaluation_seeds=(66201, 66202, 66203, 66204))
         self.hybrid = hybrid
         reward_type = AssemblyReward
         if hybrid:
             from .blind_00015 import HybridReward, ScaledHybridReward
             reward_type = ScaledHybridReward if scaled_hybrid else HybridReward
         self.reward = reward_type(plug_cad, cad_triangles('socket'), robot.device, self.cfg)
+        self.experiment = "near-hole-reset-v1" if near_hole else self.reward.experiment
         self.sdf = FixtureSDF(self.reward.fixture_nodes)
         self.arm = robot.find_joints(ARM, preserve_order=True)[0]
         self.hand = robot.find_bodies("fr3_hand")[0][0]
@@ -171,7 +179,10 @@ class AssemblyEnv:
         self.count = 0
         self.last_distance = self.distance()[0]
         if self.entry_reset:
-            self.prepare_rim_contact()
+            if self.near_hole:
+                self.prepare_near_hole(rng)
+            else:
+                self.prepare_rim_contact()
             self.desired = tuple(x.clone() for x in self.measured())
             self.previous.fill(0)
             self.count = self.settled = 0
@@ -180,7 +191,8 @@ class AssemblyEnv:
             self.initial_point = self.initial_grasp[0] + quat_apply(self.initial_grasp[1], self.grip_P)
         observation = self.observe()
         if self.entry_reset:
-            self.boundary = self.validate_rim_boundary(observation)
+            self.boundary = (self.validate_near_boundary(observation) if self.near_hole
+                             else self.validate_rim_boundary(observation))
         if self.hybrid:
             pose = subtract_frame_transforms(*self.fixture, self.plug.data.root_link_pos_w, self.plug.data.root_link_quat_w)
             self.reward.edge_state = self.reward.classify(_matrix(*pose).numpy())
@@ -190,6 +202,70 @@ class AssemblyEnv:
         self.start_physics_step = self.ctx.current_time_step_index
         self.in_prelude = False
         return observation
+
+    def near_geometry(self):
+        pos, quat = subtract_frame_transforms(*self.fixture, self.plug.data.root_link_pos_w,
+                                              self.plug.data.root_link_quat_w)
+        transform = _matrix(pos, quat).numpy().astype(float)
+        gap = transform[2, 3] + (self.plug_vertices @ matrix_from_quat(quat)[0, 2]).min().item() - self.reward.top
+        rot = Rotation.from_matrix(transform[:3, :3] @ self.reward.goal[:3, :3].T).as_rotvec()
+        return transform, gap, rot
+
+    def prepare_near_hole(self, rng):
+        cfg = self.cfg
+        goal = self.reward.goal
+        xy = rng.uniform(-cfg.near_xy_m, cfg.near_xy_m, 2)
+        rv = rng.uniform(-cfg.near_rot_rad, cfg.near_rot_rad, 3)
+        target = goal.copy()
+        target[:2, 3] += xy
+        target[:3, :3] = Rotation.from_rotvec(rv).as_matrix() @ goal[:3, :3]
+        bottom = (self.plug_vertices @ self.plug_vertices.new_tensor(target[2, :3])).min().item()
+        target[2, 3] = self.reward.top + cfg.near_gap_m - bottom
+        self.near_sample = dict(sample_xy_mm=(1000 * xy).tolist(), sample_rotvec_rad=rv.tolist())
+        stable = 0
+        bias = np.zeros(6)
+        for _ in range(240):
+            current, gap, rot = self.near_geometry()
+            tcp = _matrix(*self.measured()).numpy()
+            delta = target @ np.linalg.inv(current)
+            dp = (delta[:3, :3] @ tcp[:3, 3] + delta[:3, 3]) - tcp[:3, 3]
+            dr = Rotation.from_matrix(delta[:3, :3]).as_rotvec()
+            offset = current[:2, 3] - goal[:2, 3]
+            close = (max(abs(offset - xy)) < .000012 and max(abs(offset)) <= cfg.near_xy_m
+                     and max(abs(rot - rv)) < math.radians(.02) and max(abs(rot)) <= cfg.near_rot_rad
+                     and abs(gap - cfg.near_gap_m) < .00002)
+            stable = stable + 1 if close else 0
+            if stable >= 5:
+                return
+            # Prelude only: feedback on the held body, with the same bounded OSC actions as step().
+            commanded = _matrix(*self.desired).numpy()
+            # Servo the accumulated setpoint to an absolute TCP goal. A slow integral
+            # corrects the static offset of the held load without winding up on motion.
+            bias += .015 * np.r_[dp, dr]
+            bias = np.clip(bias, -np.r_[[.0008]*3, [.008]*3], np.r_[[.0008]*3, [.008]*3])
+            target_tcp = delta @ tcp
+            linear = target_tcp[:3, 3] - commanded[:3, 3] + bias[:3]
+            angular = Rotation.from_matrix(target_tcp[:3, :3] @ commanded[:3, :3].T).as_rotvec() + bias[3:]
+            action = np.r_[np.clip(.5 * linear, -.00010, .00010) / ACTION_M,
+                           np.clip(.5 * angular, -.0008, .0008) / ACTION_RAD]
+            _, _, term, _, info = self.step(action, image=False)
+            if term:
+                raise RimResetFailure(f"Near-hole preparation stopped: {info}")
+        raise RimResetFailure(f"Near-hole handoff did not settle: {offset=}, {gap=}, {rot=}")
+
+    def validate_near_boundary(self, obs):
+        snap = self.contact_snapshot()
+        pose, gap, rot = self.near_geometry()
+        offset = pose[:2, 3] - self.reward.goal[:2, 3]
+        if not (np.isfinite(pose).all() and np.max(abs(offset)) <= self.cfg.near_xy_m
+                and np.max(abs(rot)) <= self.cfg.near_rot_rad
+                and abs(gap - self.cfg.near_gap_m) < .00002 and min(snap["finger_pair_normal_N"]) > .05
+                and obs["reset"] and snap["step"] == int(obs["physics_step"])
+                and self.count == 0 and not self.previous.any() and self.first_precise_step is None):
+            raise RimResetFailure(f"Invalid near-hole first frame: {snap}, {gap=}, {rot=}")
+        snap.update(self.near_sample, xy_mm=(1000 * offset).tolist(), rotvec_deg=np.rad2deg(rot).tolist(),
+                    clearance_to_rim_mm=1000 * gap)
+        return snap
 
     def prepare_rim_contact(self):
         # Preserve the held plug orientation. Translate only while clearing the face,

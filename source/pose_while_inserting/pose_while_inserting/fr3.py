@@ -199,15 +199,21 @@ def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, tou
         sim_ctx.reset()
         if joint_ppo:
             from .ppo_env import AssemblyEnv
+            near_hole = joint_ppo.startswith('near-hole-')
+            if near_hole:
+                joint_ppo = joint_ppo.replace('near-hole-', 'hybrid-v2-', 1)
             scaled_hybrid = joint_ppo.startswith('hybrid-v2-')
             if scaled_hybrid:
                 joint_ppo = joint_ppo.replace('hybrid-v2-', 'hybrid-', 1)
             env=AssemblyEnv(app,sim_ctx,robot,socket,plug,faces,observation,
-                            hybrid=joint_ppo.startswith('hybrid-'), scaled_hybrid=scaled_hybrid,
+                            hybrid=joint_ppo.startswith('hybrid-'), scaled_hybrid=scaled_hybrid, near_hole=near_hole,
                             stabilized=joint_ppo not in ('check', 'slip-check'),
                             entry_reset=joint_ppo in ('train', 'evaluate', 'continue', 'continue-eval', 'reset-check', 'reward-check', 'hybrid-check', 'hybrid-train', 'hybrid-continue', 'hybrid-evaluate'))
             try:
-                if joint_ppo == 'hybrid-check':
+                if near_hole and joint_ppo == 'hybrid-check':
+                    from .joint_ppo import run
+                    run(env, 'near-hole-check')
+                elif joint_ppo == 'hybrid-check':
                     from .blind_check import check
                     check(env)
                 elif joint_ppo == 'reward-check':
