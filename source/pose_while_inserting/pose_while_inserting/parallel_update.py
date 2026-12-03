@@ -10,7 +10,7 @@ from .parallel_scene import ModelRequests, dispatch_models, greenlets
 from .infra_timing import region
 
 
-def backward_group(group, states, models, renderer, sdf, c, size, metrics, audit):
+def backward_group(group, states, models, renderer, sdf, c, size, metrics, audit, *, width=2, timing=None, seen=None):
     enc, dec, actor, critic = models
     names = ("encoder", "decoder", "actor")
     shared = dict(zip(names, models[:3]))
@@ -39,6 +39,8 @@ def backward_group(group, states, models, renderer, sdf, c, size, metrics, audit
             pi, ratio = p.ppo_loss(aproxy, z, low, pose, pre, r, c.clip)
             aux = p.terms(sdf, d, t, pose, enc.cfg)
             loss = pi + c.pose_weight * (aux[0] + c.rot_weight * aux[1]) + c.sdf_weight * aux[2]
+            if seen is not None:
+                seen.append((ep.seed,t))
             losses.append(loss)
             metrics.append((pi.item(), *aux.detach().tolist(), ratio.item()))
             if audit is not None and "z_to_encoder" not in audit and probe is None:
@@ -63,10 +65,11 @@ def backward_group(group, states, models, renderer, sdf, c, size, metrics, audit
     checked = {int(s) for s in (audit or {}).get("aggregation_slots", "").split(",") if s}
     check_sum = audit is not None and bool({ep.slot for ep, _, _ in group} - checked)
     by_slot = {}
-    # Two independent gradient-bearing 30-frame windows fit even with 4 physics slots.
+    if timing:
+        timing.use("tbptt")
     with region("tbptt"):
-        for first in range(0, len(group), 2):
-            chunks = group[first : first + 2]
+        for first in range(0, len(group), width):
+            chunks = group[first : first + width]
             workers = [gr.greenlet(partial(fragment, *chunk)) for chunk in chunks]
             pending, results = {}, {}
 
@@ -124,6 +127,8 @@ def backward_group(group, states, models, renderer, sdf, c, size, metrics, audit
             audit.get("aggregation_max_abs", 0.0), (head.grad - expected).abs().max().item()
         )
         audit["aggregation_slots"] = ",".join(map(str, sorted(checked | set(by_slot))))
+    if timing:
+        timing.use("critic")
     with region("critic_backward"):
         dev = group[0][0].d["low"].device
         inputs = [
@@ -140,3 +145,41 @@ def backward_group(group, states, models, renderer, sdf, c, size, metrics, audit
             audit["critic_only"] = p.grad_norm(loss, critic)
         loss.backward()
     return used
+
+
+def model_tasks(jobs, models, width):
+    """Run independent ordered replays on the same thread, batching ready tensor calls."""
+    gr = greenlets()
+    workers = [gr.greenlet(job) for job in jobs]
+    pending, results = {}, {}
+
+    def resume(i, *value):
+        result = workers[i].switch(*value)
+        if workers[i].dead:
+            pending.pop(i, None)
+            results[i] = result
+        else:
+            pending[i] = result
+
+    for i in range(len(workers)):
+        resume(i)
+    while pending:
+        if not dispatch_models(pending, resume, models, Counter(), max_batch=width):
+            raise RuntimeError("Unexpected request in model replay")
+    return [results[i] for i in range(len(jobs))]
+
+
+@torch.no_grad()
+def parallel_prefix(group, renderer, enc, dec, width):
+    shared = {"encoder": enc, "decoder": dec}
+    proxies = [ModelRequests(model, key) for key, model in shared.items()]
+    by_episode = {}
+    for chunk in group:
+        by_episode.setdefault(chunk[0], []).append(chunk)
+    jobs = [
+        partial(p.prefix_states, chunks, renderer, *proxies)
+        for chunks in by_episode.values()
+    ]
+    return {
+        k: v for result in model_tasks(jobs, shared, width) for k, v in result.items()
+    }

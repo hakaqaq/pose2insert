@@ -10,6 +10,9 @@ def main():
     parser.add_argument('--num-envs', type=int, default=None, help='Physical clones for fast-reset bench or parallel training')
     parser.add_argument('--rollout-actions', type=int, help='Global action target per PPO batch')
     parser.add_argument('--rollouts', type=int, help='Number of batches in a bounded training run')
+    parser.add_argument('--online-batch', type=int, default=8)
+    parser.add_argument('--fragment-batch', type=int, default=4)
+    parser.add_argument('--resume', action='store_true', help='Continue completed rounds from this experiment checkpoint')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--joint-ppo', choices=('check', 'train', 'evaluate', 'slip-check', 'slip-recheck', 'continue', 'continue-eval', 'contact-timing', 'reach', 'reset-check', 'reward-check', 'hybrid-check', 'hybrid-train', 'hybrid-continue', 'hybrid-evaluate', 'hybrid-v2-train', 'hybrid-v2-continue', 'hybrid-v2-evaluate', 'near-hole-check', 'near-hole-train', 'near-hole-continue', 'near-hole-evaluate', 'fast-reset-bench', 'near-hole-parallel-train', 'near-hole-parallel-evaluate', 'infra-original', 'infra-single', 'infra-initial', 'infra-trained', 'infra-double', 'infra-four', 'infra-regression', 'infra-activity'),
                       help='Check effort control, train the joint policy, or execute four fixed evaluation resets.')
@@ -26,6 +29,8 @@ def main():
                         help='Run FR3 unloaded checks; --steps is the length of each of five phases.')
     AppLauncher.add_app_launcher_args(parser)
     args = parser.parse_args()
+    if min(args.online_batch,args.fragment_batch)<1 or (args.resume and args.joint_ppo!='near-hole-parallel-train'):
+        parser.error('Positive execution batch sizes and an explicit parallel training mode are required for resume')
     if args.steps < 2:
         parser.error('--steps must be at least 2')
     if args.num_envs is not None and (args.num_envs < 2 or args.joint_ppo not in ("fast-reset-bench","near-hole-parallel-train")):
@@ -44,7 +49,7 @@ def main():
     try:
         if args.fr3 or args.xense or args.grasp or args.insert or args.touch or observe:
             from pose_while_inserting.fr3 import run_scene
-            stop_reason = run_scene(app, args.steps, args.device, xense=args.xense, grasp=args.grasp, insert=args.insert, touch=args.touch, observe=observe, sequences=args.sequences, joint_ppo=args.joint_ppo, num_envs=args.num_envs, rollout_budget=(args.rollouts,args.rollout_actions), rgb=bool(args.joint_ppo) or args.sequences or args.reset_frames or args.observe_rgb or bool(args.mask_clip), mask_clip=args.mask_clip, reset_frames=args.reset_frames)
+            stop_reason = run_scene(app, args.steps, args.device, xense=args.xense, grasp=args.grasp, insert=args.insert, touch=args.touch, observe=observe, sequences=args.sequences, joint_ppo=args.joint_ppo, num_envs=args.num_envs, rollout_budget=(args.rollouts,args.rollout_actions,args.online_batch,args.fragment_batch,args.resume), rgb=bool(args.joint_ppo) or args.sequences or args.reset_frames or args.observe_rgb or bool(args.mask_clip), mask_clip=args.mask_clip, reset_frames=args.reset_frames)
         else:
             from pose_while_inserting.automate_00015 import run_scene
             run_scene(app, args.steps, args.device)

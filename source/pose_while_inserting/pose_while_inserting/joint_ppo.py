@@ -245,13 +245,15 @@ def csvout(name, rows):
 
 
 @torch.no_grad()
-def collect(env, models, renderer, library, extractor, bg, seed, limit, deterministic, *, initial_only=False, batched_retrieval=True, reserve_action=None, policy_boundary=None):
+def collect(env, models, renderer, library, extractor, bg, seed, limit, deterministic, *, initial_only=False, batched_retrieval=True, reserve_action=None, policy_boundary=None, stage=None):
     from .ws_observation import UnloadedReferenceError
     wall_start = perf_counter()
     enc, dec, actor, critic = models
     enc.eval()
     dec.eval()
     device = env.robot.device
+    if stage:
+        stage("reset")
     e = Episode(seed, limit)
     e.reward_fields = (*REWARD_FIELDS, *env.reward.extra_fields)
     e.difficulty = "near_hole" if env.near_hole else "rim_contact"
@@ -276,6 +278,8 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
     pose = None
     e.init_id = -1
     for t in range(limit + 1):
+        if stage:
+            stage("init" if t==0 else ("full" if t+1>=enc.cfg.history else "short"))
         tic = perf_counter()
         e.append(obs, extractor, bg, device)
         d = e.d
@@ -351,6 +355,8 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
             break
         if policy_boundary is not None:
             if policy_boundary(e, t):
+                if stage:
+                    stage("rebuild")
                 # The optimizer changed both encoder and tracker. Rebuild from this
                 # physical reset with the recorded actions, including the boundary frame.
                 pose, features, detail = None, {}, {}
@@ -375,6 +381,8 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
                     break
                 e.online_pose[t] = pose[0].detach().cpu().numpy().copy()
                 v = value_at(critic, d, t).item()
+            if stage:
+                stage("full" if t+1>=enc.cfg.history else "short")
             pre, action, logp = sample_action()
         if reserve_action is not None and not reserve_action(t):
             # The next observation and its privileged bootstrap were just computed.
@@ -504,7 +512,7 @@ def prefix_states(group, renderer, enc, dec):
     return states
 
 
-def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_prefix=True, parallel_training=False, gradient_probe=True):
+def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_prefix=True, parallel_training=False, gradient_probe=True, prefix_width=1, fragment_width=2, timing=None):
     enc, dec, actor, critic = models
     joint_opt, value_opt = opts
     enc.train()
@@ -531,10 +539,18 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
             states = {}
             if shared_prefix:
                 with region("prefix"):
-                    states = prefix_states(group, renderer, enc, dec)
+                    if timing:
+                        timing.use("prefix")
+                    if prefix_width>1:
+                        from .parallel_update import parallel_prefix
+                        states = parallel_prefix(group, renderer, enc, dec, prefix_width)
+                    else:
+                        states = prefix_states(group, renderer, enc, dec)
             if parallel_training:
                 from .parallel_update import backward_group
-                used = backward_group(group, states, models, renderer, sdf, c, size, metrics, audit)
+                used = backward_group(group, states, models, renderer, sdf, c, size, metrics, audit, width=fragment_width, timing=timing)
+                if timing:
+                    timing.use("optimizer")
             for e, start, end in (() if parallel_training else group):
                 d = e.d
                 pose = None
@@ -607,8 +623,12 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
                 joint_opt.step()
                 joint_steps += 1
             torch.nn.utils.clip_grad_norm_(critic.parameters(), c.grad_limit, error_if_nonfinite=True)
+            if timing:
+                timing.use("critic")
             with region("critic_step"):
                 value_opt.step()
+            if timing:
+                timing.use("optimizer")
     m = np.array(metrics)
     delta = [(module_vector(module) - x).norm().item() for module, x in zip(models, before)]
     result = dict(
@@ -868,7 +888,7 @@ def run(env, mode, *, slots=None, rollout_budget=None):
     parallel = fast or mode in ("parallel-train", "parallel-evaluate")
     CACHE = JOINT_CACHE / "near-hole-parallel-v1" if parallel else original
     if fast:
-        CACHE = JOINT_CACHE / "fast-reset-parallel-v1" / (f"train-env{len(slots)}" if rollout_budget else f"env{len(slots)}")
+        CACHE = JOINT_CACHE / "fast-reset-parallel-v1" / (("batched64-v1" if len(slots)==64 else f"train-env{len(slots)}") if rollout_budget and rollout_budget[0] is not None else f"env{len(slots)}")
     CACHE.mkdir(parents=True, exist_ok=True)
     continuing = mode in ("continue", "continue-eval")
     c = replace(Config(), rounds=20, batch=1024, seed=70001) if parallel else Config()

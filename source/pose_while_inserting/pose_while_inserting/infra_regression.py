@@ -249,3 +249,123 @@ def regression(root, models, renderer, library, env, c, dev):
     )
     (root / "regression" / "comparison.json").write_text(json.dumps(result, indent=2))
     print("REGRESSION_OK", result, flush=True)
+
+
+def execution_batches(models, renderer, sdf, cfg, directory):
+    """One paired comparison on recorded physical actions; no optimizer steps."""
+    from functools import partial
+    from .parallel_scene import ModelRequests
+    from .parallel_update import backward_group, model_tasks, parallel_prefix
+
+    enc, dec, actor, critic = models
+    dev = next(enc.parameters()).device
+    eps = []
+    for file in sorted(directory.glob("train*.npz")):
+        with np.load(file) as d:
+            if "action" not in d or len(d["action"]) < 4:
+                continue
+            ep = p.Episode.restore(d, dev)
+        ep.slot = len(eps)
+        eps.append(ep)
+        if len(eps) == 8:
+            break
+    assert len(eps) == 8
+    p.gae(eps, cfg)
+    shared = dict(encoder=enc, decoder=dec, actor=actor)
+    eproxy, dproxy, aproxy = [ModelRequests(m, k) for k, m in shared.items()]
+
+    def replay(ep):
+        pose, features = None, {}
+        rows = []
+        for t in range(3):
+            detail = {}
+            pose, status = p.advance(
+                renderer,
+                eproxy,
+                dproxy,
+                ep.d,
+                t,
+                pose,
+                features,
+                enc.cfg.history,
+                details=detail,
+            )
+            assert status == "ok", (ep.seed, t, status)
+            mean = aproxy(detail["memory"][:, -1], ep.d["low"][t : t + 1], pose)
+            lp = actor.logprob(mean, p.as_tensor(ep.transitions[t]["pre"], dev)[None])
+            rows.append(
+                (
+                    ep.seed,
+                    t,
+                    detail.get("id", -1),
+                    torch.cat((pose.flatten(), mean.flatten(), lp.flatten())).cpu(),
+                )
+            )
+        return rows
+
+    with torch.no_grad():
+        traces = [
+            model_tasks([partial(replay, ep) for ep in eps], shared, width)
+            for width in (2, 8)
+        ]
+    delta = torch.zeros(14)
+    for old, new in zip(*traces):
+        for a, b in zip(old, new):
+            assert a[:3] == b[:3]
+            torch.testing.assert_close(a[3], b[3], rtol=2e-5, atol=2e-5)
+            delta = torch.maximum(delta, (a[3] - b[3]).abs())
+    group = [(ep, i % 2, 2 + i % 2) for i, ep in enumerate(eps)]
+    expected = sorted(
+        (ep.seed, t) for ep, start, end in group for t in range(start, end)
+    )
+    results = []
+    for width in (2, 4):
+        states = (
+            p.prefix_states(group, renderer, enc, dec)
+            if width == 2
+            else parallel_prefix(group, renderer, enc, dec, 8)
+        )
+        metrics, seen = [], []
+        for m in models:
+            m.zero_grad(set_to_none=True)
+        backward_group(
+            group,
+            states,
+            models,
+            renderer,
+            sdf,
+            cfg,
+            len(expected),
+            metrics,
+            None,
+            width=width,
+            seen=seen,
+        )
+        assert sorted(seen) == expected
+        grads = [
+            torch.cat([v.grad.flatten() for v in m.parameters() if v.grad is not None])
+            .detach()
+            .cpu()
+            for m in models
+        ]
+        results.append((np.mean(metrics, axis=0), grads))
+    (l0, g0), (l1, g1) = results
+    np.testing.assert_allclose(l0, l1, rtol=5e-5, atol=1e-5)
+    relative = []
+    for old, new in zip(g0, g1):
+        err = ((old - new).norm() / old.norm().clamp_min(1e-10)).item()
+        assert err < 0.0005, err
+        relative.append(err)
+    for m in models:
+        m.zero_grad(set_to_none=True)
+    return dict(
+        seeds=[ep.seed for ep in eps],
+        actions=len(expected),
+        online_frames=24,
+        max_pose=delta[:7].max().item(),
+        max_mean=delta[7:13].max().item(),
+        max_logp=delta[-1].item(),
+        loss_components_old=l0.tolist(),
+        loss_components_new=l1.tolist(),
+        relative_gradient=relative,
+    )

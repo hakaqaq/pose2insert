@@ -160,8 +160,7 @@ def run_clones(app, sim, scene, robot, socket, plug, faces, mode, rollout_budget
         if mode in ("fast-reset-bench", "near-hole-parallel-train"):
             for env in slots:
                 env.fast_reset = True
-            budget = rollout_budget if mode=="near-hole-parallel-train" else None
-            p.run(slots[0], "fast-reset", slots=slots, rollout_budget=budget)
+            p.run(slots[0], "fast-reset", slots=slots, rollout_budget=rollout_budget)
         else:
             from .infra_bench import run_benchmark
             run_benchmark(slots[0], mode, slots=slots)
@@ -321,17 +320,19 @@ def collect_slots(slots, models, renderer, library, extractor, bg, cfg, *, rng_s
     )
 
 
-def dispatch_models(pending, resume, shared, counts, max_batch=None):
+def dispatch_models(pending, resume, shared, counts, max_batch=None, on_call=None):
     groups = {}
     for i, (kind, data) in pending.items():
         if kind == "model":
             name, method, args = data
             groups.setdefault((name, method), []).append((i, args))
     for (name, method), requests in groups.items():
-        counts[f"{name}.{method}/slots={len(requests)}"] += 1
         limit = max_batch or len(requests)
         for first in range(0,len(requests),limit):
             chunk = requests[first:first+limit]
+            counts[f"{name}.{method}/slots={len(chunk)}"] += 1
+            if on_call is not None:
+                on_call([i for i,_ in chunk])
             out = batch_call(shared[name], method, [args for _, args in chunk])
             for (i, _), value in zip(chunk, out):
                 resume(i, value)

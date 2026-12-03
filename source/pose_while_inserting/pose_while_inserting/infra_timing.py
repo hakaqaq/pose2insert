@@ -76,3 +76,20 @@ def report():
                 stages[k][key] = stats([activity.active_ms(i, a, b) for *_, a, b in v])
     samples = activity = None
     return dict(final_sync_s=drain, stages=stages)
+
+
+class ExclusiveWall:
+    """One host-thread clock. Shared work is apportioned across participating slots."""
+
+    def __init__(self):
+        self.totals = defaultdict(float)
+        self.names = ("other",)
+        self.tick = perf_counter()
+
+    def use(self, names):
+        end = perf_counter()
+        share = (end - self.tick) / len(self.names)
+        for name in self.names:
+            self.totals[name] += share
+        self.tick = end
+        self.names = (names,) if isinstance(names, str) else names

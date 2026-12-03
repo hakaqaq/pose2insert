@@ -4,7 +4,10 @@ from collections import Counter
 from copy import copy
 from dataclasses import asdict, replace
 from functools import partial
+import csv
 import json
+import os
+from .infra_timing import ExclusiveWall
 from time import perf_counter
 
 import numpy as np
@@ -20,34 +23,94 @@ def run_batches(
 ):
     n = len(slots)
     dev = slots[0].robot.device
-    saved = torch.load(p.JOINT_CACHE / SOURCE, map_location=dev, weights_only=True)
-    if saved["round"] != 5 or saved["experiment"] != "near-hole-reset-v1":
-        raise ValueError("Expected original near-hole round 5")
-    regression = rollout_budget is None and n == 4
-    rounds, batch = rollout_budget or ((2, 8 * n) if regression else (1, 16 * n))
+    rounds, batch, online, fragments, resume_saved = rollout_budget or (
+        None,
+        None,
+        8,
+        4,
+        False,
+    )
+    training = rounds is not None
+    regression = not training and n == 4
+    if not training:
+        rounds, batch = (2, 8 * n) if regression else (1, 16 * n)
     cfg = replace(cfg, batch=batch, rounds=rounds, seed=80001)
     destination = p.CACHE / "joint.pt"
-    if rollout_budget and destination.exists():
-        raise FileExistsError(f"Bounded run already saved at {destination}")
-    if saved["config"] | dict(batch=batch, rounds=cfg.rounds, seed=cfg.seed) != asdict(
-        cfg
-    ):
+    if training and destination.exists() and not resume_saved:
+        raise FileExistsError(f"Use --resume to continue {destination}")
+    saved = torch.load(
+        destination if resume_saved else p.JOINT_CACHE / SOURCE,
+        map_location=dev,
+        weights_only=True,
+    )
+    completed = saved["added_round"] if resume_saved else 0
+    old_actions = saved.get("cumulative_actions", 0) if resume_saved else 0
+    if resume_saved:
+        if (
+            saved["experiment"] != p.CACHE.name
+            or saved["source"] != SOURCE
+            or saved["num_envs"] != n
+            or completed > rounds
+            or saved["config"]["batch"] != batch
+        ):
+            raise ValueError("Incompatible continuation checkpoint")
+    elif saved["round"] != 5 or saved["experiment"] != "near-hole-reset-v1":
+        raise ValueError("Expected original round 5")
+    if saved["config"] | dict(batch=batch, rounds=rounds, seed=cfg.seed) != asdict(cfg):
         raise ValueError("Incompatible source hyperparameters")
     for k, m in zip(("encoder", "decoder", "actor", "critic"), models):
         m.load_state_dict(saved[k])
     for k, opt in zip(("joint_optimizer", "value_optimizer"), opts):
         opt.load_state_dict(saved[k])
     rng.bit_generator.state = saved["numpy_rng"]
-    print("FAST_SOURCE", SOURCE, [optimizer_step(o) for o in opts], flush=True)
+    print(
+        "FAST_SOURCE",
+        str(destination) if resume_saved else SOURCE,
+        [optimizer_step(o) for o in opts],
+        flush=True,
+    )
     torch.set_rng_state(saved["torch_rng"].cpu())
     torch.cuda.set_rng_state(saved["cuda_rng"].cpu(), dev)
+    resume_rng = saved["action_rng"] if resume_saved else None
+    seed_cursor = saved["next_seeds"] if resume_saved else {}
+    summaries = saved.get("summaries", []) if resume_saved else []
+    # The final duration of the atomic checkpoint write is available in the CSV
+    # immediately after saving. Retain that measurement on process restart.
+    if resume_saved and (p.CACHE / "updates.csv").exists():
+        with (p.CACHE / "updates.csv").open() as stream:
+            durations = {
+                int(row["round"]): row.get("save_s") for row in csv.DictReader(stream)
+            }
+        for row in summaries:
+            if durations.get(row["round"]):
+                row["save_s"] = float(durations[row["round"]])
+    resets = saved.get("resets", []) if resume_saved else []
+    finished = saved.get("finished", []) if resume_saved else []
     del saved
+    if training and not completed:
+        from .infra_regression import execution_batches
+
+        check = execution_batches(
+            models, renderer, slots[0].sdf.to(dev), cfg, (p.JOINT_CACHE / SOURCE).parent
+        )
+        slots[0].sdf.cpu()
+        (p.CACHE / "batch_check.json").write_text(json.dumps(check))
+        print("BATCH_CHECK", check, flush=True)
 
     names = ("encoder", "decoder", "actor", "critic")
     shared = dict(zip(names, models))
     proxies = tuple(ModelRequests(m, k) for k, m in shared.items())
     gr = greenlets()
-    segments, resets, summaries = [], [], []
+    segments = []
+    labels = ["reset"] * n
+
+    def stage(i, label):
+        labels[i] = label
+        clock.use(label)
+
+    def shared_time(ids):
+        clock.use(tuple(labels[i] for i in ids))
+
     pending, starts, next_seeds = {}, {}, {}
     issued = version = carried = render_serial = 0
 
@@ -65,8 +128,10 @@ def run_batches(
         if status == "handoff":
             assert env.reward.capture_step < 0 and env.reward.success_step < 0
             assert env.count == 0 and not env.previous.any() and ep.status[0] == "ok"
-        resets.append(data)
-        print("FAST_RESET", json.dumps(data), flush=True)
+        # The same JSON values go to telemetry and the weights-only checkpoint.
+        text = json.dumps(data)
+        resets.append(json.loads(text))
+        print("FAST_RESET", text, flush=True)
 
     def segment(ep, i, cut):
         start = starts.get(i, 0)
@@ -85,13 +150,17 @@ def run_batches(
         env = slots[i]
         # Fixed regression seeds are used only for the dedicated four-slot check.
         # Subsequent reset IDs and training-scale probes use the disjoint 80001+ stream.
-        seq = i
+        seq = seed_cursor.get(i, cfg.seed + i) - cfg.seed
         seed = 66201 + i if regression else cfg.seed + seq
         env.action_rng = torch.Generator(device=dev).manual_seed(cfg.seed + i)
+
+        if resume_rng is not None:
+            env.action_rng.set_state(resume_rng[i].cpu())
 
         def reserve(t):
             nonlocal issued
             issued += 1
+            history_counts["full" if t + 1 >= models[0].cfg.history else "short"] += 1
             return True
 
         def boundary(ep, t):
@@ -124,6 +193,7 @@ def run_batches(
                 False,
                 policy_boundary=boundary,
                 reserve_action=reserve,
+                stage=partial(stage, i),
             )
             if not ep.transitions and ep.init_id < 0:
                 record(i, ep, getattr(ep, "reset_error", ep.reason))
@@ -132,6 +202,10 @@ def run_batches(
                     return
             else:
                 attempts = 0
+            if ep.transitions:
+                finished.append(
+                    plain(dict(p.episode_stats(ep, 5 + iteration + 1), slot=i))
+                )
             segment(ep, i, False)
             if regression:
                 # Each of the four fixed reset attempts occurs exactly once in this check.
@@ -142,28 +216,50 @@ def run_batches(
     workers = [gr.greenlet(partial(task, i)) for i in range(n)]
 
     def resume(i, *args):
+        clock.use(labels[i])
         req = workers[i].switch(*args)
+        clock.use("scheduler")
         if workers[i].dead:
             pending.pop(i, None)
         else:
             pending[i] = req
 
     try:
-        for iteration in range(cfg.rounds):
+        for iteration in range(completed, cfg.rounds):
+            counts, history_counts, wave_s, wave_actions = (
+                Counter(),
+                Counter(),
+                Counter(),
+                Counter(),
+            )
+            prior_wave = None
+            clock = ExclusiveWall()
+            before_updates = [optimizer_step(o) for o in opts]
+            carried = 0
+            first_tic = perf_counter()
+            first_handoff = None
             tic = perf_counter()
             issued = 0
             torch.cuda.reset_peak_memory_stats(dev)
             for model in models:
                 model.eval()
             with torch.no_grad():
-                if iteration == 0:
+                if iteration == completed:
                     for i in range(n):
                         resume(i)
                 while pending:
-                    if dispatch_models(pending, resume, shared, Counter(), max_batch=2):
+                    if dispatch_models(
+                        pending,
+                        resume,
+                        shared,
+                        counts,
+                        max_batch=online,
+                        on_call=shared_time,
+                    ):
                         continue
                     render = [i for i, (kind, _) in pending.items() if kind == "render"]
                     if render:
+                        shared_time(render)
                         slots[0].ctx.sim.render()
                         render_serial += 1
                         for i in render:
@@ -173,10 +269,28 @@ def run_batches(
                     ready = [
                         i for i, (kind, _) in pending.items() if kind == "boundary"
                     ]
-                    if issued >= batch and all(
+                    boundary_done = issued >= batch and all(
                         kind == "boundary" or slots[i].in_prelude
                         for i, (kind, _) in pending.items()
-                    ):
+                    )
+                    if ready or boundary_done:
+                        now = perf_counter()
+                        if prior_wave is not None:
+                            when, label, num = prior_wave
+                            wave_s[label] += now - when
+                            wave_actions[label] += issued - num
+                        lens = [pending[i][1].n for i in ready]
+                        label = (
+                            "full"
+                            if min(lens, default=0) >= 30
+                            else "short"
+                            if max(lens, default=0) < 30
+                            else "mixed"
+                        )
+                        prior_wave = (now, label, issued)
+                        if first_handoff is None and ready:
+                            first_handoff = now - first_tic
+                    if boundary_done:
                         for i in ready:
                             segment(pending[i][1], i, True)
                         break
@@ -187,6 +301,7 @@ def run_batches(
                         continue
                     if not all(kind == "physics" for kind, _ in pending.values()):
                         raise RuntimeError("Unknown cooperative request")
+                    shared_time(list(pending))
                     slots[0].ctx.sim.step(
                         render=any(flag for _, flag in pending.values())
                     )
@@ -199,6 +314,7 @@ def run_batches(
             actual = sum(len(e.transitions) - e.update_start for e in segments)
             if not (batch <= actual == issued):
                 raise RuntimeError(f"Invalid action accounting: {actual=} {issued=}")
+            clock.use("optimizer")
             with torch.enable_grad():
                 result = p.update(
                     segments,
@@ -211,15 +327,34 @@ def run_batches(
                     rng,
                     parallel_training=True,
                     gradient_probe=False,
+                    prefix_width=online,
+                    fragment_width=fragments,
+                    timing=clock,
                 )
             slots[0].sdf.cpu()
             torch.cuda.synchronize()
             duration = perf_counter() - collected
             assert result["actions"] == actual
+            clock.use("save")
+            old_actions += actual
+            assert sum(history_counts.values()) == actual
             summary = plain(
                 dict(
                     result,
+                    save_s=None,
                     envs=n,
+                    online=online,
+                    fragment_width=fragments,
+                    cumulative_actions=old_actions,
+                    first_ready_s=first_handoff,
+                    phase_s=dict(clock.totals),
+                    history_actions=dict(history_counts),
+                    wave_s=dict(wave_s),
+                    wave_actions=dict(wave_actions),
+                    model_batches=dict(counts),
+                    joint_updates=optimizer_step(opts[0]) - before_updates[0],
+                    critic_updates=optimizer_step(opts[1]) - before_updates[1],
+                    peak_allocated_MiB=torch.cuda.max_memory_allocated(dev) / 2**20,
                     global_target=batch,
                     collect_s=collected - tic,
                     update_s=duration,
@@ -229,13 +364,19 @@ def run_batches(
                 )
             )
             summaries.append(summary)
-            p.csvout("updates.csv", summaries)
             print("FAST_UPDATE", summary, flush=True)
-            if rollout_budget:
+            if training:
                 tmp = destination.with_suffix(".tmp")
                 torch.save(
                     dict(
                         source=SOURCE,
+                        experiment=p.CACHE.name,
+                        num_envs=n,
+                        cumulative_actions=old_actions,
+                        summaries=summaries,
+                        resets=resets,
+                        finished=finished,
+                        execution=dict(online=online, fragments=fragments),
                         round=6 + iteration,
                         added_round=iteration + 1,
                         config=asdict(cfg),
@@ -250,7 +391,16 @@ def run_batches(
                     ),
                     tmp,
                 )
-                tmp.replace(destination)
+                ckpt = p.CACHE / f"round_{iteration + 6:02d}.pt"
+                tmp.replace(ckpt)
+                link = destination.with_suffix(".link")
+                link.unlink(missing_ok=True)
+                os.symlink(ckpt.name, link)
+                link.replace(destination)
+            clock.use("other")
+            summary["save_s"] = clock.totals["save"]
+            p.csvout("updates.csv", summaries)
+            p.csvout("episodes.csv", finished)
             segments.clear()
             version += 1
         if regression and not (carried and summaries[-1]["crossed_segments"]):
