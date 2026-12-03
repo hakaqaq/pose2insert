@@ -171,6 +171,8 @@ class Episode:
         keys = ("action", "pre", "logp", "value", "next_value", "terminated", "truncated", "reward")
         if "first_capture_reward" in data:
             keys += ("first_capture_reward", "success_reward")
+        if "dense_reward_weighted" in data:
+            keys += ("dense_reward_weighted",)
         arrays = {k: data[k] for k in keys}
         ep.transitions = [{k: v[t] for k, v in arrays.items()} for t in range(n)]
         ep.n = n + 1
@@ -404,6 +406,28 @@ def grad_norm(loss, module):
     return math.sqrt(sum(x.detach().square().sum().item() for x in g if x is not None))
 
 
+@torch.no_grad()
+def value_fit(critic, episodes):
+    old_values, targets, new_values = [], [], []
+    for e in episodes:
+        rows, d = e.transitions, e.d
+        old_values.extend(r["value"] for r in rows)
+        targets.extend(r["ret"] for r in rows)
+        n = len(rows)
+        dev = d["low"].device
+        values = critic(d["low"][:n], *(as_tensor(d[k][:n], dev) for k in ("arm_dq", "label_pose", "label_sdf_m")))
+        new_values.extend(values.cpu().tolist())
+    target = np.asarray(targets, dtype=np.float64)
+    target_var = target.var()
+    fit = dict(old_value_mean=np.mean(old_values), old_value_std=np.std(old_values),
+               value_target_mean=target.mean(), value_target_std=target.std())
+    for name, values in (("before", old_values), ("after", new_values)):
+        residual = target - values
+        fit["critic_mse_" + name] = np.mean(residual ** 2)
+        fit["critic_ev_" + name] = 1 - residual.var() / target_var if target_var > 1e-12 else None
+    return fit
+
+
 def update(episodes, models, opts, renderer, sdf, round_id, c, rng):
     enc, dec, actor, critic = models
     joint_opt, value_opt = opts
@@ -511,6 +535,8 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng):
         ratio_max=m[:, 4].max(),
         **dict(zip(("d_encoder", "d_decoder", "d_actor", "d_critic"), delta)),
     )
+    if "dense_reward_weighted" in episodes[0].transitions[0]:
+        result.update(value_fit(critic, episodes))
     print("UPDATE", result, flush=True)
     if audit:
         csvout("actor_only_grad.csv", [audit])
@@ -524,6 +550,8 @@ def episode_stats(e, round_id):
         total = sum(t["total_reward"] for t in tr)
         for k in ("sdf_reward", "dense_reward", "first_capture_reward", "success_reward"):
             extra[k] = sum(t[k] for t in tr)
+        if "dense_reward_weighted" in e.reward_fields:
+            extra["dense_reward_weighted"] = sum(t["dense_reward_weighted"] for t in tr)
         for k in ("first_capture", "first_success"):
             extra[k + "_step"] = tr[-1][k + "_step"] if tr else -1
         for k in ("first_capture_reward", "success_reward"):

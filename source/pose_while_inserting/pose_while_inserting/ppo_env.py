@@ -65,7 +65,7 @@ class RimResetFailure(RuntimeError):
 
 
 class AssemblyEnv:
-    def __init__(self, app, ctx, robot, socket, plug, faces, obs, *, stabilized=True, entry_reset=True, hybrid=False):
+    def __init__(self, app, ctx, robot, socket, plug, faces, obs, *, stabilized=True, entry_reset=True, hybrid=False, scaled_hybrid=False):
         self.trace = None
         self.entry_reset = entry_reset
         from .candidate_00015 import cad_triangles
@@ -81,8 +81,8 @@ class AssemblyEnv:
         self.hybrid = hybrid
         reward_type = AssemblyReward
         if hybrid:
-            from .blind_00015 import HybridReward
-            reward_type = HybridReward
+            from .blind_00015 import HybridReward, ScaledHybridReward
+            reward_type = ScaledHybridReward if scaled_hybrid else HybridReward
         self.reward = reward_type(plug_cad, cad_triangles('socket'), robot.device, self.cfg)
         self.sdf = FixtureSDF(self.reward.fixture_nodes)
         self.arm = robot.find_joints(ARM, preserve_order=True)[0]
@@ -408,7 +408,7 @@ class AssemblyEnv:
             if self.hybrid and not self.in_prelude:
                 pose = subtract_frame_transforms(*self.fixture, self.plug.data.root_link_pos_w, self.plug.data.root_link_quat_w)
                 self.reward.substep(_matrix(*pose).detach().numpy(), self.count + 1, self.ctx.current_time_step_index,
-                                    self.first_precise_step is not None)
+                                    self.first_precise_step is not None, failed=bool(reason))
             if slip_probe:
                 self.probe_rows.append(self.probe_state(reason or "running", self.desired))
                 if reason == "grasp_slip":

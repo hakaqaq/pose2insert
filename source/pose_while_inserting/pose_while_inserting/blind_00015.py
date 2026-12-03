@@ -55,6 +55,8 @@ class HybridReward(AssemblyReward):
     experiment = HYBRID
     use_engagement_bonus = False
     extra_fields = FIELDS
+    require_safe_capture = False
+    dense_weight = 1.0
 
     def __init__(self, *args):
         super().__init__(*args)
@@ -89,10 +91,11 @@ class HybridReward(AssemblyReward):
                     edge_inside=int(inside.sum()), edge_min_depth_m=float(depth.min()),
                     captured=bool(inside.all() and depth.min() >= self.capture_depth))
 
-    def substep(self, pose, step, physics, precise):
+    def substep(self, pose, step, physics, precise, *, failed=False):
         self.edge_state = self.classify(pose)
         captured = self.edge_state["captured"]
-        if captured and not self.was_captured and self.capture_step < 0:
+        legal = not (self.require_safe_capture and failed)
+        if captured and legal and not self.was_captured and self.capture_step < 0:
             self.capture_step, self.capture_physics = step, physics
             self.pending_capture = True
         self.was_captured = captured
@@ -104,8 +107,18 @@ class HybridReward(AssemblyReward):
         parts = super().step(*args)
         capture, success = float(self.pending_capture), float(self.pending_success)
         self.pending_capture = self.pending_success = False
+        weighted = self.dense_weight * parts["dense_reward"]
+        if "dense_reward_weighted" in self.extra_fields:
+            parts["dense_reward_weighted"] = weighted
         parts.update(self.edge_state, first_capture_step=self.capture_step, first_capture_physics=self.capture_physics,
                      first_success_step=self.success_step, first_success_physics=self.success_physics,
                      first_capture_reward=capture, success_reward=success,
-                     total_reward=parts["dense_reward"] + capture + success)
+                     total_reward=weighted + capture + success)
         return parts
+
+
+class ScaledHybridReward(HybridReward):
+    experiment = "hybrid-sdf-sapu-blind-v2"
+    dense_weight = 0.01
+    require_safe_capture = True
+    extra_fields = (*FIELDS, "dense_reward_weighted")
