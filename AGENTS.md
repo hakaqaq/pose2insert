@@ -63,7 +63,7 @@
 
 该配置已完成 5 轮、1401 个归档策略步及 4 个新 reset 的确定性评估。精密成功 0/4，官方自然末步 inserted 为 0/3，另 1 回合因触觉近裁面越界提前中止。权重与逐回合结果见 README。
 
-当前阶段在 `hybrid-sdf-sapu-blind-v1` 验证 SDF+SAPU、首次捕获 +1、首次精密成功 +1。孔沿 +X 轻触 reset 和终止条件沿用原任务，SBC 关闭，engagement 仅作诊断。捕获使用单独的 64 个 CAD 前导边缘点和孔口内轮廓；两个事件均以物理步真值检测，每回合各结算一次，仅进入奖励与统计。检查入口为 `--joint-ppo hybrid-check`，正式训练待用户安排。
+当前阶段在 `hybrid-sdf-sapu-blind-v1` 验证 SDF+SAPU、首次捕获 +1、首次精密成功 +1。孔沿 +X 轻触 reset 和终止条件沿用原任务，SBC 关闭，engagement 仅作诊断。捕获使用单独的 64 个 CAD 前导边缘点和孔口内轮廓；两个事件均以物理步真值检测，每回合各结算一次，仅进入奖励与统计。已从 `continuation/joint.pt` 热启动感知和 Actor，使用新 Critic、优化器完成五轮联合 PPO。1,377 个实际动作均参与更新，出现 2 次 First Capture、0 次精密成功。训练、同 reset 回归结果和运行命令见 README。
 
 ## 实现与文件组织
 
