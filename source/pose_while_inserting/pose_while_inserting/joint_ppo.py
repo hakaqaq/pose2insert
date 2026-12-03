@@ -169,6 +169,8 @@ class Episode:
         low = np.column_stack([data[k] for k in ("arm_q", "tcp_in_fixture", "opening_m", "previous_action")])
         ep.d.update(images=torch.from_numpy(data["rgb"]), low=as_tensor(low, device))
         keys = ("action", "pre", "logp", "value", "next_value", "terminated", "truncated", "reward")
+        if "first_capture_reward" in data:
+            keys += ("first_capture_reward", "success_reward")
         arrays = {k: data[k] for k in keys}
         ep.transitions = [{k: v[t] for k, v in arrays.items()} for t in range(n)]
         ep.n = n + 1
@@ -360,8 +362,10 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
 
 def gae(episodes, c):
     raw = []
+    differences = []
+    hybrid = "first_capture_reward" in episodes[0].transitions[0]
     for e in episodes:
-        adv = 0.0
+        adv = adv_without_events = 0.0
         for r in reversed(e.transitions):
             boot = not r["terminated"]
             trace = boot and not r["truncated"]
@@ -369,10 +373,19 @@ def gae(episodes, c):
             adv = delta + c.gamma * c.gae * trace * adv
             r.update(adv=adv, ret=adv + r["value"])
             raw.append(adv)
+            if hybrid:
+                # Same old values, bootstrap and trace masks; this branch is only for logging.
+                dense_delta = delta - (r["first_capture_reward"] + r["success_reward"])
+                adv_without_events = dense_delta + c.gamma * c.gae * trace * adv_without_events
+                differences.append(adv - adv_without_events)
     mean, std = np.mean(raw), np.std(raw)
     for e in episodes:
         for r in e.transitions:
             r["adv"] = (r["adv"] - mean) / max(std, 1e-8)
+    if hybrid:
+        return dict(event_adv_rms=float(np.sqrt(np.mean(np.square(differences)))),
+                    event_adv_max_abs=float(np.max(np.abs(differences))), raw_adv_std=float(std))
+    return {}
 
 
 def module_vector(module):
@@ -396,7 +409,7 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng):
     joint_opt, value_opt = opts
     enc.train()
     dec.train()
-    gae(episodes, c)
+    advantage_diagnostics = gae(episodes, c)
     # One epoch over actions. Contiguous fragments stay within their own physical reset.
     chunks = [
         (e, t, min(t + BPTT, len(e.transitions)))
@@ -485,6 +498,7 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng):
     delta = [(module_vector(module) - x).norm().item() for module, x in zip(models, before)]
     result = dict(
         round=round_id,
+        **advantage_diagnostics,
         actions=sum(len(e.transitions) for e in episodes),
         replayed=len(m),
         joint_steps=joint_steps,
