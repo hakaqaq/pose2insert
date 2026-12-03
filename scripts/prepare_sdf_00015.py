@@ -138,6 +138,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build', action='store_true', help='Regenerate the fixed asset from official CAD')
     parser.add_argument('--reward-points-only', action='store_true', help='Generate only the 1000 task reward points')
+    parser.add_argument('--capture-only', action='store_true', help='Extract the 00015 leading edge and socket opening')
     AppLauncher.add_app_launcher_args(parser)
     args = parser.parse_args()
     app = AppLauncher(args,fast_shutdown=False).app
@@ -150,6 +151,11 @@ def main():
             print('REWARD_POINTS', RESOURCE, flush=True)
             return
         fixture = cad_triangles('socket')
+        if args.capture_only:
+            from pose_while_inserting.blind_00015 import prepare_capture, RESOURCE
+            prepare_capture((v, f), fixture)
+            print('CAPTURE_GEOMETRY', RESOURCE, flush=True)
+            return
         if args.build:
             bake(fixture, args.device)
         dest = Path.home()/'.cache/pose_while_inserting/sdf-00015/query_points.png'

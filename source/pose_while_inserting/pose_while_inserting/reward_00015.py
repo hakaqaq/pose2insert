@@ -36,6 +36,10 @@ def _solid(pair, device):
 
 
 class AssemblyReward:
+    experiment = EXPERIMENT
+    use_engagement_bonus = True
+    extra_fields = ()
+
     def __init__(self, plug, socket, device, cfg):
         with np.load(RESOURCE) as data:
             self.points = data["reward_points_P"]
@@ -108,6 +112,6 @@ class AssemblyReward:
         dense = self.prev_sapu_dense_reward
         state = self.engagement(T_F_P, T_W_F)
         last = progress == self.cfg.horizon - 1 and not aborted
-        bonus = self.cfg.engagement_bonus * state["engagement_scale"] if last else 0.
+        bonus = self.cfg.engagement_bonus * state["engagement_scale"] if last and self.use_engagement_bonus else 0.
         return dict(**parts, **state, sapu_branch=branch, sapu_weight=weight, dense_reward=dense,
                     natural_last=last, engagement_reward=bonus, total_reward=dense + bonus)

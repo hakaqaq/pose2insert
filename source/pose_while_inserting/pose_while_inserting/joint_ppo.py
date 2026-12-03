@@ -18,7 +18,7 @@ from .contact_masks import RGBSupport
 from .first_frame_training import as_tensor, terms
 from .inhand_library import pose_errors, retrieve_top8
 from .ppo_env import CACHE as JOINT_CACHE, RimResetFailure
-from .reward_00015 import EXPERIMENT, REWARD_FIELDS
+from .reward_00015 import REWARD_FIELDS
 from .sdf_00015 import FixtureSDF
 from .sequence_capture import DIRECTORY
 from .sequence_pose import BPTT, GRIP_Z, advance, load_model
@@ -134,6 +134,7 @@ class Episode:
         self.d = {}
         self.n = 0
         self.transitions = []
+        self.reward_fields = REWARD_FIELDS
         self.status = []
         self.online_pose = []
         self.forward_ms = []
@@ -194,7 +195,7 @@ class Episode:
             "value",
             "next_value",
             "reward",
-            *REWARD_FIELDS,
+            *self.reward_fields,
             "terminated",
             "truncated",
             "lip_N",
@@ -241,6 +242,7 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
     dec.eval()
     device = env.robot.device
     e = Episode(seed, limit)
+    e.reward_fields = (*REWARD_FIELDS, *env.reward.extra_fields)
     e.difficulty = "rim_contact"
     try:
         obs = env.reset(seed)
@@ -330,7 +332,7 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
                 reward=reward,
                 terminated=term,
                 truncated=trunc,
-                **{k: info[k] for k in ("lip_N", "net_N", "hand_N", "substeps", *REWARD_FIELDS)},
+                **{k: info[k] for k in ("lip_N", "net_N", "hand_N", "substeps", *e.reward_fields)},
             )
         )
     if deterministic and env.stabilized:
@@ -503,7 +505,18 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng):
 
 def episode_stats(e, round_id):
     tr = e.transitions
+    extra = {}
+    if "first_capture_reward" in e.reward_fields:
+        total = sum(t["total_reward"] for t in tr)
+        for k in ("sdf_reward", "dense_reward", "first_capture_reward", "success_reward"):
+            extra[k] = sum(t[k] for t in tr)
+        for k in ("first_capture", "first_success"):
+            extra[k + "_step"] = tr[-1][k + "_step"] if tr else -1
+        for k in ("first_capture_reward", "success_reward"):
+            extra[k + "_fraction"] = extra[k] / total if total else 0.
+        extra["milestone_fraction"] = (extra["first_capture_reward"] + extra["success_reward"]) / total if total else 0.
     return dict(
+        **extra,
         round=round_id,
         seed=e.seed,
         steps=len(tr),
@@ -630,7 +643,10 @@ def summarize_rollouts(directory):
             z_mm = 1000 * ((tcp[:, 2, :3] * actual[:, :3]).sum(1) + tcp[:, 2, 3])
             dense_reward = data["dense_reward"].sum()
             engagement_reward = data["engagement_reward"].sum()
-            np.testing.assert_allclose(data["reward"], data["dense_reward"] + data["engagement_reward"])
+            expected = data["dense_reward"] + data["engagement_reward"]
+            if "first_capture_reward" in data:
+                expected += data["first_capture_reward"] + data["success_reward"]
+            np.testing.assert_allclose(data["reward"], expected)
             result.append(
                 dict(
                     seed=row["seed"],
@@ -713,7 +729,8 @@ def summarize_previous_rounds():
 
 def run(env, mode):
     global CACHE
-    original = JOINT_CACHE / EXPERIMENT
+    mode = mode.removeprefix("hybrid-")
+    original = JOINT_CACHE / env.reward.experiment
     CACHE = original
     CACHE.mkdir(parents=True, exist_ok=True)
     continuing = mode in ("continue", "continue-eval")
@@ -808,7 +825,7 @@ def run(env, mode):
                 dict(
                     round=i,
                     config=asdict(c),
-                    reward_experiment=EXPERIMENT,
+                    reward_experiment=env.reward.experiment,
                     warm_start="continuation/joint.pt",
                     task=asdict(env.cfg),
                     perception_config=asdict(pc),

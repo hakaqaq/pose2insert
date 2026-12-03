@@ -65,7 +65,7 @@ class RimResetFailure(RuntimeError):
 
 
 class AssemblyEnv:
-    def __init__(self, app, ctx, robot, socket, plug, faces, obs, *, stabilized=True, entry_reset=True):
+    def __init__(self, app, ctx, robot, socket, plug, faces, obs, *, stabilized=True, entry_reset=True, hybrid=False):
         self.trace = None
         self.entry_reset = entry_reset
         from .candidate_00015 import cad_triangles
@@ -78,7 +78,12 @@ class AssemblyEnv:
         self.app, self.ctx, self.robot, self.socket, self.plug = app, ctx, robot, socket, plug
         self.faces, self.obs = faces, obs
         self.cfg = Task()
-        self.reward = AssemblyReward(plug_cad, cad_triangles('socket'), robot.device, self.cfg)
+        self.hybrid = hybrid
+        reward_type = AssemblyReward
+        if hybrid:
+            from .blind_00015 import HybridReward
+            reward_type = HybridReward
+        self.reward = reward_type(plug_cad, cad_triangles('socket'), robot.device, self.cfg)
         self.sdf = FixtureSDF(self.reward.fixture_nodes)
         self.arm = robot.find_joints(ARM, preserve_order=True)[0]
         self.hand = robot.find_bodies("fr3_hand")[0][0]
@@ -176,6 +181,12 @@ class AssemblyEnv:
         observation = self.observe()
         if self.entry_reset:
             self.boundary = self.validate_rim_boundary(observation)
+        if self.hybrid:
+            pose = subtract_frame_transforms(*self.fixture, self.plug.data.root_link_pos_w, self.plug.data.root_link_quat_w)
+            self.reward.edge_state = self.reward.classify(_matrix(*pose).numpy())
+            self.reward.was_captured = self.reward.edge_state["captured"]
+            if self.reward.was_captured:
+                raise RimResetFailure("Rim reset already satisfies capture")
         self.start_physics_step = self.ctx.current_time_step_index
         self.in_prelude = False
         return observation
@@ -394,6 +405,10 @@ class AssemblyEnv:
             if (not self.in_prelude and self.first_precise_step is None and not reason
                     and self.settled * dt >= 0.1 and min(self.contacts()[0]) > 0.05):
                 self.first_precise_step = self.ctx.current_time_step_index
+            if self.hybrid and not self.in_prelude:
+                pose = subtract_frame_transforms(*self.fixture, self.plug.data.root_link_pos_w, self.plug.data.root_link_quat_w)
+                self.reward.substep(_matrix(*pose).detach().numpy(), self.count + 1, self.ctx.current_time_step_index,
+                                    self.first_precise_step is not None)
             if slip_probe:
                 self.probe_rows.append(self.probe_state(reason or "running", self.desired))
                 if reason == "grasp_slip":

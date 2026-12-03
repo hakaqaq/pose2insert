@@ -746,3 +746,35 @@ done
 |联合训练后递推|1.248|1.960|1.854|951/952|
 
 归档目录中的 `joint.pt` 为第 5 轮权重及两套优化器状态。详见同目录 `evaluation.csv`、`updates.csv` 和 `pose_controls.csv`。
+
+### 00015 混合奖励 `hybrid-sdf-sapu-blind-v1`
+
+`r_total = dense_reward + first_capture_reward + success_reward`。密集项沿用 1000 点 SDF、1 mm SAPU 和每个 episode 清零的密集奖励缓存。两项 milestone 各为 +1，每回合各一次。SBC 关闭；engaged、inserted 和原始 engagement scale 仅供诊断，其奖励分量恒为零。相同的 +X 孔沿轻触初态、保护中止、255 个动作的自然末步、动作执行链和感知输入继续生效。该实验借用 Blind 的三类边缘标签和一次性奖励，捕获深度与精密成功阈值取自本项目。[Blind Precise Assembly 附录 A.1](https://arxiv.org/pdf/2610.23849)
+
+**真实几何。** `data/00015_capture.npz` 单独保存 Plug 原始 CAD 系的 64 个前导点及 Fixture 顶面的两个闭合轮廓，单位 m。前导端面顶点在 −0.049 至 +0.001 mm 的高度带内。取其三角面只出现一次的边，得到 68 顶点、14.764 mm 长的闭环，沿三维弧长等距采样。Fixture 顶面高 25.384 mm，内轮廓 24 段、外轮廓 448 段。点集可通过 `scripts/prepare_sdf_00015.py --capture-only` 和同一资产根参数重新提取。Pose/SDF 监督和 Critic 仍共用原 64 点，捕获点与其单独保存。
+
+每个物理子步把边缘点按真实 `T_F_P` 变换到 Fixture 系。点须投影在孔口内、低于孔沿超过 0.05 mm，并与当前深度处的 Fixture 实体保持超过 0.05 mm 的 CAD 间隙，才标为 Inside。对于通孔底端，在前导点已越过底面、倒角仍处于孔中的一段行程内，另查相同 XY 在出口内侧 0.05 mm 截面处的间隙。其余点若距实体表面不超过 0.05 mm（含进入实体），或投影在顶面材料上且竖向距顶面不超过 1 mm，则标为 Contact。其余空间为 Free，包含尚未穿过孔沿的开口上方空气。Contact 是用于奖励判定的几何标签，PhysX 载荷独立记录。
+
+**First Capture** 要求 64 点全为 Inside，且最浅点至少进入 0.751 mm。这个深度取自前导端面最高点至第一段全宽侧壁的轴向距离。用它区分部分入孔、倒角浅入与整圈进入。**Success** 使用实测轴向误差绝对值 <0.20 mm、横向误差 <0.15 mm、相对转角 <0.25°，连续保持 ≥0.1 s，达成子步两侧夹持载荷均 >0.05 N。达到事件的物理子步和所属动作步分别归档。事件在当次动作结束时结算，后续保持或再次进入均不会重发。每次 reset 清除两个标记，前奏不计奖。事件信息只进入环境诊断和 transition 记录；Actor 使用 `z`、既有低维输入及预测位姿，Encoder 和独立 Critic 均沿用原有输入。
+
+在项目根目录激活 `pose2insert` 后，运行有界检查：
+
+```bash
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2
+python -u scripts/run_00015.py --joint-ppo hybrid-check --headless --enable_cameras \
+  --kit_args="--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+```
+
+在用户决定开始训练后，将同一命令的 `hybrid-check` 换成 `hybrid-train`。此入口沿用 SBC-disabled 实验的起始网络配置（Encoder、Decoder、Actor 从 `continuation/joint.pt` 初始化，独立 Critic 和优化器新建），输出隔离在 `~/.cache/pose_while_inserting/joint-ppo/hybrid-sdf-sapu-blind-v1/`。`hybrid-continue` 恢复本实验 checkpoint，`hybrid-evaluate` 评估本实验权重。
+
+**物理与尺度检查。** 脚本通过真实力矩控制完成一次 210 动作的有界轨迹。reset 51010 在物理步 1404 的 Plug–Socket 法向载荷和为 0.321 N，边缘标签为 Free 39、Contact 25、Inside 0。三个沿孔沿的切向动作均无捕获奖励。离线斜入边界样例有 27 点进入；整圈浅入 0.299 mm 时有 64 点进入；两者均未捕获。实际插入时，第 65 个动作的物理步 1726 首次捕获，奖励 +1。第 204 个动作的物理步 2421 首次精密成功，奖励 +1；该动作结束时轴向 −0.180 mm、横向 0.078 mm、姿态误差 0.0054°。再保持 6 个动作，额外事件奖励为零。reset 43102 后两项历史标记和 SAPU 缓存均已清零，应用正常关闭。
+
+|数据|原始 SDF 累计|SAPU 后密集累计|首次捕获|首次成功|总回报|两个事件合计占比|
+|---|---:|---:|---:|---:|---:|---:|
+|脚本控制物理检查|12507.775|12507.775|1|1|12509.775|0.01599%|
+|既有评估 65201|7754.486|7754.486|0|0|7754.486|0%|
+|既有评估 65202|10285.843|10285.843|0|0|10285.843|0%|
+|既有评估 65203|10326.781|10326.781|0|0|10326.781|0%|
+|既有评估 65204|10369.114|10369.114|0|0|10369.114|0%|
+
+物理检查中 SAPU 权重为 1，两项奖励各占总回报的 0.00799%。四条既有轨迹的捕获只按已保存的策略观测帧离线重算，精密成功读取当时的子步判定记录。新实现逐物理子步检查两项事件。逐动作数值和 CAD 边界样例位于本实验缓存的 `reward-check.json`。本轮只验证事件时序和尺度，未运行 PPO。

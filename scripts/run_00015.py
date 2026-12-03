@@ -8,7 +8,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--steps', type=int, default=120, help='Total physics steps; reset halfway (minimum 2).')
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument('--joint-ppo', choices=('check', 'train', 'evaluate', 'slip-check', 'slip-recheck', 'continue', 'continue-eval', 'contact-timing', 'reach', 'reset-check', 'reward-check'),
+    mode.add_argument('--joint-ppo', choices=('check', 'train', 'evaluate', 'slip-check', 'slip-recheck', 'continue', 'continue-eval', 'contact-timing', 'reach', 'reset-check', 'reward-check', 'hybrid-check', 'hybrid-train', 'hybrid-continue', 'hybrid-evaluate'),
                       help='Check effort control, train the joint policy, or execute four fixed evaluation resets.')
     mode.add_argument('--sequences', action='store_true', help='Collect the fixed stage-B 12/4/4 physical resets.')
     mode.add_argument('--reset-frames', nargs='?', const='original', choices=['original','expanded'], help='Record first perception frames after independent grasp preparations.')

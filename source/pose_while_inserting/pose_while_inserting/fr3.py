@@ -200,10 +200,14 @@ def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, tou
         if joint_ppo:
             from .ppo_env import AssemblyEnv
             env=AssemblyEnv(app,sim_ctx,robot,socket,plug,faces,observation,
+                            hybrid=joint_ppo.startswith('hybrid-'),
                             stabilized=joint_ppo not in ('check', 'slip-check'),
-                            entry_reset=joint_ppo in ('train', 'evaluate', 'continue', 'continue-eval', 'reset-check', 'reward-check'))
+                            entry_reset=joint_ppo in ('train', 'evaluate', 'continue', 'continue-eval', 'reset-check', 'reward-check', 'hybrid-check', 'hybrid-train', 'hybrid-continue', 'hybrid-evaluate'))
             try:
-                if joint_ppo == 'reward-check':
+                if joint_ppo == 'hybrid-check':
+                    from .blind_check import check
+                    check(env)
+                elif joint_ppo == 'reward-check':
                     env.check_reward()
                 elif joint_ppo == 'reset-check':
                     env.check_reset(joint_ppo)

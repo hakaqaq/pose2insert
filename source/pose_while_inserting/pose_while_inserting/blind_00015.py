@@ -1,0 +1,111 @@
+"""00015 CAD edge labels and one-shot milestones for the hybrid reward."""
+from pathlib import Path
+
+import numpy as np
+import trimesh
+from matplotlib.path import Path as Polygon
+
+from .reward_00015 import AssemblyReward
+from .automate_points import _mesh
+
+HYBRID = "hybrid-sdf-sapu-blind-v1"
+RESOURCE = Path(__file__).with_name("data") / "00015_capture.npz"
+FIELDS = ("edge_free", "edge_contact", "edge_inside", "edge_min_depth_m", "captured",
+          "first_capture_step", "first_capture_physics", "first_success_step", "first_success_physics",
+          "first_capture_reward", "success_reward")
+SURFACE_BAND = .001       # m, top-face contact annotation (Blind, Appendix A.1)
+SURFACE_TOL = .00005      # m, distinguish entry from the mesh/physics boundary
+
+
+def _loops(mesh, select):
+    triangles = mesh.faces[select[mesh.faces].all(axis=1)]
+    pairs = triangles[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2)
+    edges, counts = np.unique(np.sort(pairs, axis=1), axis=0, return_counts=True)
+    return trimesh.load_path(mesh.vertices[edges[counts == 1]]).discrete
+
+
+def prepare_capture(plug, socket):
+    plug, socket = _mesh(plug), _mesh(socket)
+    z = plug.vertices[:, 2]
+    # 00015's leading cap varies from -0.049 to +0.001 mm; the next CAD tier is at 0.151 mm.
+    edge, = _loops(plug, z <= z.min() + .000051)
+    ring = edge[:-1]
+    start = np.lexsort((ring[:, 1], ring[:, 0]))[0]
+    ring = np.roll(ring, -start, axis=0)
+    if not trimesh.path.util.is_ccw(ring[:, :2]):
+        ring = np.concatenate((ring[:1], ring[:0:-1]))
+    ring = np.vstack((ring, ring[0]))
+    arc = np.r_[0., np.cumsum(np.linalg.norm(np.diff(ring, axis=0), axis=1))]
+    s = np.arange(64) * arc[-1] / 64
+    points = np.column_stack([np.interp(s, arc, c) for c in ring.T])
+    top = socket.vertices[:, 2].max()
+    hole, outline = sorted(_loops(socket, socket.vertices[:, 2] >= top - 1e-6),
+                           key=lambda line: np.ptp(line[:, 0]))
+    # First full-width insertion segment starts at the 0.752 mm CAD tier.
+    depth = z[np.abs(z - .000752) < 1e-6].mean() - ring[:, 2].max()
+    if not .00074 < depth < .00076 or len(hole) != 25 or len(outline) != 449:
+        raise ValueError("Unexpected 00015 chamfer or socket top boundary")
+    temp = RESOURCE.with_suffix(".tmp.npz")
+    np.savez_compressed(temp, edge_points_P=points, hole_xy_F=hole[:, :2], outline_xy_F=outline[:, :2],
+                        rim_z_F=top, base_z_F=socket.vertices[:, 2].min(), capture_depth_m=depth)
+    temp.replace(RESOURCE)
+
+
+class HybridReward(AssemblyReward):
+    experiment = HYBRID
+    use_engagement_bonus = False
+    extra_fields = FIELDS
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        with np.load(RESOURCE) as f:
+            self.edge = f["edge_points_P"]
+            self.hole, self.outline = Polygon(f["hole_xy_F"]), Polygon(f["outline_xy_F"])
+            self.top, self.base, self.capture_depth = map(float, (f["rim_z_F"], f["base_z_F"], f["capture_depth_m"]))
+
+    def reset(self):
+        super().reset()
+        self.capture_step = self.capture_physics = self.success_step = self.success_physics = -1
+        self.was_captured = self.pending_capture = self.pending_success = False
+
+    def classify(self, T_F_P):
+        pts = self.edge @ T_F_P[:3, :3].T + T_F_P[:3, 3]
+        depth = self.top - pts[:, 2]
+        hole = self.hole.contains_points(pts[:, :2])
+        phi = self.fixture_nodes(pts)
+        # At seating the leading edge can cross the through-hole outlet while its chamfer
+        # still occupies the bore. Test the actual outlet at the same XY in that interval.
+        outlet = (pts[:, 2] < self.base) & (pts[:, 2] >= self.base - self.capture_depth)
+        clearance = phi.copy()
+        if outlet.any():
+            section = pts[outlet].copy()
+            section[:, 2] = self.base + SURFACE_TOL
+            clearance[outlet] = self.fixture_nodes(section)
+        inside = (hole & (depth > SURFACE_TOL) & (pts[:, 2] >= self.base - self.capture_depth)
+                  & (clearance > SURFACE_TOL))
+        top_material = self.outline.contains_points(pts[:, :2]) & ~hole
+        contact = ~inside & ((phi <= SURFACE_TOL) | (top_material & (abs(depth) <= SURFACE_BAND)))
+        return dict(edge_free=int((~(contact | inside)).sum()), edge_contact=int(contact.sum()),
+                    edge_inside=int(inside.sum()), edge_min_depth_m=float(depth.min()),
+                    captured=bool(inside.all() and depth.min() >= self.capture_depth))
+
+    def substep(self, pose, step, physics, precise):
+        self.edge_state = self.classify(pose)
+        captured = self.edge_state["captured"]
+        if captured and not self.was_captured and self.capture_step < 0:
+            self.capture_step, self.capture_physics = step, physics
+            self.pending_capture = True
+        self.was_captured = captured
+        if precise and self.success_step < 0:
+            self.success_step, self.success_physics = step, physics
+            self.pending_success = True
+
+    def step(self, *args):
+        parts = super().step(*args)
+        capture, success = float(self.pending_capture), float(self.pending_success)
+        self.pending_capture = self.pending_success = False
+        parts.update(self.edge_state, first_capture_step=self.capture_step, first_capture_physics=self.capture_physics,
+                     first_success_step=self.success_step, first_success_physics=self.success_physics,
+                     first_capture_reward=capture, success_reward=success,
+                     total_reward=parts["dense_reward"] + capture + success)
+        return parts
