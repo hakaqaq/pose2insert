@@ -34,6 +34,44 @@ python scripts/run_00015.py --headless --enable_cameras \
 
 两种执行方式均捕获 3/4、精密成功 0/4。Leaky 的两个终止子步只越过合力线。21002 的初始候选 ID 同为 2259，策略周期开始时 TCP 平移目标最大超前量由 1.50 mm 降至 0.128 mm；21001 的初始候选 ID 分别为 2259 与 2435。Nominal 四个回合均到时限，缺少触发诊断续行的回合。旧权重的即时执行对照不能回答放宽保护后的恢复能力，或使用 Nominal 重新训练的成绩。既有 Leaky 脚本参照 21001、21002 的捕获后推进分别为 24.75、24.69 mm，Plug–Socket 法向和及合力峰值读数均为 0 N，均在动作 188 首次精密成功并保持至 255 动作时限。
 
+### Nominal 差分奖励的五轮联合训练
+
+从 `progress-sdf-sapu-v1/round_11.pt` 加载 Encoder、Pose Decoder、Actor 和 Critic。两个 Adam 从零开始。所有训练动作由 64 个 Nominal 物理环境重新采集，SBC 关闭。每轮 1 个 PPO epoch，在线合批 8，片段微批 4。训练中位数按当轮已结束并触发捕获的回合统计；最近点误差取同一回合、同一观测时刻。回归比较使用同一组旧 seed 和逐物理子步的几何指标。
+
+|轮|采集 / 更新动作|联合 / Critic 更新|首次捕获 / 成功|结束 / 其中已捕获|捕获后最深 / 净推进中位数 mm|最接近时轴 / 横 mm / 角 °|结束原因|采集 / 更新 s|
+|---|---|---|---|---|---|---|---|---|
+|1|4151 / 4151|72 / 72|56 / 0|0 / 0|— / —|—||226 / 172|
+|2|4141 / 4141|71 / 71|10 / 0|12 / 12|4.47 / 4.45|18.33 / 0.52 / 1.95|overload 11, illegal_update: indentation beyond near plane 1|218 / 307|
+|3|4103 / 4102|70 / 70|17 / 0|20 / 20|4.52 / 4.46|19.24 / 0.55 / 1.98|overload 17, illegal_update: indentation beyond near plane 3|239 / 386|
+|4|4141 / 4141|71 / 71|19 / 0|35 / 35|5.07 / 5.07|13.69 / 0.32 / 2.63|overload 11, illegal_update: indentation beyond near plane 2, horizon 22|258 / 407|
+|5|4119 / 4119|72 / 72|28 / 0|4 / 4|4.57 / 4.56|19.45 / 0.76 / 1.56|overload 4|210 / 314|
+
+|seed|冻结第 11 轮 → 新第 5 轮，捕获 / 成功|最深 / 净推进 mm（旧 → 新）|最深处轴 / 横 mm / 角 °（新）|合力峰值 N（旧 → 新）|新策略动作 / 结束|
+|---|---|---|---|---|---|
+|21001|1 / 0 → 1 / 0|6.61/5.62 → 11.91/11.91|12.70 / 0.24 / 3.53|2.64 → 2.75|255 / horizon|
+|21002|1 / 0 → 1 / 0|5.23/3.06 → 12.90/12.05|11.68 / 0.09 / 3.28|1.65 → 0.22|255 / horizon|
+|21003|1 / 0 → 1 / 0|1.04/-6.95 → 4.95/2.06|19.65 / 0.86 / 1.81|0.00 → 0.01|255 / horizon|
+|21004|0 / 0 → 1 / 0|—/— → 12.85/12.85|11.74 / 0.27 / 3.38|0.00 → 2.94|255 / horizon|
+
+本实验总共采集 20,655 个动作，当前参数有效重放并参与联合更新 20,654 个，首次捕获 130 次，精密成功 0 次。四个固定回归 seed 交接 4/4，捕获 4/4，精密成功 0/4。
+
+```bash
+conda activate pose2insert
+cd /home/rlc123/pose_while_inserting
+base="$HOME/.cache/pose_while_inserting/joint-ppo"
+out="$base/nominal-progress-v1"
+args=(--headless --enable_cameras --progress-reward --execution-mode nominal
+      "--kit_args=--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official")
+python scripts/run_00015.py "${args[@]}" --joint-ppo near-hole-parallel-train \
+  --train-dir "$out" --warm-start "$base/progress-sdf-sapu-v1/round_11.pt" \
+  --num-envs 64 --rollouts 5 --rollout-actions 4096 --online-batch 8 --fragment-batch 4
+python scripts/run_00015.py "${args[@]}" --joint-ppo near-hole-parallel-evaluate \
+  --checkpoint "$out/round_05.pt" --result-dir "$out/regression" --execution-trace \
+  --eval-seeds 21001 21002 21003 21004
+```
+
+正常结束的权重在 `nominal-progress-v1/round_05.pt`。若在更新边界中断，同实验使用同一训练命令，将 `--warm-start 路径` 替换为 `--resume`，保留原目标轮数和执行模式。
+
 ## 当前机器与版本
 
 部署机器：`rlc123@192.168.0.106`（SSH 别名 `rlc123`）。以下命令在该机器执行。

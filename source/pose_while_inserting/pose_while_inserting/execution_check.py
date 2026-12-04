@@ -58,7 +58,7 @@ class ContactTrace:
         seed = episode.seed
         name = f"{mode}_{seed}" + ("_continued" if self.extend else "")
         output = dict(mode=mode, seed=seed, continuation=self.extend, checkpoint=str(checkpoint),
-                      handed_off=episode.init_id >= 0, init_id=episode.init_id,
+                      handed_off=episode.init_id >= 0, reset_error=getattr(episode, 'reset_error', None), init_id=episode.init_id,
                       actions=len(episode.transitions), reason=episode.reason,
                       capture=bool(rows and rows[-1]["capture_step"] >= 0),
                       success=bool(rows and rows[-1]["success_step"] >= 0))
@@ -85,7 +85,7 @@ class ContactTrace:
         return output
 
 
-def compare(env, models, renderer, library, extractor, bg, checkpoint, seeds, directory):
+def compare(env, models, renderer, library, extractor, bg, checkpoint, seeds, directory, *, single_mode=False):
     records = []
 
     def rollout(mode, seed, extend=False):
@@ -99,9 +99,11 @@ def compare(env, models, renderer, library, extractor, bg, checkpoint, seeds, di
         csvout("execution.csv", records)
         print("EXECUTION_RESULT", records[-1], flush=True)
 
-    for mode in ("leaky", "nominal"):
+    for mode in ((env.execution_mode,) if single_mode else ("leaky", "nominal")):
         for seed in seeds:
             rollout(mode, seed)
+    if single_mode:
+        return
     for kind in ("overload", "grasp_slip"):
         example = next((r for r in records if r["mode"] == "nominal" and not r["continuation"]
                         and r["reason"] == kind), None)

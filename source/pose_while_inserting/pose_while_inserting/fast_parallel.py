@@ -8,6 +8,7 @@ import csv
 import json
 import os
 import signal
+from pathlib import Path
 from .infra_timing import ExclusiveWall
 from time import perf_counter
 
@@ -20,7 +21,7 @@ from .parallel_train import SOURCE, optimizer_step, plain, eval_geometry
 
 
 def run_batches(
-    slots, models, opts, renderer, library, extractor, bg, cfg, rng, rollout_budget=None
+    slots, models, opts, renderer, library, extractor, bg, cfg, rng, rollout_budget=None, *, training_paths=None
 ):
     n = len(slots)
     dev = slots[0].robot.device
@@ -42,9 +43,13 @@ def run_batches(
     if progress:
         if n != 64 or not training or rounds > 20:
             raise ValueError("Progress experiment requires 64 slots and at most 20 rounds")
-        if not json.loads((p.CACHE / "reward-check.json").read_text())["passed"]:
+        if not json.loads((p.JOINT_CACHE / slots[0].reward.experiment / "reward-check.json").read_text())["passed"]:
             raise ValueError("Progress reward has not passed the physical ranking check")
     destination = p.CACHE / "joint.pt"
+    if training_paths and not resume_saved:
+        source = str(Path(training_paths[1]).expanduser().resolve(strict=True))
+        if Path(source).parent == p.CACHE or any((p.CACHE / f).exists() for f in ("updates.csv", "episodes.csv")):
+            raise ValueError("Warm-start training needs a separate unused result directory")
     if training and destination.exists() and not resume_saved:
         raise FileExistsError(f"Use --resume to continue {destination}")
     saved = torch.load(
@@ -55,6 +60,8 @@ def run_batches(
     completed = saved["added_round"] if resume_saved else 0
     old_actions = saved.get("cumulative_actions", 0) if resume_saved else 0
     if resume_saved:
+        if training_paths:
+            source = saved["source"]
         if (
             saved["experiment"] != p.CACHE.name
             or saved.get("execution_mode", "leaky") != slots[0].execution_mode
@@ -64,6 +71,9 @@ def run_batches(
             or saved["config"]["batch"] != batch
         ):
             raise ValueError("Incompatible continuation checkpoint")
+    elif training_paths:
+        if saved.get("reward_config", {}).get("version") != slots[0].reward.experiment:
+            raise ValueError("Warm-start checkpoint uses a different reward")
     elif progress:
         if saved["round"] != 7 or saved["experiment"] != "batched64-v1":
             raise ValueError("Expected fixed round_07.pt")
@@ -72,7 +82,7 @@ def run_batches(
     if saved["config"] | dict(batch=batch, rounds=rounds, seed=cfg.seed) != asdict(cfg):
         raise ValueError("Incompatible source hyperparameters")
     warm_start = progress and not resume_saved
-    for k, m in zip(("encoder", "decoder", "actor", "critic"), models[:3] if warm_start else models):
+    for k, m in zip(("encoder", "decoder", "actor", "critic"), models[:3] if warm_start and not training_paths else models):
         m.load_state_dict(saved[k])
     if not warm_start:
         for k, opt in zip(("joint_optimizer", "value_optimizer"), opts):
@@ -83,7 +93,7 @@ def run_batches(
     print(
         "FAST_SOURCE",
         str(destination.resolve()) if resume_saved else str(p.JOINT_CACHE / source),
-        dict(source_round=saved["round"], goal_round=previous_rounds+rounds, completed_actions=old_actions),
+        dict(source_round=saved["round"], execution_mode=slots[0].execution_mode, loaded_critic=bool(training_paths or not warm_start), goal_round=previous_rounds+rounds, completed_actions=old_actions),
         [optimizer_step(o) for o in opts],
         flush=True,
     )

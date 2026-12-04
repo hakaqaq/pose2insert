@@ -95,7 +95,7 @@ def batch_call(model, method, items):
     return call(*args).split(sizes, dim=0)
 
 
-def run_clones(app, sim, scene, robot, socket, plug, faces, mode, rollout_budget=None, *, progress_reward=False, execution_mode='nominal'):
+def run_clones(app, sim, scene, robot, socket, plug, faces, mode, rollout_budget=None, *, progress_reward=False, execution_mode='nominal', training_paths=None):
     greenlets()
     scene.clone_environments(copy_from_source=True)
     scene.filter_collisions([])
@@ -161,7 +161,7 @@ def run_clones(app, sim, scene, robot, socket, plug, faces, mode, rollout_budget
         if mode in ("fast-reset-bench", "near-hole-parallel-train"):
             for env in slots:
                 env.fast_reset = True
-            p.run(slots[0], "fast-reset", slots=slots, rollout_budget=rollout_budget)
+            p.run(slots[0], "fast-reset", slots=slots, rollout_budget=rollout_budget, training_paths=training_paths)
         else:
             from .infra_bench import run_benchmark
             run_benchmark(slots[0], mode, slots=slots)

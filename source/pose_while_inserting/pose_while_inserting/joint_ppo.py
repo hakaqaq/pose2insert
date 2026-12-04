@@ -887,7 +887,7 @@ def summarize_previous_rounds():
     csvout("prior_rounds.csv", rows)
 
 
-def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, execution_comparison=False):
+def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, execution_comparison=False, training_paths=None):
     global CACHE
     mode = mode.removeprefix("hybrid-")
     original = JOINT_CACHE / env.experiment
@@ -898,6 +898,8 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
         CACHE = JOINT_CACHE / "fast-reset-parallel-v1" / (("batched64-v1" if len(slots)==64 else f"train-env{len(slots)}") if rollout_budget and rollout_budget[0] is not None else f"env{len(slots)}")
     if fast and env.progress_reward:
         CACHE = JOINT_CACHE / env.reward.experiment
+    if training_paths:
+        CACHE = Path(training_paths[0]).expanduser().resolve()
     if evaluation:
         checkpoint, requested_seeds, directory, reference = evaluation
         checkpoint = Path(checkpoint).expanduser().resolve(strict=True)
@@ -941,7 +943,7 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
         val = torch.optim.Adam(critic.parameters(), lr=c.value_lr)
         if fast:
             from .fast_parallel import run_batches
-            return run_batches(slots,models,(joint,val),renderer,library,extractor,bg,c,rng,rollout_budget)
+            return run_batches(slots,models,(joint,val),renderer,library,extractor,bg,c,rng,rollout_budget,training_paths=training_paths)
         if parallel:
             from .parallel_train import train
             return train(slots, models, (joint, val), renderer, library, extractor, bg, c, rng)
@@ -1033,7 +1035,7 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
         return
     weights = torch.load(checkpoint if evaluation else CACHE / "joint.pt", map_location=dev, weights_only=True)
     if evaluation:
-        if weights["experiment"] != (env.reward.experiment if env.progress_reward else "batched64-v1") or Config(**weights["config"]) != replace(c, **{k: weights["config"][k] for k in ("seed", "rounds", "batch")}):
+        if (weights.get("reward_config", {}).get("version", weights["experiment"]) if env.progress_reward else weights["experiment"]) != (env.reward.experiment if env.progress_reward else "batched64-v1") or Config(**weights["config"]) != replace(c, **{k: weights["config"][k] for k in ("seed", "rounds", "batch")}):
             raise ValueError("Incompatible fast policy checkpoint configuration")
         print("EVAL_SOURCE", checkpoint, weights["round"], requested_seeds, flush=True)
     if parallel and not evaluation and weights["added_round"] != c.rounds:
@@ -1043,7 +1045,8 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
         m.eval()
     if execution_comparison:
         from .execution_check import compare
-        compare(env, models, renderer, library, extractor, bg, checkpoint, requested_seeds, CACHE)
+        compare(env, models, renderer, library, extractor, bg, checkpoint, requested_seeds, CACHE,
+                single_mode=execution_comparison == 'trace')
         return
     before = None
     if not evaluation or reference:
