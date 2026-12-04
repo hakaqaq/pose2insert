@@ -151,7 +151,7 @@ def exercise(app, sim_ctx, robot, socket, plug, steps):
     print("FR3_OK", flush=True)
 
 
-def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, touch=False, observe=False, rgb=False, mask_clip=None, reset_frames=False, sequences=False, joint_ppo=None, num_envs=None, rollout_budget=None, evaluation=None, progress_reward=False, execution_mode='nominal', execution_comparison=False, training_paths=None):
+def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, touch=False, observe=False, rgb=False, mask_clip=None, reset_frames=False, sequences=False, joint_ppo=None, num_envs=None, rollout_budget=None, evaluation=None, progress_reward=False, execution_mode='nominal', execution_comparison=False, training_paths=None, log_force_only=False):
     insert = insert or touch or sequences or bool(joint_ppo)
     grasp = grasp or insert or observe
     cfg = (SceneConfig(disable_plug_gravity=False, dt=1/240, contact_offset=0.00025)
@@ -209,7 +209,7 @@ def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, tou
                 observation = PairedObservation(sensor, rgb_device=device if rgb else None)
         if scene is not None:
             from .parallel_scene import run_clones
-            return run_clones(app, sim_ctx, scene, robot, socket, plug, faces, joint_ppo,rollout_budget,progress_reward=progress_reward, execution_mode=execution_mode, training_paths=training_paths)
+            return run_clones(app, sim_ctx, scene, robot, socket, plug, faces, joint_ppo,rollout_budget,progress_reward=progress_reward, execution_mode=execution_mode, training_paths=training_paths, log_force_only=log_force_only)
         sim_ctx.reset()
         if joint_ppo:
             from .ppo_env import AssemblyEnv
@@ -223,7 +223,7 @@ def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, tou
             if scaled_hybrid:
                 joint_ppo = joint_ppo.replace('hybrid-v2-', 'hybrid-', 1)
             env=AssemblyEnv(app,sim_ctx,robot,socket,plug,faces,observation,
-                            execution_mode=execution_mode, progress_reward=progress_reward, hybrid=joint_ppo.startswith('hybrid-'), scaled_hybrid=scaled_hybrid, near_hole=near_hole,
+                            log_force_only=log_force_only, execution_mode=execution_mode, progress_reward=progress_reward, hybrid=joint_ppo.startswith('hybrid-'), scaled_hybrid=scaled_hybrid, near_hole=near_hole,
                             stabilized=joint_ppo not in ('check', 'slip-check'),
                             entry_reset=joint_ppo in ('train', 'evaluate', 'continue', 'continue-eval', 'reset-check', 'reward-check', 'hybrid-check', 'hybrid-train', 'hybrid-continue', 'hybrid-evaluate', 'hybrid-parallel-evaluate', 'hybrid-progress-check'))
             try:

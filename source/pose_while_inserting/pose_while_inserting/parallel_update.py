@@ -10,7 +10,7 @@ from .parallel_scene import ModelRequests, dispatch_models, greenlets
 from .infra_timing import region
 
 
-def backward_group(group, states, models, renderer, sdf, c, size, metrics, audit, *, width=2, timing=None, seen=None):
+def backward_group(group, states, models, renderer, sdf, c, size, metrics, audit, *, width=2, timing=None, seen=None, excluded=None):
     enc, dec, actor, critic = models
     names = ("encoder", "decoder", "actor")
     shared = dict(zip(names, models[:3]))
@@ -25,12 +25,16 @@ def backward_group(group, states, models, renderer, sdf, c, size, metrics, audit
         probe = None
         for t in range(start, end):
             if status != "ok":
+                if excluded is not None:
+                    excluded[status] += end - t
                 break
             detail = {}
             pose, status = p.advance(
                 renderer, eproxy, dproxy, d, t, pose, feat, enc.cfg.history, details=detail
             )
             if status != "ok":
+                if excluded is not None:
+                    excluded[status] += end - t
                 break
             z = detail["memory"][:, -1]
             low = d["low"][t : t + 1]

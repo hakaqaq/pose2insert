@@ -72,6 +72,45 @@ python scripts/run_00015.py "${args[@]}" --joint-ppo near-hole-parallel-evaluate
 
 正常结束的权重在 `nominal-progress-v1/round_05.pt`。若在更新边界中断，同实验使用同一训练命令，将 `--warm-start 路径` 替换为 `--resume`，保留原目标轮数和执行模式。
 
+### Nominal 策略阶段的载荷越线记录实验
+
+策略期间单独超过 4 N 合力或 6 N 法向和只记录。手部非预期接触、持物相对运动越界、感知失效、时限及 reset 前奏沿用原规则。关闭该开关可复现原载荷终止。首次越线按交接后的物理步记录，推进以首次越线子步的轴向残差为基准；一次降回阈内只表示瞬时减载。统计在现有 episodes.csv、updates.csv 和 regression/execution.csv 中。
+
+五轮新采集 20,590 个 Nominal 动作，20,516 个参与当前参数联合重放。首次 Capture 65 次，精密 Success 0 次。固定回归交接 4/4，Capture 0/4，Success 0/4。
+
+|轮|采集 / 联合重放|联合 / Critic 更新|Capture / Success|结束 / 已越线 / 曾降回|越线后最深 / 净推进中位数 mm|采集 / 更新 s|
+|---|---|---|---|---|---|---|
+|1|4096 / 4096|64 / 64|56 / 0|0 / 0 / 0|— / —|225 / 152|
+|2|4096 / 4096|64 / 64|8 / 0|0 / 0 / 0|— / —|205 / 280|
+|3|4096 / 4084|64 / 64|0 / 0|0 / 0 / 0|— / —|231 / 418|
+|4|4156 / 4094|72 / 72|0 / 0|64 / 16 / 16|0.02 / -0.31|300 / 554|
+|5|4146 / 4146|72 / 72|1 / 0|0 / 0 / 0|— / —|180 / 189|
+
+已结束的 64 个回合中，16 个发生载荷越线，16 个在后续至少一个物理子步降回两条阈值内。越线回合的结束原因 {'illegal_update': 1, 'horizon': 15}。原归档第 5 轮在相同的四个回归 seed 上全部交接、捕获、达到时限，精密成功 0/4。两组结果包含继续训练和终止规则的整体影响。 越线后进一步最深推进中位数 0.021 mm，最大 0.729 mm；结束净推进中位数 -0.314 mm，净推进为正 3/16。 交接 128/130（已解决的 reset）；结束 64 个回合，最后一批边界仍有 64 个策略回合和 0 个前奏。联合重放未包括的动作原因 {'illegal_update': 74}。
+
+|seed|最深 / 净推进 mm（旧 → 新）|最深处轴向 mm / 横向 mm / 姿态 °（旧 → 新）|合力 / 法向和峰值 N（旧 → 新）|动作数和结束原因（旧 → 新）|
+|---|---|---|---|---|
+|21001|11.91 / 11.91 → — / —|12.70 / 0.24 / 3.53 → 26.42 / 0.17 / 0.49|2.75 / 2.20 → 0.00 / 0.00|255 horizon → 255 horizon|
+|21002|12.90 / 12.05 → — / —|11.68 / 0.09 / 3.28 → 26.46 / 0.62 / 0.84|0.22 / 0.18 → 0.00 / 0.00|255 horizon → 255 horizon|
+|21003|4.95 / 2.06 → — / —|19.65 / 0.86 / 1.81 → 24.91 / 1.43 / 3.34|0.01 / 0.00 → 0.00 / 0.00|255 horizon → 255 horizon|
+|21004|12.85 / 12.85 → — / —|11.74 / 0.27 / 3.38 → 26.42 / 0.51 / 1.16|2.94 / 2.34 → 0.00 / 0.00|255 horizon → 255 horizon|
+
+```bash
+conda activate pose2insert
+cd /home/rlc123/pose_while_inserting
+root="$HOME/.cache/pose_while_inserting/joint-ppo"
+out="$root/nominal-force-log-v1"
+args=(--headless --enable_cameras --execution-mode nominal --progress-reward --log-force-only
+      "--kit_args=--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official")
+python scripts/run_00015.py "${args[@]}" --joint-ppo near-hole-parallel-train \
+  --train-dir "$out" --fork-from "$root/nominal-progress-v1/round_05.pt" \
+  --num-envs 64 --rollouts 5 --rollout-actions 4096 --online-batch 8 --fragment-batch 4
+python scripts/run_00015.py "${args[@]}" --joint-ppo near-hole-parallel-evaluate --execution-trace \
+  --checkpoint "$out/round_05.pt" --result-dir "$out/regression" --eval-seeds 21001 21002 21003 21004
+```
+
+分叉恢复四个网络、两个 Adam 和随机流。进程从新 reset 开始，训练轮次和采样数从零计；本实验中断后将 `--fork-from 路径` 换成 `--resume`，保留原目标总轮数。
+
 ## 当前机器与版本
 
 部署机器：`rlc123@192.168.0.106`（SSH 别名 `rlc123`）。以下命令在该机器执行。

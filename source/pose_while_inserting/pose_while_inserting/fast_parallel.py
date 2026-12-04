@@ -39,6 +39,7 @@ def run_batches(
     cfg = replace(cfg, batch=batch, rounds=rounds, seed=80001)
     progress = slots[0].progress_reward
     source = slots[0].reward.source if progress else SOURCE
+    fork = bool(training_paths and training_paths[2])
     previous_rounds = 0 if progress else 5
     if progress:
         if n != 64 or not training or rounds > 20:
@@ -64,6 +65,7 @@ def run_batches(
             source = saved["source"]
         if (
             saved["experiment"] != p.CACHE.name
+            or saved.get("log_force_only", False) != slots[0].log_force_only
             or saved.get("execution_mode", "leaky") != slots[0].execution_mode
             or saved["source"] != source
             or saved["num_envs"] != n
@@ -81,7 +83,9 @@ def run_batches(
         raise ValueError("Expected original round 5")
     if saved["config"] | dict(batch=batch, rounds=rounds, seed=cfg.seed) != asdict(cfg):
         raise ValueError("Incompatible source hyperparameters")
-    warm_start = progress and not resume_saved
+    if fork and (saved["num_envs"] != n or saved.get("execution_mode", "leaky") != slots[0].execution_mode):
+        raise ValueError("Fork requires a matching physical slot count and execution mode")
+    warm_start = progress and not resume_saved and not fork
     for k, m in zip(("encoder", "decoder", "actor", "critic"), models[:3] if warm_start and not training_paths else models):
         m.load_state_dict(saved[k])
     if not warm_start:
@@ -93,12 +97,12 @@ def run_batches(
     print(
         "FAST_SOURCE",
         str(destination.resolve()) if resume_saved else str(p.JOINT_CACHE / source),
-        dict(source_round=saved["round"], execution_mode=slots[0].execution_mode, loaded_critic=bool(training_paths or not warm_start), goal_round=previous_rounds+rounds, completed_actions=old_actions),
+        dict(source_round=saved["round"], execution_mode=slots[0].execution_mode, loaded_critic=bool(training_paths or not warm_start), goal_round=previous_rounds+rounds, completed_actions=old_actions, log_force_only=slots[0].log_force_only, fork=fork),
         [optimizer_step(o) for o in opts],
         flush=True,
     )
-    resume_rng = saved["action_rng"] if resume_saved else None
-    seed_cursor = saved["next_seeds"] if resume_saved else {}
+    resume_rng = saved["action_rng"] if resume_saved or fork else None
+    seed_cursor = saved["next_seeds"] if resume_saved or fork else {}
     summaries = saved.get("summaries", []) if resume_saved else []
     # The final duration of the atomic checkpoint write is available in the CSV
     # immediately after saving. Retain that measurement on process restart.
@@ -378,7 +382,7 @@ def run_batches(
             summary = plain(
                 dict(
                     result,
-                    execution_mode=slots[0].execution_mode,
+                    log_force_only=slots[0].log_force_only, execution_mode=slots[0].execution_mode,
                     save_s=None,
                     envs=n,
                     online=online,
@@ -422,6 +426,9 @@ def run_batches(
                 total_reward=sum(t["reward"] for t in transitions),
                 online_pose_valid=valid_pose, online_pose_D_mm=err_sum / valid_pose if valid_pose else None,
             )
+            if slots[0].log_force_only:
+                summary["unfinished_force_crossed"] = sum(slots[i].force_stats["first_force_tick"] is not None for i in ready)
+                summary["replay_excluded"] = actual - result["replayed"]
             if progress:
                 delta = np.array([t["progress_reward"] for t in transitions])
                 summary.update(progress_sum=float(delta.sum()), progress_positive=int((delta>0).sum()),
@@ -449,7 +456,7 @@ def run_batches(
                 tmp = destination.with_suffix(".tmp")
                 torch.save(
                     dict(
-                        source=source, execution_mode=slots[0].execution_mode,
+                        log_force_only=slots[0].log_force_only, source=source, execution_mode=slots[0].execution_mode,
                         reward_config=dict(version=slots[0].reward.experiment, dense_weight=slots[0].reward.dense_weight,
                                            capture=1., success=1., progress_difference=progress),
                         experiment=p.CACHE.name,

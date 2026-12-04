@@ -62,6 +62,8 @@ class ContactTrace:
                       actions=len(episode.transitions), reason=episode.reason,
                       capture=bool(rows and rows[-1]["capture_step"] >= 0),
                       success=bool(rows and rows[-1]["success_step"] >= 0))
+        output["log_force_only"] = env.log_force_only
+        output.update(getattr(episode, "force_stats", {}))
         if not rows:
             return output
         np.savez_compressed(directory / f"{name}.npz", **{k: np.asarray([r[k] for r in rows]) for k in rows[0]})

@@ -418,6 +418,7 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
         }
     e.first_precise_s = ((env.first_precise_step - env.start_physics_step) * env.ctx.get_physics_dt()
                          if env.first_precise_step is not None else None)
+    e.force_stats = dict(env.force_stats) if env.log_force_only else {}
     e.end_distance = env.last_distance
     e.wall_s = perf_counter() - wall_start
     print(
@@ -532,6 +533,8 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
     before = [module_vector(m) for m in models]
     metrics = []
     audit = {} if gradient_probe else None
+    from collections import Counter
+    replay_excluded = Counter()
     joint_steps = 0
     for offset in range(0, len(chunks), c.minibatch // BPTT):
         with region("minibatch"):
@@ -552,7 +555,7 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
                         states = prefix_states(group, renderer, enc, dec)
             if parallel_training:
                 from .parallel_update import backward_group
-                used = backward_group(group, states, models, renderer, sdf, c, size, metrics, audit, width=fragment_width, timing=timing)
+                used = backward_group(group, states, models, renderer, sdf, c, size, metrics, audit, width=fragment_width, timing=timing, excluded=replay_excluded)
                 if timing:
                     timing.use("optimizer")
             for e, start, end in (() if parallel_training else group):
@@ -640,6 +643,7 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
         **advantage_diagnostics,
         actions=sum(len(e.transitions)-e.update_start for e in episodes),
         replayed=len(m),
+        replay_exclusion_reasons=dict(replay_excluded),
         joint_steps=joint_steps,
         minibatches=math.ceil(len(chunks) / (c.minibatch // BPTT)),
         actor_loss=m[:, 0].mean(),
@@ -681,6 +685,7 @@ def episode_stats(e, round_id):
         steps=len(tr),
         difficulty=e.difficulty,
         execution_mode=e.execution_mode,
+        **getattr(e, "force_stats", {}),
         start_D_mm=e.start_distance * 1000,
         end_D_mm=e.end_distance * 1000,
         wall_s=e.wall_s,
@@ -1035,6 +1040,8 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
         return
     weights = torch.load(checkpoint if evaluation else CACHE / "joint.pt", map_location=dev, weights_only=True)
     if evaluation:
+        if weights.get("log_force_only", False) != env.log_force_only:
+            raise ValueError("Evaluation force termination setting differs from checkpoint")
         if (weights.get("reward_config", {}).get("version", weights["experiment"]) if env.progress_reward else weights["experiment"]) != (env.reward.experiment if env.progress_reward else "batched64-v1") or Config(**weights["config"]) != replace(c, **{k: weights["config"][k] for k in ("seed", "rounds", "batch")}):
             raise ValueError("Incompatible fast policy checkpoint configuration")
         print("EVAL_SOURCE", checkpoint, weights["round"], requested_seeds, flush=True)

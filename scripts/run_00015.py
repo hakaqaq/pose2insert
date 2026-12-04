@@ -13,6 +13,8 @@ def main():
     parser.add_argument('--online-batch', type=int, default=8)
     parser.add_argument('--fragment-batch', type=int, default=4)
     parser.add_argument('--warm-start', help='Initialize all four networks from an explicit progress checkpoint')
+    parser.add_argument('--fork-from', help='New training experiment: inherit weights, both Adam states and RNG streams')
+    parser.add_argument('--log-force-only', action='store_true', help='Policy steps log plug/socket force crossings and retain other termination conditions')
     parser.add_argument('--train-dir', help='Independent progress PPO experiment directory')
     parser.add_argument('--execution-trace', action='store_true', help='Evaluate only the selected execution mode with substep metrics')
     parser.add_argument('--resume', action='store_true', help='Continue completed rounds from this experiment checkpoint')
@@ -47,10 +49,10 @@ def main():
         parser.error("--progress-reward requires a near-hole PPO mode")
     if args.progress_reward and args.joint_ppo == "near-hole-parallel-evaluate" and not args.checkpoint:
         parser.error("Progress evaluation requires an explicit checkpoint and seed list")
-    if args.train_dir or args.warm_start:
+    if args.train_dir or args.warm_start or args.fork_from:
         if not (args.joint_ppo == "near-hole-parallel-train" and args.progress_reward and args.train_dir
-                and (bool(args.warm_start) != args.resume)):
-            parser.error('Use --train-dir with either --warm-start or --resume for progress PPO training')
+                and sum(map(bool, (args.warm_start, args.fork_from, args.resume))) == 1):
+            parser.error('Use --train-dir with one of --warm-start, --fork-from or --resume for progress PPO training')
     evaluation = None
     if any((args.checkpoint, args.eval_seeds, args.result_dir, args.pose_reference)):
         if args.joint_ppo != 'near-hole-parallel-evaluate' or not all((args.checkpoint, args.eval_seeds, args.result_dir)):
@@ -80,7 +82,7 @@ def main():
     try:
         if args.fr3 or args.xense or args.grasp or args.insert or args.touch or observe:
             from pose_while_inserting.fr3 import run_scene
-            stop_reason = run_scene(app, args.steps, args.device, xense=args.xense, grasp=args.grasp, insert=args.insert, touch=args.touch, observe=observe, sequences=args.sequences, joint_ppo=args.joint_ppo, num_envs=args.num_envs, progress_reward=args.progress_reward or args.joint_ppo=="near-hole-progress-check", evaluation=evaluation, execution_mode=args.execution_mode, training_paths=(args.train_dir,args.warm_start) if args.train_dir else None, execution_comparison="trace" if args.execution_trace else args.execution_comparison, rollout_budget=(args.rollouts,args.rollout_actions,args.online_batch,args.fragment_batch,args.resume), rgb=bool(args.joint_ppo) or args.sequences or args.reset_frames or args.observe_rgb or bool(args.mask_clip), mask_clip=args.mask_clip, reset_frames=args.reset_frames)
+            stop_reason = run_scene(app, args.steps, args.device, xense=args.xense, grasp=args.grasp, insert=args.insert, touch=args.touch, observe=observe, sequences=args.sequences, joint_ppo=args.joint_ppo, num_envs=args.num_envs, progress_reward=args.progress_reward or args.joint_ppo=="near-hole-progress-check", evaluation=evaluation, execution_mode=args.execution_mode, log_force_only=args.log_force_only, training_paths=(args.train_dir,args.warm_start or args.fork_from,bool(args.fork_from)) if args.train_dir else None, execution_comparison="trace" if args.execution_trace else args.execution_comparison, rollout_budget=(args.rollouts,args.rollout_actions,args.online_batch,args.fragment_batch,args.resume), rgb=bool(args.joint_ppo) or args.sequences or args.reset_frames or args.observe_rgb or bool(args.mask_clip), mask_clip=args.mask_clip, reset_frames=args.reset_frames)
         else:
             from pose_while_inserting.automate_00015 import run_scene
             run_scene(app, args.steps, args.device)

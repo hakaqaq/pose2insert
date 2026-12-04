@@ -79,7 +79,8 @@ class RimResetFailure(RuntimeError):
 
 
 class AssemblyEnv:
-    def __init__(self, app, ctx, robot, socket, plug, faces, obs, *, stabilized=True, entry_reset=True, hybrid=False, scaled_hybrid=False, near_hole=False, progress_reward=False, execution_mode='nominal'):
+    def __init__(self, app, ctx, robot, socket, plug, faces, obs, *, stabilized=True, entry_reset=True, hybrid=False, scaled_hybrid=False, near_hole=False, progress_reward=False, execution_mode='nominal', log_force_only=False):
+        self.log_force_only = log_force_only
         self.execution_mode = execution_mode
         self.execution_probe = None
         self.progress_reward = progress_reward
@@ -151,6 +152,11 @@ class AssemblyEnv:
         self.views.clear()
 
     def reset(self, seed):
+        self.force_stats = dict(first_net_tick=None, first_normal_tick=None, first_force_action=None,
+                                first_force_tick=None, force_returned=False, force_axial_mm=None,
+                                after_force_deepest_mm=None, after_force_net_mm=None,
+                                max_grip_mm=0., max_inhand_deg=0.)
+        self.reset_seed = seed
         self.reset_tick = self.ctx.current_time_step_index
         self.reset_clock = perf_counter()
         if self.fast_reset:
@@ -621,18 +627,40 @@ class AssemblyEnv:
                 rel = self.relative()
                 if not np.isfinite([*loads, net, dist]).all():
                     raise FloatingPointError("Nonfinite physics state")
-                if net > self.cfg.net_limit_N or loads[0] > self.cfg.normal_limit_N or max(loads[1:]) > 0.02:
-                    reason = "overload" if max(loads[1:]) <= 0.02 else "hand_socket"
-                else:
-                    displacement = (
-                        (rel[0] + quat_apply(rel[1], self.grip_P) - self.initial_point)
-                        if self.stabilized
-                        else rel[0] - self.initial_grasp[0]
-                    )
-                    if displacement.norm() > self.cfg.grip_limit_m or quat_error_magnitude(
-                        rel[1], self.initial_grasp[1]
-                    ) > self.cfg.grip_limit_rad:
-                        reason = "grasp_slip"
+                above_net = net > self.cfg.net_limit_N
+                above_normal = loads[0] > self.cfg.normal_limit_N
+                stop_force = self.in_prelude or not self.log_force_only
+                displacement = ((rel[0] + quat_apply(rel[1], self.grip_P) - self.initial_point)
+                                if self.stabilized else rel[0] - self.initial_grasp[0])
+                grip_m = displacement.norm().item()
+                rotation = quat_error_magnitude(rel[1], self.initial_grasp[1]).item()
+                if not math.isfinite(grip_m + rotation):
+                    raise FloatingPointError("Nonfinite in-hand motion")
+                if max(loads[1:]) > 0.02:
+                    reason = "hand_socket"
+                elif stop_force and (above_net or above_normal):
+                    reason = "overload"
+                elif grip_m > self.cfg.grip_limit_m or rotation > self.cfg.grip_limit_rad:
+                    reason = "grasp_slip"
+                if self.log_force_only and not self.in_prelude:
+                    tick = self.ctx.current_time_step_index - self.start_physics_step
+                    stats = self.force_stats
+                    stats["max_grip_mm"] = max(stats["max_grip_mm"], 1000 * grip_m)
+                    stats["max_inhand_deg"] = max(stats["max_inhand_deg"], math.degrees(rotation))
+                    for above, key in ((above_net, "first_net_tick"), (above_normal, "first_normal_tick")):
+                        if above and stats[key] is None:
+                            stats[key] = tick
+                    if (above_net or above_normal) and stats["first_force_tick"] is None:
+                        stats.update(first_force_tick=tick, first_force_action=self.count + 1,
+                                     force_axial_mm=1000 * ax, after_force_deepest_mm=0.)
+                        print("FORCE_CROSS", self.reset_seed, self.count + 1, substep + 1, tick,
+                              net, loads[0], "substep_failed", bool(reason), flush=True)
+                    if stats["first_force_tick"] is not None:
+                        advance = stats["force_axial_mm"] - 1000 * ax
+                        stats["after_force_net_mm"] = advance
+                        stats["after_force_deepest_mm"] = max(stats["after_force_deepest_mm"], advance)
+                        if not (above_net or above_normal):
+                            stats["force_returned"] = True
                 self.settled = (
                     self.settled + 1 if abs(ax) < 0.0002 and lat < 0.00015 and ang < math.radians(0.25) else 0
                 )
@@ -661,6 +689,10 @@ class AssemblyEnv:
                 pose = subtract_frame_transforms(*self.fixture, self.plug.data.root_link_pos_w,
                                                  self.plug.data.root_link_quat_w)
                 parts = self.reward.step(_matrix(*pose).numpy(), self.T_W_F, self.count, bool(reason))
+                if self.log_force_only and self.force_stats["first_force_action"] == self.count:
+                    print("FORCE_ACTION", self.reset_seed, self.count, "ticks", substep+1,
+                          "step_failed", bool(reason), "reward", parts["total_reward"],
+                          "natural_last", parts["natural_last"], flush=True)
                 if parts["natural_last"] and self.entry_reset:
                     reason = "horizon"
         info = dict(
@@ -672,6 +704,7 @@ class AssemblyEnv:
             lateral_mm=1000 * lat,
             angle_deg=math.degrees(ang),
             substeps=substep + 1,
+            **(self.force_stats if self.log_force_only and not self.in_prelude else {}),
             **parts,
         )
         return (
