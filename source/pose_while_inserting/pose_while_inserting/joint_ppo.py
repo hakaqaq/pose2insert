@@ -258,6 +258,7 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
     if stage:
         stage("reset")
     e = Episode(seed, limit)
+    e.execution_mode = env.execution_mode
     e.reward_fields = (*REWARD_FIELDS, *env.reward.extra_fields)
     e.difficulty = "near_hole" if env.near_hole else "rim_contact"
     try:
@@ -679,6 +680,7 @@ def episode_stats(e, round_id):
         seed=e.seed,
         steps=len(tr),
         difficulty=e.difficulty,
+        execution_mode=e.execution_mode,
         start_D_mm=e.start_distance * 1000,
         end_D_mm=e.end_distance * 1000,
         wall_s=e.wall_s,
@@ -885,7 +887,7 @@ def summarize_previous_rounds():
     csvout("prior_rounds.csv", rows)
 
 
-def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None):
+def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, execution_comparison=False):
     global CACHE
     mode = mode.removeprefix("hybrid-")
     original = JOINT_CACHE / env.experiment
@@ -1011,7 +1013,7 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None):
                     reward_experiment=env.reward.experiment,
                     experiment=env.experiment,
                     warm_start="continuation/joint.pt",
-                    task=asdict(env.cfg),
+                    task=asdict(env.cfg), execution_mode=env.execution_mode,
                     perception_config=asdict(pc),
                     joint_optimizer=joint.state_dict(),
                     value_optimizer=val.state_dict(),
@@ -1039,6 +1041,10 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None):
     for k, m in zip(("encoder", "decoder", "actor", "critic"), models):
         m.load_state_dict(weights[k])
         m.eval()
+    if execution_comparison:
+        from .execution_check import compare
+        compare(env, models, renderer, library, extractor, bg, checkpoint, requested_seeds, CACHE)
+        return
     before = None
     if not evaluation or reference:
         _, old_enc, old_dec = load_model(DIRECTORY, "stability_temporal_best.pt", dev)
@@ -1063,7 +1069,7 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None):
         if parallel:
             row.update(split="new" if seed in NEW_SEEDS else "regression", **eval_geometry(e, env))
         if evaluation:
-            row.update(split="specified", checkpoint=str(checkpoint), round=weights["round"],
+            row.update(execution_mode=env.execution_mode, split="specified", checkpoint=str(checkpoint), round=weights["round"],
                        reset_error=getattr(e, "reset_error", None), handoff=e.init_id >= 0)
             print("EVAL_RESULT", seed, row["steps"], row["reason"], row["first_success_step"], flush=True)
         stats.append(row)
@@ -1072,7 +1078,7 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None):
         csvout("evaluation.csv", stats)
         csvout("pose_controls.csv", controls)
 
-    if evaluation and env.progress_reward:
+    if evaluation and env.progress_reward and env.execution_mode == 'leaky':
         from .progress_check import cached, discounted
         comparison = []
         baseline = (JOINT_CACHE / env.reward.source).parent / "validation"

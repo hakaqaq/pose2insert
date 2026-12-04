@@ -2,6 +2,38 @@
 
 最小 Isaac Lab v2.3.2 external Python 项目。项目目录及 Python 包名是 `pose_while_inserting`；Conda 环境名是 `pose2insert`。普通包导入不启动 Isaac Sim。环境与包初始化已完成；当前入口支持 AutoMate 00015 资产、FR3 空载、双侧 WS 随动、有重力夹持与对齐插入验证。
 
+## 当前 00015 策略执行基线
+
+策略默认使用 Nominal + 任务空间阻抗。每个 48 Hz 策略周期读取 Fixture 系实测 TCP，计算 `p_d = p_meas + 0.0008 a_xyz`、`R_d = Exp(rad(0.5) a_rot) R_meas`。目标在本周期最多五个 240 Hz 子步内固定。快速 reset 前奏、OSC 增益、隐式稳定化、一次重力补偿和夹指驱动沿用现有实现。复现下文历史阶段 C 命令时加 `--execution-mode leaky`；历史权重和已归档的旧结果使用累计目标，未记录模式的历史 fast checkpoint 按 Leaky 处理。
+
+第 11 轮差分奖励 PPO 已暂停。以下入口单独运行冻结策略的物理对照，输出写入 `nominal-execution-v1`。每份 NPZ 按物理子步记录动作、实测和期望 TCP（Fixture 系，米、wxyz）、手内位姿、抓持参考点位移、实际指端载荷、装配误差、Plug–Socket 合力及各点绝对法向载荷和。四个并列布尔量依次表示 4 N 合力、6 N 法向和、0.6 mm 抓持参考点位移、2° 手内转角越线。最多两次诊断续行在首次越线后额外观察至多 60 个物理步；采样穿透大于 1 mm、任一侧配对法向载荷降至 0.05 N 或以下、手部碰撞、感知失效均停止。低载荷停止表示失去双侧支撑证据。正式策略的保护和奖励规则仍然有效。
+
+```bash
+conda activate pose2insert
+cd /home/rlc123/pose_while_inserting
+root="$HOME/.cache/pose_while_inserting/joint-ppo"
+python scripts/run_00015.py --headless --enable_cameras \
+  --kit_args="--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official" \
+  --joint-ppo near-hole-parallel-evaluate --progress-reward --execution-comparison \
+  --checkpoint "$root/progress-sdf-sapu-v1/round_11.pt" --eval-seeds 21001 21002 21003 21004 \
+  --result-dir "$root/nominal-execution-v1"
+```
+
+冻结 `progress-sdf-sapu-v1/round_11.pt` 的四个网络，确定性 Actor 各执行四次。八次交接均成功。下表按真实物理子步统计；推进以首次合法捕获为零，净推进可为负。横向和角误差来自轴向最深的同一子步。完整轨迹在 `execution.csv` 及同目录 NPZ。
+
+| 模式 / seed | 动作 / 结束 | 捕获后最深 / 净推进 mm | 最深处横向 mm / 角度 ° | 合力 / 法向和峰值 N | 手内抓持点 / 转角峰值 mm / ° |
+|---|---|---|---|---|---|
+| Leaky 21001 | 92 / 过载 | 4.48 / 4.47 | 3.55 / 5.18 | 4.02 / 3.93 | 0.137 / 1.04 |
+| Nominal 21001 | 255 / 时限 | 6.61 / 5.62 | 0.42 / 3.34 | 2.64 / 2.11 | 0.035 / 0.16 |
+| Leaky 21002 | 64 / 过载 | 4.50 / 4.50 | 2.95 / 4.23 | 4.01 / 4.01 | 0.123 / 1.06 |
+| Nominal 21002 | 255 / 时限 | 5.23 / 3.06 | 0.65 / 3.22 | 1.65 / 1.32 | 0.017 / 0.008 |
+| Leaky 21003 | 255 / 时限 | 1.14 / −16.06 | 2.01 / 2.62 | 0 / 0 | 0.020 / 0.009 |
+| Nominal 21003 | 255 / 时限 | 1.04 / −6.95 | 0.37 / 0.88 | 0 / 0 | 0.016 / 0.006 |
+| Leaky 21004 | 255 / 时限 | 未捕获 | 0.51 / 1.16 | 0 / 0 | 0.018 / 0.013 |
+| Nominal 21004 | 255 / 时限 | 未捕获 | 1.19 / 1.09 | 0 / 0 | 0.011 / 0.011 |
+
+两种执行方式均捕获 3/4、精密成功 0/4。Leaky 的两个终止子步只越过合力线。21002 的初始候选 ID 同为 2259，策略周期开始时 TCP 平移目标最大超前量由 1.50 mm 降至 0.128 mm；21001 的初始候选 ID 分别为 2259 与 2435。Nominal 四个回合均到时限，缺少触发诊断续行的回合。旧权重的即时执行对照不能回答放宽保护后的恢复能力，或使用 Nominal 重新训练的成绩。既有 Leaky 脚本参照 21001、21002 的捕获后推进分别为 24.75、24.69 mm，Plug–Socket 法向和及合力峰值读数均为 0 N，均在动作 188 首次精密成功并保持至 255 动作时限。
+
 ## 当前机器与版本
 
 部署机器：`rlc123@192.168.0.106`（SSH 别名 `rlc123`）。以下命令在该机器执行。

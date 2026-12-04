@@ -41,6 +41,10 @@ CACHE = Path.home() / ".cache/pose_while_inserting/joint-ppo"
 class Task:
     stiffness: tuple = (2200.0, 2200.0, 2200.0, 45.0, 45.0, 45.0)
     damping: tuple = (95.0, 95.0, 95.0, 3.0, 3.0, 3.0)
+    net_limit_N: float = 4.
+    normal_limit_N: float = 6.
+    grip_limit_m: float = 0.0006
+    grip_limit_rad: float = math.radians(2)
     leak_m: float = 0.0015
     leak_rad: float = math.radians(1.0)
     sdf_reward_scale: float = 10.0
@@ -75,7 +79,9 @@ class RimResetFailure(RuntimeError):
 
 
 class AssemblyEnv:
-    def __init__(self, app, ctx, robot, socket, plug, faces, obs, *, stabilized=True, entry_reset=True, hybrid=False, scaled_hybrid=False, near_hole=False, progress_reward=False):
+    def __init__(self, app, ctx, robot, socket, plug, faces, obs, *, stabilized=True, entry_reset=True, hybrid=False, scaled_hybrid=False, near_hole=False, progress_reward=False, execution_mode='nominal'):
+        self.execution_mode = execution_mode
+        self.execution_probe = None
         self.progress_reward = progress_reward
         self.fast_reset = False
         self.trace = None
@@ -224,6 +230,8 @@ class AssemblyEnv:
                 self.boundary["initial_score"] = self.reward.initialize_score(_matrix(*pose).numpy())
             except ValueError as exc:
                 raise RimResetFailure(str(exc)) from exc
+        if self.entry_reset:
+            self.boundary['execution_mode'] = self.execution_mode
         self.start_physics_step = self.ctx.current_time_step_index
         self.in_prelude = False
         if self.fast_reset:
@@ -540,6 +548,10 @@ class AssemblyEnv:
         for entity in (r, self.socket, self.plug):
             entity.update(self.ctx.get_physics_dt())
 
+    def target_base(self):
+        # Preserve the physical reset prelude. Only policy execution changes.
+        return self.desired if self.execution_mode == "leaky" or self.in_prelude else self.measured()
+
     def step(self, action, *, image=True, slip_probe=False, substeps=STRIDE):
         action = np.asarray(action, dtype=np.float32)
         if action.shape != (6,) or not np.isfinite(action).all() or (np.abs(action) > 1).any():
@@ -550,9 +562,12 @@ class AssemblyEnv:
         def bound(v, limit):
             return v * (limit / v.norm().clamp_min(1.0e-12)).clamp(max=1.0)
 
-        dp = self.desired[0] + ACTION_M * a[:, :3] - p
-        dq = quat_box_minus(quat_box_plus(self.desired[1], ACTION_RAD * a[:, 3:]), q)
-        self.desired = (p + bound(dp, self.cfg.leak_m), quat_box_plus(q, bound(dq, self.cfg.leak_rad)))
+        if self.execution_mode == "nominal" and not self.in_prelude:
+            self.desired = (p + ACTION_M * a[:, :3], quat_box_plus(q, ACTION_RAD * a[:, 3:]))
+        else:
+            dp = self.desired[0] + ACTION_M * a[:, :3] - p
+            dq = quat_box_minus(quat_box_plus(self.desired[1], ACTION_RAD * a[:, 3:]), q)
+            self.desired = (p + bound(dp, self.cfg.leak_m), quat_box_plus(q, bound(dq, self.cfg.leak_rad)))
         dt = self.ctx.get_physics_dt()
         peak = net_peak = other_peak = 0.0
         reason = ""
@@ -606,7 +621,7 @@ class AssemblyEnv:
                 rel = self.relative()
                 if not np.isfinite([*loads, net, dist]).all():
                     raise FloatingPointError("Nonfinite physics state")
-                if net > 4 or loads[0] > 6 or max(loads[1:]) > 0.02:
+                if net > self.cfg.net_limit_N or loads[0] > self.cfg.normal_limit_N or max(loads[1:]) > 0.02:
                     reason = "overload" if max(loads[1:]) <= 0.02 else "hand_socket"
                 else:
                     displacement = (
@@ -614,9 +629,9 @@ class AssemblyEnv:
                         if self.stabilized
                         else rel[0] - self.initial_grasp[0]
                     )
-                    if displacement.norm() > 0.0006 or quat_error_magnitude(
+                    if displacement.norm() > self.cfg.grip_limit_m or quat_error_magnitude(
                         rel[1], self.initial_grasp[1]
-                    ) > math.radians(2):
+                    ) > self.cfg.grip_limit_rad:
                         reason = "grasp_slip"
                 self.settled = (
                     self.settled + 1 if abs(ax) < 0.0002 and lat < 0.00015 and ang < math.radians(0.25) else 0
@@ -632,6 +647,9 @@ class AssemblyEnv:
                     self.probe_rows.append(self.probe_state(reason or "running", self.desired))
                     if reason == "grasp_slip":
                         reason = ""
+                if self.execution_probe is not None and not self.in_prelude:
+                    reason = self.execution_probe.record(self, action, substep, loads, net, rel,
+                                                         (ax, lat, ang), reason)
                 if reason:
                     break
         self.count += 1
@@ -781,8 +799,9 @@ class AssemblyEnv:
             z = stand if i < align else max(height, stand - (i - align + 1) * 0.005 * tick)
             q = quat_box_plus(identity, zero.new_tensor([[tilt, 0.0, 0.0]]))
             pos, ori = combine_frame_transforms(zero.new_tensor([[*xy, z]]), q, *inv)
-            dp = (pos - self.desired[0]) / ACTION_M
-            dr = quat_box_minus(ori, self.desired[1]) / ACTION_RAD
+            base_p, base_q = self.target_base()
+            dp = (pos - base_p) / ACTION_M
+            dr = quat_box_minus(ori, base_q) / ACTION_RAD
             action = torch.cat((dp / dp.norm().clamp_min(1.0), dr / dr.norm().clamp_min(1.0)), 1)
             _, _, term, _, info = self.step(action[0].cpu().numpy(), image=False)
             peak = np.maximum(peak, [info[k] for k in ("lip_N", "net_N", "hand_N")])

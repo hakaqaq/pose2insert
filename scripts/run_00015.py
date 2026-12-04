@@ -14,6 +14,10 @@ def main():
     parser.add_argument('--fragment-batch', type=int, default=4)
     parser.add_argument('--resume', action='store_true', help='Continue completed rounds from this experiment checkpoint')
     parser.add_argument('--progress-reward', action='store_true', help='Use signed changes in weighted SAPU score')
+    parser.add_argument('--execution-mode', choices=('nominal','leaky'), default='nominal',
+                        help='Policy target relative to measured TCP (nominal) or accumulated target (leaky)')
+    parser.add_argument('--execution-comparison', action='store_true',
+                        help='Frozen paired physical diagnosis; requires an explicit progress evaluation')
     parser.add_argument('--checkpoint', help='Evaluate this physical policy checkpoint')
     parser.add_argument('--eval-seeds', type=int, nargs='+')
     parser.add_argument('--result-dir')
@@ -56,6 +60,8 @@ def main():
             parser.error("parallel training requires explicit positive --rollouts and --rollout-actions")
     elif args.rollouts is not None or args.rollout_actions is not None:
         parser.error("rollout budgets apply to near-hole-parallel-train")
+    if args.execution_comparison and not (evaluation and args.progress_reward and not args.pose_reference):
+        parser.error('Execution comparison requires a progress evaluation without a pose reference')
     observe = bool(args.joint_ppo) or args.sequences or args.reset_frames or args.observe or args.observe_rgb or bool(args.mask_clip)
     if observe and not args.enable_cameras:
         parser.error('WS observation requires --enable_cameras')
@@ -65,7 +71,7 @@ def main():
     try:
         if args.fr3 or args.xense or args.grasp or args.insert or args.touch or observe:
             from pose_while_inserting.fr3 import run_scene
-            stop_reason = run_scene(app, args.steps, args.device, xense=args.xense, grasp=args.grasp, insert=args.insert, touch=args.touch, observe=observe, sequences=args.sequences, joint_ppo=args.joint_ppo, num_envs=args.num_envs, progress_reward=args.progress_reward or args.joint_ppo=="near-hole-progress-check", evaluation=evaluation, rollout_budget=(args.rollouts,args.rollout_actions,args.online_batch,args.fragment_batch,args.resume), rgb=bool(args.joint_ppo) or args.sequences or args.reset_frames or args.observe_rgb or bool(args.mask_clip), mask_clip=args.mask_clip, reset_frames=args.reset_frames)
+            stop_reason = run_scene(app, args.steps, args.device, xense=args.xense, grasp=args.grasp, insert=args.insert, touch=args.touch, observe=observe, sequences=args.sequences, joint_ppo=args.joint_ppo, num_envs=args.num_envs, progress_reward=args.progress_reward or args.joint_ppo=="near-hole-progress-check", evaluation=evaluation, execution_mode=args.execution_mode, execution_comparison=args.execution_comparison, rollout_budget=(args.rollouts,args.rollout_actions,args.online_batch,args.fragment_batch,args.resume), rgb=bool(args.joint_ppo) or args.sequences or args.reset_frames or args.observe_rgb or bool(args.mask_clip), mask_clip=args.mask_clip, reset_frames=args.reset_frames)
         else:
             from pose_while_inserting.automate_00015 import run_scene
             run_scene(app, args.steps, args.device)

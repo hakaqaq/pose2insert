@@ -70,8 +70,9 @@ def trajectory(env, seed, branch):
                 if branch == "withdraw":
                     p = p.clone()
                     p[:, 2] += min(.005, (i-capture)*.00019)
-            dp = (p-env.desired[0])/ACTION_M
-            dr = quat_box_minus(q, env.desired[1])/ACTION_RAD
+            base_p, base_q = env.target_base()
+            dp = (p-base_p)/ACTION_M
+            dr = quat_box_minus(q, base_q)/ACTION_RAD
             a = torch.cat((dp/(dp.norm()/.42).clamp_min(1.), dr/dr.norm().clamp_min(1.)), 1)[0].cpu().numpy()
         _, value, term, trunc, info = env.step(a, image=False)
         keys = ("sdf_reward","sapu_branch","sapu_weight","penetration_m","dense_reward_weighted",
@@ -106,14 +107,14 @@ def check(env):
     dest.mkdir(exist_ok=True)
     src = (CACHE / env.reward.source).parent / "validation"
     results = {}
-    path = dest/"reward-check.json"
+    path = dest / ("reward-check.json" if env.execution_mode == "leaky" else "reward-check-nominal.json")
     for seed in SEEDS:
         r = results[seed] = {name:cached(env,src/f"{n:02d}",seed)
                              for name,n in (("policy_fail",7),("policy_retreat",27))}
         for name in ("insert","hold","captured_hold","withdraw"):
             r[name] = trajectory(env,seed,name)
             print("PROGRESS_PATH", seed, name, {k:v for k,v in r[name].items() if k not in ("rows","initial","capture_state")},flush=True)
-            path.write_text(json.dumps(dict(passed=False,seeds=results),allow_nan=False))
+            path.write_text(json.dumps(dict(passed=False,seeds=results,execution_mode=env.execution_mode,cached_mode='leaky'),allow_nan=False))
         forward = r["insert"]
         same = all(x.get("capture") is not None for x in (forward,r["captured_hold"],r["withdraw"]))
         if same:
@@ -128,5 +129,5 @@ def check(env):
         r["after_ok"] = bool(same and forward["advance_mm"]>0 and forward["G_after"] > max(
             r[name]["G_after"] for name in ("captured_hold","withdraw")))
     passed = all(r["whole_ok"] and r["after_ok"] for r in results.values())
-    path.write_text(json.dumps(dict(passed=passed,seeds=results),allow_nan=False))
+    path.write_text(json.dumps(dict(passed=passed,seeds=results,execution_mode=env.execution_mode,cached_mode='leaky'),allow_nan=False))
     print("PROGRESS_GATE",passed,flush=True)

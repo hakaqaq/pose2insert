@@ -57,6 +57,7 @@ def run_batches(
     if resume_saved:
         if (
             saved["experiment"] != p.CACHE.name
+            or saved.get("execution_mode", "leaky") != slots[0].execution_mode
             or saved["source"] != source
             or saved["num_envs"] != n
             or completed > rounds
@@ -367,6 +368,7 @@ def run_batches(
             summary = plain(
                 dict(
                     result,
+                    execution_mode=slots[0].execution_mode,
                     save_s=None,
                     envs=n,
                     online=online,
@@ -437,7 +439,7 @@ def run_batches(
                 tmp = destination.with_suffix(".tmp")
                 torch.save(
                     dict(
-                        source=source,
+                        source=source, execution_mode=slots[0].execution_mode,
                         reward_config=dict(version=slots[0].reward.experiment, dense_weight=slots[0].reward.dense_weight,
                                            capture=1., success=1., progress_difference=progress),
                         experiment=p.CACHE.name,
