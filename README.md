@@ -1187,3 +1187,5 @@ python scripts/run_00015.py --joint-ppo near-hole-parallel-evaluate --headless -
   --checkpoint "$d/round_07.pt" --eval-seeds $(seq 21001 21016) --result-dir "$d/validation/07-repeat" \
   --kit_args="--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
 ```
+
+本段长训实测（总轮号 8–107）：新增 412,739 个真实动作，两套优化器各更新 7,034 次，耗时 16 小时 36 分钟。全部 rollout 共记录 526 次首次捕获、0 次精密成功。1,968 个已结束回合中 520 个发生捕获；从首次捕获到最深位置的推进中位数为 1.424 mm。完整训练统计、学习曲线、固定 seed 的验证与独立测试结果见实验目录中的 `training_report_00015.html`，其中未完成的评估单列。
