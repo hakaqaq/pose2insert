@@ -6,7 +6,6 @@ import trimesh
 import warp as wp
 from scipy.spatial.transform import Rotation
 
-from .automate_00015 import SceneConfig
 from .automate_points import _distances, _mesh
 
 EXPERIMENT = "industreal-reward-sbc-disabled"
@@ -49,6 +48,7 @@ class AssemblyReward:
         self.device = str(device)
         self.plug = _solid(plug, self.device)
         self.socket = _solid(socket, self.device)
+        from .automate_00015 import SceneConfig
         goal = SceneConfig()
         self.goal = np.eye(4)
         self.goal[:3, :3] = Rotation.from_quat(np.roll(goal.target_quat, -1)).as_matrix()
@@ -99,8 +99,7 @@ class AssemblyReward:
         return dict(height_dist_m=height, close_keypoints=close, engaged=engaged,
                     inserted=inserted, engagement_scale=scale)
 
-    def step(self, T_F_P, T_W_F, progress, aborted):
-        parts = self.geometry(T_F_P)
+    def apply_sapu(self, parts):
         pen = parts["penetration_m"]
         if pen <= self.cfg.interpen_thresh_m:
             branch = "weight"
@@ -109,9 +108,12 @@ class AssemblyReward:
         else:
             branch = "hold_previous"
             weight = 0.0  # coefficient of THIS step's raw SDF reward
-        dense = self.prev_sapu_dense_reward
+        return dict(**parts, sapu_branch=branch, sapu_weight=weight, dense_reward=self.prev_sapu_dense_reward)
+
+    def step(self, T_F_P, T_W_F, progress, aborted):
+        parts = self.apply_sapu(self.geometry(T_F_P))
         state = self.engagement(T_F_P, T_W_F)
         last = progress == self.cfg.horizon - 1 and not aborted
         bonus = self.cfg.engagement_bonus * state["engagement_scale"] if last and self.use_engagement_bonus else 0.
-        return dict(**parts, **state, sapu_branch=branch, sapu_weight=weight, dense_reward=dense,
-                    natural_last=last, engagement_reward=bonus, total_reward=dense + bonus)
+        return dict(**parts, **state, natural_last=last, engagement_reward=bonus,
+                    total_reward=parts["dense_reward"] + bonus)

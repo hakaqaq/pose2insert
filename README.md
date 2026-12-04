@@ -1189,3 +1189,23 @@ python scripts/run_00015.py --joint-ppo near-hole-parallel-evaluate --headless -
 ```
 
 本段长训实测（总轮号 8–107）：新增 412,739 个真实动作，两套优化器各更新 7,034 次，耗时 16 小时 36 分钟。全部 rollout 共记录 526 次首次捕获、0 次精密成功。1,968 个已结束回合中 520 个发生捕获；从首次捕获到最深位置的推进中位数为 1.424 mm。完整训练统计、学习曲线、固定 seed 的验证与独立测试结果见实验目录中的 `training_report_00015.html`，其中未完成的评估单列。
+
+### 近孔口差分奖励实验 progress-sdf-sapu-v1
+
+本实验沿用 64 槽快速 reset 和原训练器。原始 SAPU 缓存保留未缩放几何得分；每个环境另外保存上一步已乘 0.01 的几何得分。策略交接前从同刻真实 Plug 位姿初始化两者。单步环境回报为当前与上一加权得分的有符号差，加上各发一次的合法 Capture 和精密 Success（各 +1）。高穿透沿用此前得分并发零进展回报。物理终止步正常结算，跨 rollout 保留基线；进程重启执行新 reset。该简单差分为项目工程奖励，折扣仍为 0.99。
+
+`previous_score`、`dense_reward_weighted`、`progress_reward` 分别为策略步前得分、步后得分与它们的差；`reward` 和 `total_reward` 包含事件。先以 21001、21002 的配对轨迹及当前力矩执行链检查整回合、捕获后分支的折扣回报。通过后从明确的 `round_07.pt` 复制 Encoder、Decoder 和完整 Actor，重新初始化 Critic 和两套 Adam。轮号在新实验内从 1 开始。正常流程在第 20 轮保存，提前正常停止时沿用更新边界保存。
+
+在项目根目录激活 pose2insert 后运行：
+
+```bash
+base="$HOME/.cache/pose_while_inserting/joint-ppo"
+out="$base/progress-sdf-sapu-v1"
+before="$base/fast-reset-parallel-v1/batched64-v1/round_07.pt"
+sim=(--headless --enable_cameras "--kit_args=--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official")
+python scripts/run_00015.py --joint-ppo near-hole-progress-check "${sim[@]}"
+python scripts/run_00015.py --joint-ppo near-hole-parallel-train --progress-reward --num-envs 64 --rollouts 20 --rollout-actions 4096 --online-batch 8 --fragment-batch 4 "${sim[@]}"
+python scripts/run_00015.py --joint-ppo near-hole-parallel-evaluate --progress-reward --checkpoint "$out/round_20.pt" --eval-seeds $(seq 21001 21016) --pose-reference "$before" --result-dir "$out/validation" "${sim[@]}"
+```
+
+验收数据在 `reward-check.json`。正式入口读取该实验的验收结果。固定种子验证保留旧第 7、27 轮轨迹，并用新公式统一重算折扣回报；最小轴向残差的横向、姿态和时刻单列。训练状态和历史实验分别保存。

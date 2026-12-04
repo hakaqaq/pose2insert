@@ -13,12 +13,13 @@ def main():
     parser.add_argument('--online-batch', type=int, default=8)
     parser.add_argument('--fragment-batch', type=int, default=4)
     parser.add_argument('--resume', action='store_true', help='Continue completed rounds from this experiment checkpoint')
+    parser.add_argument('--progress-reward', action='store_true', help='Use signed changes in weighted SAPU score')
     parser.add_argument('--checkpoint', help='Evaluate this physical policy checkpoint')
     parser.add_argument('--eval-seeds', type=int, nargs='+')
     parser.add_argument('--result-dir')
     parser.add_argument('--pose-reference', help='Earlier checkpoint for same-trajectory perception comparison')
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument('--joint-ppo', choices=('check', 'train', 'evaluate', 'slip-check', 'slip-recheck', 'continue', 'continue-eval', 'contact-timing', 'reach', 'reset-check', 'reward-check', 'hybrid-check', 'hybrid-train', 'hybrid-continue', 'hybrid-evaluate', 'hybrid-v2-train', 'hybrid-v2-continue', 'hybrid-v2-evaluate', 'near-hole-check', 'near-hole-train', 'near-hole-continue', 'near-hole-evaluate', 'fast-reset-bench', 'near-hole-parallel-train', 'near-hole-parallel-evaluate', 'infra-original', 'infra-single', 'infra-initial', 'infra-trained', 'infra-double', 'infra-four', 'infra-regression', 'infra-activity'),
+    mode.add_argument('--joint-ppo', choices=('check', 'train', 'evaluate', 'slip-check', 'slip-recheck', 'continue', 'continue-eval', 'contact-timing', 'reach', 'reset-check', 'reward-check', 'hybrid-check', 'hybrid-train', 'hybrid-continue', 'hybrid-evaluate', 'hybrid-v2-train', 'hybrid-v2-continue', 'hybrid-v2-evaluate', 'near-hole-check', 'near-hole-train', 'near-hole-continue', 'near-hole-evaluate', 'near-hole-progress-check', 'fast-reset-bench', 'near-hole-parallel-train', 'near-hole-parallel-evaluate', 'infra-original', 'infra-single', 'infra-initial', 'infra-trained', 'infra-double', 'infra-four', 'infra-regression', 'infra-activity'),
                       help='Check effort control, train the joint policy, or execute four fixed evaluation resets.')
     mode.add_argument('--sequences', action='store_true', help='Collect the fixed stage-B 12/4/4 physical resets.')
     mode.add_argument('--reset-frames', nargs='?', const='original', choices=['original','expanded'], help='Record first perception frames after independent grasp preparations.')
@@ -35,6 +36,10 @@ def main():
     args = parser.parse_args()
     if min(args.online_batch,args.fragment_batch)<1 or (args.resume and args.joint_ppo!='near-hole-parallel-train'):
         parser.error('Positive execution batch sizes and an explicit parallel training mode are required for resume')
+    if args.progress_reward and args.joint_ppo not in ("near-hole-parallel-train", "near-hole-parallel-evaluate", "near-hole-progress-check"):
+        parser.error("--progress-reward requires a near-hole PPO mode")
+    if args.progress_reward and args.joint_ppo == "near-hole-parallel-evaluate" and not args.checkpoint:
+        parser.error("Progress evaluation requires an explicit checkpoint and seed list")
     evaluation = None
     if any((args.checkpoint, args.eval_seeds, args.result_dir, args.pose_reference)):
         if args.joint_ppo != 'near-hole-parallel-evaluate' or not all((args.checkpoint, args.eval_seeds, args.result_dir)):
@@ -60,7 +65,7 @@ def main():
     try:
         if args.fr3 or args.xense or args.grasp or args.insert or args.touch or observe:
             from pose_while_inserting.fr3 import run_scene
-            stop_reason = run_scene(app, args.steps, args.device, xense=args.xense, grasp=args.grasp, insert=args.insert, touch=args.touch, observe=observe, sequences=args.sequences, joint_ppo=args.joint_ppo, num_envs=args.num_envs, evaluation=evaluation, rollout_budget=(args.rollouts,args.rollout_actions,args.online_batch,args.fragment_batch,args.resume), rgb=bool(args.joint_ppo) or args.sequences or args.reset_frames or args.observe_rgb or bool(args.mask_clip), mask_clip=args.mask_clip, reset_frames=args.reset_frames)
+            stop_reason = run_scene(app, args.steps, args.device, xense=args.xense, grasp=args.grasp, insert=args.insert, touch=args.touch, observe=observe, sequences=args.sequences, joint_ppo=args.joint_ppo, num_envs=args.num_envs, progress_reward=args.progress_reward or args.joint_ppo=="near-hole-progress-check", evaluation=evaluation, rollout_budget=(args.rollouts,args.rollout_actions,args.online_batch,args.fragment_batch,args.resume), rgb=bool(args.joint_ppo) or args.sequences or args.reset_frames or args.observe_rgb or bool(args.mask_clip), mask_clip=args.mask_clip, reset_frames=args.reset_frames)
         else:
             from pose_while_inserting.automate_00015 import run_scene
             run_scene(app, args.steps, args.device)

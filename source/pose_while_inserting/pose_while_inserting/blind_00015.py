@@ -122,3 +122,32 @@ class ScaledHybridReward(HybridReward):
     dense_weight = 0.01
     require_safe_capture = True
     extra_fields = (*FIELDS, "dense_reward_weighted")
+
+
+class ProgressReward(ScaledHybridReward):
+    """Signed change in the weighted SAPU score since the last physical action."""
+    experiment = "progress-sdf-sapu-v1"
+    source = "fast-reset-parallel-v1/batched64-v1/round_07.pt"
+    extra_fields = (*ScaledHybridReward.extra_fields, "previous_score", "progress_reward")
+
+    def reset(self):
+        super().reset()
+        self.previous_score = None
+
+    def initialize_score(self, pose):
+        geometry = self.geometry(pose)
+        if geometry["penetration_m"] > self.cfg.interpen_thresh_m:
+            raise ValueError("Initial geometry has no valid SAPU baseline")
+        self.previous_score = self.dense_weight * self.apply_sapu(geometry)["dense_reward"]
+        return self.previous_score
+
+    def step(self, *args):
+        if self.previous_score is None:
+            raise RuntimeError("Missing pre-action geometric score")
+        parts = super().step(*args)
+        score = parts["dense_reward_weighted"]
+        delta = score - self.previous_score
+        parts.update(previous_score=self.previous_score, progress_reward=delta,
+                     total_reward=delta + parts["first_capture_reward"] + parts["success_reward"])
+        self.previous_score = score
+        return parts

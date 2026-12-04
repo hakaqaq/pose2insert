@@ -27,6 +27,8 @@ def eval_geometry(episode, env):
         "mean_angle_deg",
         "max_angle_deg",
     )
+    if env.progress_reward:
+        keys += ("min_axial_step","xy_at_min_axial_mm","angle_at_min_axial_deg")
     if not episode.transitions:
         return dict.fromkeys(keys)
     d = episode.d
@@ -40,7 +42,11 @@ def eval_geometry(episode, env):
     angle = np.rad2deg(Rotation.from_matrix(error[:, :3, :3]).magnitude())
     t = episode.transitions[-1]["first_capture_step"]
     capture = (float(z[t]), float(z[t] - z[t:].min()), float(z[t] - z[-1])) if t >= 1 else (None,) * 3
-    return dict(zip(keys, (*capture, abs(z).min(), xy.mean(), xy.max(), angle.mean(), angle.max())))
+    nearest = int(np.abs(z).argmin())
+    metrics = (*capture, abs(z).min(), xy.mean(), xy.max(), angle.mean(), angle.max())
+    if env.progress_reward:
+        metrics += (nearest, xy[nearest], angle[nearest])
+    return dict(zip(keys, metrics, strict=True))
 
 
 def plain(row):
@@ -48,7 +54,7 @@ def plain(row):
 
 
 def optimizer_step(opt):
-    return int(next(iter(opt.state.values()))["step"].item())
+    return int(next(iter(opt.state.values()))["step"].item()) if opt.state else 0
 
 
 def train(slots, models, opts, renderer, library, extractor, bg, cfg, rng):

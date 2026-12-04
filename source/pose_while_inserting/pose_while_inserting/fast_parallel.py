@@ -36,11 +36,19 @@ def run_batches(
     if not training:
         rounds, batch = (2, 8 * n) if regression else (1, 16 * n)
     cfg = replace(cfg, batch=batch, rounds=rounds, seed=80001)
+    progress = slots[0].progress_reward
+    source = slots[0].reward.source if progress else SOURCE
+    previous_rounds = 0 if progress else 5
+    if progress:
+        if n != 64 or not training or rounds > 20:
+            raise ValueError("Progress experiment requires 64 slots and at most 20 rounds")
+        if not json.loads((p.CACHE / "reward-check.json").read_text())["passed"]:
+            raise ValueError("Progress reward has not passed the physical ranking check")
     destination = p.CACHE / "joint.pt"
     if training and destination.exists() and not resume_saved:
         raise FileExistsError(f"Use --resume to continue {destination}")
     saved = torch.load(
-        destination if resume_saved else p.JOINT_CACHE / SOURCE,
+        destination if resume_saved else p.JOINT_CACHE / source,
         map_location=dev,
         weights_only=True,
     )
@@ -49,30 +57,35 @@ def run_batches(
     if resume_saved:
         if (
             saved["experiment"] != p.CACHE.name
-            or saved["source"] != SOURCE
+            or saved["source"] != source
             or saved["num_envs"] != n
             or completed > rounds
             or saved["config"]["batch"] != batch
         ):
             raise ValueError("Incompatible continuation checkpoint")
+    elif progress:
+        if saved["round"] != 7 or saved["experiment"] != "batched64-v1":
+            raise ValueError("Expected fixed round_07.pt")
     elif saved["round"] != 5 or saved["experiment"] != "near-hole-reset-v1":
         raise ValueError("Expected original round 5")
     if saved["config"] | dict(batch=batch, rounds=rounds, seed=cfg.seed) != asdict(cfg):
         raise ValueError("Incompatible source hyperparameters")
-    for k, m in zip(("encoder", "decoder", "actor", "critic"), models):
+    warm_start = progress and not resume_saved
+    for k, m in zip(("encoder", "decoder", "actor", "critic"), models[:3] if warm_start else models):
         m.load_state_dict(saved[k])
-    for k, opt in zip(("joint_optimizer", "value_optimizer"), opts):
-        opt.load_state_dict(saved[k])
-    rng.bit_generator.state = saved["numpy_rng"]
+    if not warm_start:
+        for k, opt in zip(("joint_optimizer", "value_optimizer"), opts):
+            opt.load_state_dict(saved[k])
+        rng.bit_generator.state = saved["numpy_rng"]
+        torch.set_rng_state(saved["torch_rng"].cpu())
+        torch.cuda.set_rng_state(saved["cuda_rng"].cpu(), dev)
     print(
         "FAST_SOURCE",
-        str(destination.resolve()) if resume_saved else SOURCE,
-        dict(source_round=saved["round"], goal_round=5+rounds, completed_actions=old_actions),
+        str(destination.resolve()) if resume_saved else str(p.JOINT_CACHE / source),
+        dict(source_round=saved["round"], goal_round=previous_rounds+rounds, completed_actions=old_actions),
         [optimizer_step(o) for o in opts],
         flush=True,
     )
-    torch.set_rng_state(saved["torch_rng"].cpu())
-    torch.cuda.set_rng_state(saved["cuda_rng"].cpu(), dev)
     resume_rng = saved["action_rng"] if resume_saved else None
     seed_cursor = saved["next_seeds"] if resume_saved else {}
     summaries = saved.get("summaries", []) if resume_saved else []
@@ -89,7 +102,7 @@ def run_batches(
     resets = saved.get("resets", []) if resume_saved else []
     finished = saved.get("finished", []) if resume_saved else []
     del saved
-    if training and not completed:
+    if training and not completed and not progress:
         from .infra_regression import execution_batches
 
         check = execution_batches(
@@ -207,7 +220,7 @@ def run_batches(
                 attempts = 0
             if ep.transitions:
                 finished.append(
-                    plain(dict(p.episode_stats(ep, 5 + iteration + 1), slot=i, **eval_geometry(ep, env)))
+                    plain(dict(p.episode_stats(ep, previous_rounds + iteration + 1), slot=i, **eval_geometry(ep, env)))
                 )
             segment(ep, i, False)
             if regression:
@@ -237,6 +250,7 @@ def run_batches(
     handlers = {sig: signal.signal(sig, stop_after_update) for sig in (signal.SIGTERM, signal.SIGINT)} if training else {}
     try:
         for iteration in range(completed, cfg.rounds):
+            local_round = previous_rounds + iteration + 1
             reset_start, finished_start = len(resets), len(finished)
             counts, history_counts, wave_s, wave_actions = (
                 Counter(),
@@ -334,7 +348,7 @@ def run_batches(
                     opts,
                     renderer,
                     slots[0].sdf.to(dev),
-                    iteration + 6,
+                    local_round,
                     cfg,
                     rng,
                     parallel_training=True,
@@ -396,17 +410,36 @@ def run_batches(
                 total_reward=sum(t["reward"] for t in transitions),
                 online_pose_valid=valid_pose, online_pose_D_mm=err_sum / valid_pose if valid_pose else None,
             )
+            if progress:
+                delta = np.array([t["progress_reward"] for t in transitions])
+                summary.update(progress_sum=float(delta.sum()), progress_positive=int((delta>0).sum()),
+                               progress_negative=int((delta<0).sum()), progress_zero=int((delta==0).sum()))
             # Keep telemetry safe for weights_only checkpoint restore.
             summary = plain(summary)
             summaries.append(summary)
             print("FAST_UPDATE", summary, flush=True)
-            total_round = iteration + 6
-            scheduled = total_round > 7 and (total_round - 7) % 20 == 0
+            if progress and local_round % 5 == 0:
+                window = summaries[-5:]
+                done = [row for row in finished if local_round-5 < row["round"] <= local_round]
+                captured = [row for row in done if row["first_capture_step"] >= 1]
+                closest = min(done, key=lambda row: row["min_axial_abs_mm"], default=None)
+                print("PROGRESS_WINDOW", dict(
+                    first=local_round-4, last=local_round, finished=len(done), captured_finished=len(captured),
+                    capture=sum(row["capture"] for row in window), success=sum(row["precise_success"] for row in window),
+                    endings=dict(Counter(row["reason"] for row in done)),
+                    post_capture_median_mm={k: float(np.median([row[k] for row in captured])) if captured else None
+                                            for k in ("post_capture_max_advance_mm", "post_capture_end_advance_mm")},
+                    closest=None if closest is None else {k:closest[k] for k in ("seed","min_axial_step",
+                        "min_axial_abs_mm","xy_at_min_axial_mm","angle_at_min_axial_deg")},
+                ), flush=True)
+            scheduled = not progress and local_round > 7 and (local_round - 7) % 20 == 0
             if training and (scheduled or iteration + 1 == rounds or stop_requested):
                 tmp = destination.with_suffix(".tmp")
                 torch.save(
                     dict(
-                        source=SOURCE,
+                        source=source,
+                        reward_config=dict(version=slots[0].reward.experiment, dense_weight=slots[0].reward.dense_weight,
+                                           capture=1., success=1., progress_difference=progress),
                         experiment=p.CACHE.name,
                         num_envs=n,
                         cumulative_actions=old_actions,
@@ -414,7 +447,7 @@ def run_batches(
                         resets=resets,
                         finished=finished,
                         execution=dict(online=online, fragments=fragments),
-                        round=6 + iteration,
+                        round=local_round,
                         added_round=iteration + 1,
                         config=asdict(cfg),
                         next_seeds=next_seeds,
@@ -428,7 +461,7 @@ def run_batches(
                     ),
                     tmp,
                 )
-                ckpt = p.CACHE / f"round_{iteration + 6:02d}.pt"
+                ckpt = p.CACHE / f"round_{local_round:02d}.pt"
                 tmp.replace(ckpt)
                 link = destination.with_suffix(".link")
                 link.unlink(missing_ok=True)

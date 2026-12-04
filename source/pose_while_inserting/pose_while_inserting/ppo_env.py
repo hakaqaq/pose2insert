@@ -75,7 +75,8 @@ class RimResetFailure(RuntimeError):
 
 
 class AssemblyEnv:
-    def __init__(self, app, ctx, robot, socket, plug, faces, obs, *, stabilized=True, entry_reset=True, hybrid=False, scaled_hybrid=False, near_hole=False):
+    def __init__(self, app, ctx, robot, socket, plug, faces, obs, *, stabilized=True, entry_reset=True, hybrid=False, scaled_hybrid=False, near_hole=False, progress_reward=False):
+        self.progress_reward = progress_reward
         self.fast_reset = False
         self.trace = None
         self.combine_contact_reads = True
@@ -98,6 +99,9 @@ class AssemblyEnv:
         if hybrid:
             from .blind_00015 import HybridReward, ScaledHybridReward
             reward_type = ScaledHybridReward if scaled_hybrid else HybridReward
+        if progress_reward:
+            from .blind_00015 import ProgressReward
+            reward_type = ProgressReward
         self.reward = reward_type(plug_cad, cad_triangles('socket'), robot.device, self.cfg)
         self.experiment = "near-hole-reset-v1" if near_hole else self.reward.experiment
         self.sdf = FixtureSDF(self.reward.fixture_nodes)
@@ -215,6 +219,11 @@ class AssemblyEnv:
             self.reward.was_captured = self.reward.edge_state["captured"]
             if self.reward.was_captured:
                 raise RimResetFailure("Rim reset already satisfies capture")
+        if self.progress_reward:
+            try:
+                self.boundary["initial_score"] = self.reward.initialize_score(_matrix(*pose).numpy())
+            except ValueError as exc:
+                raise RimResetFailure(str(exc)) from exc
         self.start_physics_step = self.ctx.current_time_step_index
         self.in_prelude = False
         if self.fast_reset:

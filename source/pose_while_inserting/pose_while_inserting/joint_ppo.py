@@ -664,6 +664,8 @@ def episode_stats(e, round_id):
         total = sum(t["total_reward"] for t in tr)
         for k in ("sdf_reward", "dense_reward", "first_capture_reward", "success_reward"):
             extra[k] = sum(t[k] for t in tr)
+        if "progress_reward" in e.reward_fields:
+            extra["progress_reward"] = sum(t["progress_reward"] for t in tr)
         if "dense_reward_weighted" in e.reward_fields:
             extra["dense_reward_weighted"] = sum(t["dense_reward_weighted"] for t in tr)
         for k in ("first_capture", "first_success"):
@@ -892,6 +894,8 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None):
     CACHE = JOINT_CACHE / "near-hole-parallel-v1" if parallel else original
     if fast:
         CACHE = JOINT_CACHE / "fast-reset-parallel-v1" / (("batched64-v1" if len(slots)==64 else f"train-env{len(slots)}") if rollout_budget and rollout_budget[0] is not None else f"env{len(slots)}")
+    if fast and env.progress_reward:
+        CACHE = JOINT_CACHE / env.reward.experiment
     if evaluation:
         checkpoint, requested_seeds, directory, reference = evaluation
         checkpoint = Path(checkpoint).expanduser().resolve(strict=True)
@@ -1027,7 +1031,7 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None):
         return
     weights = torch.load(checkpoint if evaluation else CACHE / "joint.pt", map_location=dev, weights_only=True)
     if evaluation:
-        if weights["experiment"] != "batched64-v1" or Config(**weights["config"]) != replace(c, **{k: weights["config"][k] for k in ("seed", "rounds", "batch")}):
+        if weights["experiment"] != (env.reward.experiment if env.progress_reward else "batched64-v1") or Config(**weights["config"]) != replace(c, **{k: weights["config"][k] for k in ("seed", "rounds", "batch")}):
             raise ValueError("Incompatible fast policy checkpoint configuration")
         print("EVAL_SOURCE", checkpoint, weights["round"], requested_seeds, flush=True)
     if parallel and not evaluation and weights["added_round"] != c.rounds:
@@ -1068,5 +1072,27 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None):
         csvout("evaluation.csv", stats)
         csvout("pose_controls.csv", controls)
 
+    if evaluation and env.progress_reward:
+        from .progress_check import cached, discounted
+        comparison = []
+        baseline = (JOINT_CACHE / env.reward.source).parent / "validation"
+        for seed, row in zip(seeds, stats, strict=True):
+            for number in (7, 27):
+                src = baseline / f"{number:02d}"
+                with (src / "evaluation.csv").open() as stream:
+                    old = next(x for x in csv.DictReader(stream) if int(x["seed"]) == seed)
+                replay = cached(env, src, seed)
+                old.update({k:v for k,v in replay.items() if k!="initial"})
+                comparison.append(old)
+            with np.load(CACHE / f"eval_{seed}.npz") as data:
+                G = discounted(data["reward"]) if "reward" in data else 0.
+            comparison.append(dict(row, G=G))
+        # All G columns use signed progress plus the same once-only events.
+        # Exclude old absolute returns from this comparison.
+        keys = ("round","seed","handoff","steps","reason","G","first_capture_step","first_success_step",
+                "post_capture_max_advance_mm","post_capture_end_advance_mm","min_axial_abs_mm",
+                "min_axial_step","xy_at_min_axial_mm","angle_at_min_axial_deg",
+                "axial_mm","lateral_mm","angle_deg","lip_N","net_N")
+        csvout("paired_validation.csv", [{k:r.get(k) for k in keys} for r in comparison])
     if mode == "continue-eval":
         summarize_rollouts(CACHE)
