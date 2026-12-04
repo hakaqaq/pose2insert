@@ -1165,3 +1165,25 @@ python -u scripts/run_00015.py --joint-ppo near-hole-parallel-train --num-envs 6
 按独占墙钟计，第二轮相对第一轮增加最多的阶段依次为 无梯度前缀重放 +28.28 s、满历史采集 +20.29 s、在线重建 +8.75 s。总时间差还包括 reset、初始化次数与短历史工作量的变化。
 
 首帧阶段占两轮采集的 22.5%。本轮保留原有单槽全库分块，并行优化集中在不同 episode 的前缀模型调用。各回合仍有独立 CAD 视图、实测开度与显式评分。
+
+### batched64-v1 长训和独立评估
+
+从总轮号 7 接续至 107，实验内目标为 102 个 PPO batch。一个 batch 收集全场至少 4096 个实际动作，在线合批 8、片段微批量 4。物理配置、64 槽训练随机流（80001 起）、学习率及辅助损失沿用第 7 轮。每轮记入 updates.csv 和 episodes.csv。完整权重在第 27、47、67、87、107 轮写入后原子更新 joint.pt。SIGTERM/SIGINT 在完成更新后补存；非正常退出从最近一次完整保存恢复，此后的未保存轮次重算。进程内跨批保持现场，重启从保存的每槽下一 seed 重新 reset。
+
+验证固定为 21001–21016，测试固定为 22001–22032。每个指定 seed 尝试一次，reset 失败计入分母。先执行 round_07 验证基线，再开始训练；结束后分别验证五个保存节点。以全部 16 次尝试的精密成功数选模，同分选较晚轮次。独立测试对第 7 轮及选中模型各用相同 32 个 seed。选中模型的轨迹同时用于保持初值、训练前和训练后感知对照。
+
+在 pose2insert 环境及项目根目录中运行以下命令。首次启动和断点恢复使用同一入口，进程锁位于实验目录。
+
+```bash
+d="$HOME/.cache/pose_while_inserting/joint-ppo/fast-reset-parallel-v1/batched64-v1"
+nohup setsid env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 python -u scripts/long_00015.py >> "$d/long-run.log" 2>&1 </dev/null &
+tail -f "$d/long-run.log"
+```
+
+单独复现验证基线时可指定另一个输出目录。确定性动作取 tanh(mean)，运行使用快速 reset；可用 --pose-reference 指向早期感知权重，沿同一条实测轨迹重放。
+
+```bash
+python scripts/run_00015.py --joint-ppo near-hole-parallel-evaluate --headless --enable_cameras \
+  --checkpoint "$d/round_07.pt" --eval-seeds $(seq 21001 21016) --result-dir "$d/validation/07-repeat" \
+  --kit_args="--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+```

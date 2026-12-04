@@ -151,7 +151,7 @@ def exercise(app, sim_ctx, robot, socket, plug, steps):
     print("FR3_OK", flush=True)
 
 
-def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, touch=False, observe=False, rgb=False, mask_clip=None, reset_frames=False, sequences=False, joint_ppo=None, num_envs=None, rollout_budget=None):
+def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, touch=False, observe=False, rgb=False, mask_clip=None, reset_frames=False, sequences=False, joint_ppo=None, num_envs=None, rollout_budget=None, evaluation=None):
     insert = insert or touch or sequences or bool(joint_ppo)
     grasp = grasp or insert or observe
     cfg = (SceneConfig(disable_plug_gravity=False, dt=1/240, contact_offset=0.00025)
@@ -251,7 +251,8 @@ def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, tou
                     env.diagnose_slip()
                 else:
                     from .joint_ppo import run
-                    run(env, joint_ppo)
+                    env.fast_reset = evaluation is not None
+                    run(env, joint_ppo, evaluation=evaluation)
             finally:
                 env.close()
             return

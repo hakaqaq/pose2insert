@@ -7,6 +7,7 @@ from functools import partial
 import csv
 import json
 import os
+import signal
 from .infra_timing import ExclusiveWall
 from time import perf_counter
 
@@ -15,7 +16,7 @@ import torch
 
 from . import joint_ppo as p
 from .parallel_scene import ModelRequests, dispatch_models, greenlets
-from .parallel_train import SOURCE, optimizer_step, plain
+from .parallel_train import SOURCE, optimizer_step, plain, eval_geometry
 
 
 def run_batches(
@@ -65,7 +66,8 @@ def run_batches(
     rng.bit_generator.state = saved["numpy_rng"]
     print(
         "FAST_SOURCE",
-        str(destination) if resume_saved else SOURCE,
+        str(destination.resolve()) if resume_saved else SOURCE,
+        dict(source_round=saved["round"], goal_round=5+rounds, completed_actions=old_actions),
         [optimizer_step(o) for o in opts],
         flush=True,
     )
@@ -180,6 +182,7 @@ def run_batches(
 
         attempts = 0
         while True:
+            attempts_started[iteration] += 1
             next_seeds[i] = cfg.seed + seq + n
             ep = p.collect(
                 env,
@@ -204,7 +207,7 @@ def run_batches(
                 attempts = 0
             if ep.transitions:
                 finished.append(
-                    plain(dict(p.episode_stats(ep, 5 + iteration + 1), slot=i))
+                    plain(dict(p.episode_stats(ep, 5 + iteration + 1), slot=i, **eval_geometry(ep, env)))
                 )
             segment(ep, i, False)
             if regression:
@@ -224,8 +227,17 @@ def run_batches(
         else:
             pending[i] = req
 
+    attempts_started = Counter()
+    stop_requested = False
+    def stop_after_update(signum, frame):
+        nonlocal stop_requested
+        stop_requested = True
+        print("STOP_REQUESTED", signum, "saving at update boundary", flush=True)
+
+    handlers = {sig: signal.signal(sig, stop_after_update) for sig in (signal.SIGTERM, signal.SIGINT)} if training else {}
     try:
         for iteration in range(completed, cfg.rounds):
+            reset_start, finished_start = len(resets), len(finished)
             counts, history_counts, wave_s, wave_actions = (
                 Counter(),
                 Counter(),
@@ -363,9 +375,34 @@ def run_batches(
                     crossed_segments=sum(e.update_start > 0 for e in segments),
                 )
             )
+            outcomes = Counter(r["status"] for r in resets[reset_start:])
+            ends = finished[finished_start:]
+            transitions = [t for e in segments for t in e.transitions[e.update_start:]]
+            err_sum = valid_pose = 0
+            for e in segments:
+                for t in range(e.update_start, len(e.transitions)):
+                    if e.status[t] == "ok":
+                        mm, rad = p.pose_errors(np.asarray(e.online_pose[t], dtype=float)[None], e.d["label_pose"][t])
+                        err_sum += float(1000 * np.hypot(mm[0], p.GRIP_Z * rad[0]))
+                        valid_pose += 1
+            summary.update(
+                reset_outcomes=dict(outcomes), reset_resolved=sum(outcomes.values()),
+                reset_started=attempts_started[iteration],
+                ended=len(ends), endings=dict(Counter(e["reason"] for e in ends)),
+                continuing_episodes=len(ready), in_prelude=sum(slots[i].in_prelude for i in pending),
+                capture=sum(t["first_capture_reward"] for t in transitions),
+                precise_success=sum(t["success_reward"] for t in transitions),
+                dense_weighted=sum(t["dense_reward_weighted"] for t in transitions),
+                total_reward=sum(t["reward"] for t in transitions),
+                online_pose_valid=valid_pose, online_pose_D_mm=err_sum / valid_pose if valid_pose else None,
+            )
+            # Keep telemetry safe for weights_only checkpoint restore.
+            summary = plain(summary)
             summaries.append(summary)
             print("FAST_UPDATE", summary, flush=True)
-            if training:
+            total_round = iteration + 6
+            scheduled = total_round > 7 and (total_round - 7) % 20 == 0
+            if training and (scheduled or iteration + 1 == rounds or stop_requested):
                 tmp = destination.with_suffix(".tmp")
                 torch.save(
                     dict(
@@ -403,9 +440,13 @@ def run_batches(
             p.csvout("episodes.csv", finished)
             segments.clear()
             version += 1
+            if stop_requested:
+                break
         if regression and not (carried and summaries[-1]["crossed_segments"]):
             raise RuntimeError("No physical episode continued into the second update")
     finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
         for worker in workers:
             if not worker.dead:
                 worker.throw(gr.GreenletExit)

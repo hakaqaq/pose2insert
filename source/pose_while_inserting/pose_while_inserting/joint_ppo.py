@@ -238,10 +238,13 @@ def value_at(critic, d, t):
 
 def csvout(name, rows):
     if rows:
-        with (CACHE / name).open("w", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=rows[0])
+        dest = CACHE / name
+        tmp = dest.with_suffix(".tmp.csv")
+        with tmp.open("w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=dict.fromkeys(k for row in rows for k in row))
             w.writeheader()
             w.writerows(rows)
+        tmp.replace(dest)
 
 
 @torch.no_grad()
@@ -880,7 +883,7 @@ def summarize_previous_rounds():
     csvout("prior_rounds.csv", rows)
 
 
-def run(env, mode, *, slots=None, rollout_budget=None):
+def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None):
     global CACHE
     mode = mode.removeprefix("hybrid-")
     original = JOINT_CACHE / env.experiment
@@ -889,6 +892,10 @@ def run(env, mode, *, slots=None, rollout_budget=None):
     CACHE = JOINT_CACHE / "near-hole-parallel-v1" if parallel else original
     if fast:
         CACHE = JOINT_CACHE / "fast-reset-parallel-v1" / (("batched64-v1" if len(slots)==64 else f"train-env{len(slots)}") if rollout_budget and rollout_budget[0] is not None else f"env{len(slots)}")
+    if evaluation:
+        checkpoint, requested_seeds, directory, reference = evaluation
+        checkpoint = Path(checkpoint).expanduser().resolve(strict=True)
+        CACHE = Path(directory).expanduser().resolve()
     CACHE.mkdir(parents=True, exist_ok=True)
     continuing = mode in ("continue", "continue-eval")
     c = replace(Config(), rounds=20, batch=1024, seed=70001) if parallel else Config()
@@ -1018,33 +1025,46 @@ def run(env, mode, *, slots=None, rollout_budget=None):
             )
             tmp.replace(CACHE / "joint.pt")
         return
-    weights = torch.load(CACHE / "joint.pt", map_location=dev, weights_only=True)
-    if parallel and weights["added_round"] != c.rounds:
+    weights = torch.load(checkpoint if evaluation else CACHE / "joint.pt", map_location=dev, weights_only=True)
+    if evaluation:
+        if weights["experiment"] != "batched64-v1" or Config(**weights["config"]) != replace(c, **{k: weights["config"][k] for k in ("seed", "rounds", "batch")}):
+            raise ValueError("Incompatible fast policy checkpoint configuration")
+        print("EVAL_SOURCE", checkpoint, weights["round"], requested_seeds, flush=True)
+    if parallel and not evaluation and weights["added_round"] != c.rounds:
         raise ValueError("Final parallel evaluation requires the last completed continuation round")
     for k, m in zip(("encoder", "decoder", "actor", "critic"), models):
         m.load_state_dict(weights[k])
         m.eval()
-    _, old_enc, old_dec = load_model(DIRECTORY, "stability_temporal_best.pt", dev)
-    before_path = "near-hole-reset-v1/joint.pt" if parallel else "continuation/joint.pt"
-    before = torch.load(JOINT_CACHE / before_path, map_location=dev, weights_only=True)
-    old_enc.load_state_dict(before["encoder"])
-    old_dec.load_state_dict(before["decoder"])
-    old_enc.eval()
-    old_dec.eval()
+    before = None
+    if not evaluation or reference:
+        _, old_enc, old_dec = load_model(DIRECTORY, "stability_temporal_best.pt", dev)
+        before_path = (Path(reference).expanduser() if evaluation else JOINT_CACHE /
+                       ("near-hole-reset-v1/joint.pt" if parallel else "continuation/joint.pt"))
+        previous = torch.load(before_path, map_location=dev, weights_only=True)
+        old_enc.load_state_dict(previous["encoder"])
+        old_dec.load_state_dict(previous["decoder"])
+        before = (old_enc.eval(), old_dec.eval())
     stats = []
     controls = []
     seeds = env.cfg.evaluation_seeds
     if parallel:
         from .parallel_train import NEW_SEEDS, eval_geometry
         seeds = (*seeds, *NEW_SEEDS)
+    if evaluation:
+        seeds = requested_seeds
     for seed in seeds:
         e = collect(env, models, renderer, library, extractor, bg, seed, env.cfg.horizon - 1, True)
         e.save("eval")
         row = episode_stats(e, "eval")
         if parallel:
             row.update(split="new" if seed in NEW_SEEDS else "regression", **eval_geometry(e, env))
+        if evaluation:
+            row.update(split="specified", checkpoint=str(checkpoint), round=weights["round"],
+                       reset_error=getattr(e, "reset_error", None), handoff=e.init_id >= 0)
+            print("EVAL_RESULT", seed, row["steps"], row["reason"], row["first_success_step"], flush=True)
         stats.append(row)
-        controls.extend(pose_controls(e, models, (old_enc, old_dec), renderer))
+        if before:
+            controls.extend(pose_controls(e, models, before, renderer))
         csvout("evaluation.csv", stats)
         csvout("pose_controls.csv", controls)
 
