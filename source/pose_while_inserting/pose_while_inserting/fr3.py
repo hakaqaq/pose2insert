@@ -152,6 +152,12 @@ def exercise(app, sim_ctx, robot, socket, plug, steps):
 
 
 def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, touch=False, observe=False, rgb=False, mask_clip=None, reset_frames=False, sequences=False, joint_ppo=None, num_envs=None, rollout_budget=None, evaluation=None, progress_reward=False, execution_mode='nominal', execution_comparison=False, training_paths=None, log_force_only=False, reset_distribution='original'):
+    zero_hold = joint_ppo == "near-hole-zero-hold"
+    if zero_hold:
+        joint_ppo = "near-hole-parallel-evaluate"
+        progress_reward, reset_distribution = True, "success_neighborhood"
+        if execution_mode != "nominal" or log_force_only:
+            raise ValueError("Zero-action check uses Nominal with the original physical protections")
     insert = insert or touch or sequences or bool(joint_ppo)
     grasp = grasp or insert or observe
     cfg = (SceneConfig(disable_plug_gravity=False, dt=1/240, contact_offset=0.00025)
@@ -227,7 +233,11 @@ def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, tou
                             stabilized=joint_ppo not in ('check', 'slip-check'),
                             entry_reset=joint_ppo in ('train', 'evaluate', 'continue', 'continue-eval', 'reset-check', 'reward-check', 'hybrid-check', 'hybrid-train', 'hybrid-continue', 'hybrid-evaluate', 'hybrid-parallel-evaluate', 'hybrid-progress-check'))
             try:
-                if joint_ppo == "hybrid-progress-check":
+                if zero_hold:
+                    from .execution_check import zero_action_hold
+                    env.fast_reset = True
+                    zero_action_hold(env)
+                elif joint_ppo == "hybrid-progress-check":
                     from .progress_check import check
                     env.fast_reset = True
                     check(env)

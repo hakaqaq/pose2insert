@@ -173,3 +173,35 @@ def confirm_capture(checkpoint, directory):
     assert [int(r["seed"]) for r in rows] == list(range(21001,21005))
     return dict(handoffs=sum(r["handoff"] == 'True' for r in rows),
                 captures=sum(int(r["first_capture_step"]) > 0 for r in rows))
+
+
+@torch.no_grad()
+def zero_action_hold(env):
+    """Seed 35082, ordinary success-neighborhood handoff, 64 zero Nominal commands."""
+    from .ppo_env import CACHE
+
+    seed = 35082
+    env.reset(seed)
+    start = env.contact_snapshot()
+    initial_tcp = vec(env.measured())
+    env.effort_trace = []
+    actions, forces, reasons = [], [], []
+    for _ in range(64):
+        action = np.zeros(6, dtype=np.float32)
+        _, _, term, trunc, info = env.step(action)
+        actions.append(action)
+        forces.append([info['net_N'], info['lip_N'], info['hand_N'], *env.contacts()[0]])
+        reasons.append(info['reason'])
+        if term or trunc:
+            break
+    rows, env.effort_trace = env.effort_trace, None
+    path = CACHE / 'oracle-easy-v1/zero-hold'
+    path.mkdir(parents=True, exist_ok=True)
+    dest = path / f'{seed}.npz'
+    np.savez_compressed(dest, **{k: np.stack([r[k] for r in rows]) for k in rows[0]},
+        actions=actions, forces=forces, reasons=reasons, initial_tcp_F=initial_tcp,
+        initial_plug_F=np.r_[np.array(start['plug_pos_F_mm']) / 1000, start['plug_quat_F_wxyz']],
+        T_W_F=env.T_W_F, T_W_B=_matrix(env.robot.data.root_link_pos_w, env.robot.data.root_link_quat_w).numpy(),
+        gravity_W=env.ctx.cfg.gravity, plug_mass_kg=env.plug.root_physx_view.get_masses().item(),
+        dt=env.ctx.get_physics_dt(), success_action=env.reward.success_step)
+    print("ZERO_HOLD", dest, len(actions), len(rows), reasons[-1], flush=True)

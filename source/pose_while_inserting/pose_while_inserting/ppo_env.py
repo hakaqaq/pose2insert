@@ -84,6 +84,7 @@ class AssemblyEnv:
         self.log_force_only = log_force_only
         self.execution_mode = execution_mode
         self.execution_probe = None
+        self.effort_trace = None
         self.progress_reward = progress_reward
         self.fast_reset = False
         self.trace = None
@@ -640,6 +641,17 @@ class AssemblyEnv:
             self.ctx.step(render=False)
         for entity in (r, self.socket, self.plug):
             entity.update(self.ctx.get_physics_dt())
+        if self.effort_trace is not None:
+            # Inputs to this completed physics tick, and the resulting measured state.
+            self.effort_trace.append(dict(
+                tick=self.ctx.current_time_step_index, action_index=self.count+1,
+                desired_F=vec(self.desired), tcp_before_B=tcp_b[0].tolist(),
+                tcp_after_F=vec(self.measured()), plug_after_F=vec(subtract_frame_transforms(
+                    *self.fixture, self.plug.data.root_link_pos_w, self.plug.data.root_link_quat_w)),
+                target_B=target_b[0].tolist(), velocity_B=velocity[0].tolist(),
+                J_B=J[0].tolist(), gravity=gravity[0].tolist(), command=tau[0].tolist(),
+                actuation=rv.get_dof_actuation_forces()[0, arm].tolist()))
+
 
     def target_base(self):
         # Preserve the physical reset prelude. Only policy execution changes.

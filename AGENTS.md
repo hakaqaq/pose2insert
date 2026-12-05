@@ -17,6 +17,8 @@
 
 ## 当前阶段
 
+成功邻域 seed 35082 的严格零动作检查已完成。Nominal 64 周期内实际 TCP 与 Plug 均沿装配方向移动约 0.504 mm，零动作第 40 步达到精密成功。入口 `--joint-ppo near-hole-zero-hold` 只作物理诊断。力矩、速度对照和解释边界见 README。
+
 独立基准 `oracle-easy-v1` 已完成。success_neighborhood 用实际交接残差验收，真值 Actor 使用冻结的 RGB Encoder，并从新 Actor/Critic 和空 Adam 开始。五轮 20,544 个动作，探索中首次精密成功 65 次；固定 35081–35088 的确定性精密成功由 6/8 降至 0/8。工作基线仍为 nominal-progress-v1/round_05.pt。命令、逐轮数据和同刻误差见 README。
 
 已完成 oracle-learning-diagnostic-v1 的归档奖励复算、单批配对更新和八个物理回归。真值纠偏整回合回报在两种 SAPU 记账下均优于退离 Actor；较小 Actor 学习率保住了早期推进，两个分支精密成功均为 0/4。工作基线和默认奖励保持原配置。入口与数据见 README。

@@ -282,6 +282,12 @@ python scripts/run_00015.py "${args[@]}" --joint-ppo near-hole-parallel-evaluate
 
 初始、最终 checkpoint 分别为 `oracle-easy-v1/round_00.pt` 和 `round_05.pt`，本实验的 `joint.pt` 指向后者。训练前后评估进程分别耗时 7 分 58 秒、8 分 01 秒。逐轮数据在 `updates.csv`，实际交接在 `resets.json`，评估在 `before/` 和 `after/`。本机此次运行先通过 `source /tmp/p15env.sh` 激活环境并设置已有的 NVIDIA 动态库搜索路径。
 
+**严格零动作检查（seed 35082）。** 在相同成功邻域重新物理 reset，交接实测轴向残差 0.3557 mm（此前评估 0.3570 mm）。跳过 Actor，连续下发 64 个六维全零动作，完成 320 个物理子步。目标在每个周期开始与实测 TCP 重合，随后 5 个子步固定。Fixture Z 上 TCP 下降 0.5037 mm、Plug 下降 0.5035 mm，第 40 个动作触发原精密成功，末态轴向残差 −0.1478 mm。全程 Plug–Socket 合力与法向载荷和均为零，双指载荷 2.565–2.574 N。手内 CAD 原点相对 TCP 的净平移为 0.0033 mm。
+
+最后 32 个动作中，从实际下发力矩减去机器人自身重力项，再通过 TCP 雅可比转置最小二乘折算的修正力，沿 Fixture +Z 平均为 0.1828 N。独立 Plug 质量 0.019 kg，重力沿 Fixture Z 分量为 −0.1827 N。控制器读取机器人 articulation 的重力项，夹持载荷由反馈承担。每周期重设位置参考使上一周期积累的静差归零。OSC 使用的轴向速度 `J qdot` 平均 −1.869 mm/s，同窗 TCP 位姿差分 −0.567 mm/s。这一速度差的来源仍待分辨。结果支持持物状态下的零动作下移，尚未通过独立的载荷补偿对照量化各因素。
+
+复现命令为 `python scripts/run_00015.py --headless --enable_cameras "--kit_args=--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official" --joint-ppo near-hole-zero-hold`。每物理子步的期望/实测位姿、OSC 速度、雅可比、重力力矩、指令与 PhysX 驱动力矩读回在 `oracle-easy-v1/zero-hold/35082.npz`。其中 `forces` 按策略步记录 Plug–Socket 峰值合力、峰值法向载荷和、手部–Socket 峰值法向载荷、步末左/右夹持法向载荷，单位 N。
+
 ## 当前机器与版本
 
 部署机器：`rlc123@192.168.0.106`（SSH 别名 `rlc123`）。以下命令在该机器执行。
