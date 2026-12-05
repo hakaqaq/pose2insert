@@ -16,6 +16,8 @@
 复用现有 Isaac Sim 安装和 Isaac Lab 源码。常规研究代码在本项目中实现，优先使用现有配置、公开接口和外部子类。核心版本升级或上游修改按明确的任务处理。
 
 ## 当前阶段
+
+已完成 near-goal-curriculum-v1 的五轮混合课程和固定 seed 评估。精密成功为零，原孔口回归捕获从 4/4 降为 0/4。后续工作基线仍为 nominal-progress-v1/round_05.pt，使用 Nominal 和原 4 N / 6 N 终止条件。实验结果与复现命令见 README。
 `nominal-force-log-v1` 的策略阶段只记录任务载荷越线。五轮新采集 20,590 个 Nominal 动作，20,516 个参与当前参数联合重放。首次 Capture 65 次，精密 Success 0 次。固定回归交接 4/4，Capture 0/4，Success 0/4。
 独立实验 `nominal-progress-v1` 已完成五轮，最新权重为本地第 5 轮。本实验总共采集 20,655 个动作，当前参数有效重放并参与联合更新 20,654 个，首次捕获 130 次，精密成功 0 次。四个固定回归 seed 交接 4/4，捕获 4/4，精密成功 0/4。
 00015 联合策略仿真默认 Nominal + 现有 OSC；每次从实测 TCP 生成一个目标并保持五个子步。历史 Leaky PLAI 通过 `--execution-mode leaky` 复现。差分奖励训练暂停于第 11 轮。冻结策略执行对照存放在 `nominal-execution-v1`；诊断续行只用于仿真对照。

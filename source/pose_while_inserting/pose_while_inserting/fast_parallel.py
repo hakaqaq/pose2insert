@@ -37,6 +37,8 @@ def run_batches(
     if not training:
         rounds, batch = (2, 8 * n) if regression else (1, 16 * n)
     cfg = replace(cfg, batch=batch, rounds=rounds, seed=80001)
+    mixed = slots[0].reset_distribution == "mixed"
+    target_kl = .01 if mixed else None
     progress = slots[0].progress_reward
     source = slots[0].reward.source if progress else SOURCE
     fork = bool(training_paths and training_paths[2])
@@ -64,7 +66,8 @@ def run_batches(
         if training_paths:
             source = saved["source"]
         if (
-            saved["experiment"] != p.CACHE.name
+            saved.get("reset_distribution", "original") != slots[0].reset_distribution
+            or saved["experiment"] != p.CACHE.name
             or saved.get("log_force_only", False) != slots[0].log_force_only
             or saved.get("execution_mode", "leaky") != slots[0].execution_mode
             or saved["source"] != source
@@ -117,6 +120,14 @@ def run_batches(
     resets = saved.get("resets", []) if resume_saved else []
     finished = saved.get("finished", []) if resume_saved else []
     del saved
+    if mixed:
+        from .execution_check import policy_probe
+        for module in models:
+            module.eval()
+        if not completed:
+            initial_probe = policy_probe(models, renderer, p.CACHE, "initial",
+                                         p.JOINT_CACHE / "nominal-force-log-v1/round_05.pt")
+            print("INITIAL_PROBE", initial_probe, flush=True)
     if training and not completed and not progress:
         from .infra_regression import execution_batches
 
@@ -147,7 +158,7 @@ def run_batches(
     def record(i, ep, status):
         env = slots[i]
         data = dict(
-            slot=i,
+            slot=i, reset_source=env.reset_source,
             seed=ep.seed,
             status=status,
             physics_steps=env.ctx.current_time_step_index - env.reset_tick,
@@ -156,7 +167,7 @@ def run_batches(
         )
         data.update(env.near_sample, **env.boundary)
         if status == "handoff":
-            assert env.reward.capture_step < 0 and env.reward.success_step < 0
+            assert env.reward.capture_step == (0 if env.goal_reset else -1) and env.reward.success_step < 0
             assert env.count == 0 and not env.previous.any() and ep.status[0] == "ok"
         # The same JSON values go to telemetry and the weights-only checkpoint.
         text = json.dumps(data)
@@ -369,7 +380,7 @@ def run_batches(
                     parallel_training=True,
                     gradient_probe=False,
                     prefix_width=online,
-                    fragment_width=fragments,
+                    fragment_width=fragments, target_kl=target_kl,
                     timing=clock,
                 )
             slots[0].sdf.cpu()
@@ -434,6 +445,34 @@ def run_batches(
                 summary.update(progress_sum=float(delta.sum()), progress_positive=int((delta>0).sum()),
                                progress_negative=int((delta<0).sum()), progress_zero=int((delta==0).sum()))
             # Keep telemetry safe for weights_only checkpoint restore.
+            if mixed:
+                for module in models:
+                    module.eval()
+                axis = policy_probe(models, renderer, p.CACHE, local_round)
+                summary['probe_axis'] = axis
+                for source_name in ('near_goal', 'original_near_hole'):
+                    rr = [r for r in resets[reset_start:] if r.get('reset_source') == source_name]
+                    subset = [e for e in segments if e.difficulty == source_name]
+                    tt = [t for e in subset for t in e.transitions[e.update_start:]]
+                    ee = [r for r in ends if r['difficulty'] == source_name]
+                    depth = []
+                    for e in subset:
+                        ids = slice(e.update_start, len(e.transitions)+1)
+                        tcp = e.d["label_T_F_TCP"][ids]
+                        z = 1000*(tcp[:,2,3] + (tcp[:,2,:3]*e.d["label_pose"][ids,:3]).sum(1))
+                        depth.append((float(np.abs(z).min()), float(z[0]-z.min()), float(z[0]-z[-1])))
+                    summary[source_name] = dict(reset_resolved=len(rr),
+                        segment_min_abs_axial_mm=min((x[0] for x in depth),default=None),
+                        segment_max_advance_mm=max((x[1] for x in depth),default=None),
+                        segment_mean_net_advance_mm=float(np.mean([x[2] for x in depth])) if depth else None, handoffs=sum(r['status']=='handoff' for r in rr),
+                        initial_captured=sum(r.get('initial_captured',False) and r['status']=='handoff' for r in rr),
+                        actions=len(tt), capture=sum(t['first_capture_reward'] for t in tt),
+                        success=sum(t['success_reward'] for t in tt), reward=sum(t['reward'] for t in tt),
+                        endings=dict(Counter(r['reason'] for r in ee)),
+                        axial_min_mm=min((r['min_axial_abs_mm'] for r in ee), default=None))
+                probe_check = all(x > 0 for x in axis)
+            else:
+                probe_check = False
             summary = plain(summary)
             summaries.append(summary)
             print("FAST_UPDATE", summary, flush=True)
@@ -452,11 +491,12 @@ def run_batches(
                         "min_axial_abs_mm","xy_at_min_axial_mm","angle_at_min_axial_deg")},
                 ), flush=True)
             scheduled = not progress and local_round > 7 and (local_round - 7) % 20 == 0
-            if training and (scheduled or iteration + 1 == rounds or stop_requested):
+            if training and (scheduled or iteration + 1 == rounds or stop_requested or probe_check):
                 tmp = destination.with_suffix(".tmp")
                 torch.save(
                     dict(
                         log_force_only=slots[0].log_force_only, source=source, execution_mode=slots[0].execution_mode,
+                        reset_distribution=slots[0].reset_distribution, target_kl=target_kl,
                         reward_config=dict(version=slots[0].reward.experiment, dense_weight=slots[0].reward.dense_weight,
                                            capture=1., success=1., progress_difference=progress),
                         experiment=p.CACHE.name,
@@ -482,10 +522,20 @@ def run_batches(
                 )
                 ckpt = p.CACHE / f"round_{local_round:02d}.pt"
                 tmp.replace(ckpt)
-                link = destination.with_suffix(".link")
-                link.unlink(missing_ok=True)
-                os.symlink(ckpt.name, link)
-                link.replace(destination)
+                if probe_check:
+                    from .execution_check import confirm_capture
+                    counts = confirm_capture(ckpt, p.CACHE / f"regression_{local_round:02d}")
+                    summary["probe_regression"] = counts
+                    if counts["handoffs"] == 4 and counts["captures"] == 0:
+                        stop_requested = True
+                    elif iteration + 1 < rounds and not stop_requested:
+                        ckpt.unlink()
+                        ckpt = None
+                if ckpt is not None:
+                    link = destination.with_suffix(".link")
+                    link.unlink(missing_ok=True)
+                    os.symlink(ckpt.name, link)
+                    link.replace(destination)
             clock.use("other")
             summary["save_s"] = clock.totals["save"]
             p.csvout("updates.csv", summaries)

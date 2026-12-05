@@ -129,6 +129,41 @@ python scripts/run_00015.py "${args[@]}" --joint-ppo near-hole-parallel-evaluate
 
 分叉恢复四个网络、两个 Adam 和随机流。进程从新 reset 开始，训练轮次和采样数从零计；本实验中断后将 `--fork-from 路径` 换成 `--resume`，保留原目标总轮数。
 
+### 近目标混合课程与联合 PPO 的 KL 停更
+
+`near-goal-curriculum-v1` 从 `nominal-progress-v1/round_05.pt` 分叉，恢复四个网络和两套 Adam（均从 step 356 开始），沿用 Nominal、差分奖励及原力门限。每次 reset 用独立 seed 派生流以 80% 概率选近目标，其余使用原近孔口采样流。近目标 h 为相对最终装配的 1–2 mm；按当前深度和随机侧向，用 Plug CAD 顶点查询 Fixture 距离，收缩小角扰动，从自由侧放置并用 OSC 就位。交接检查包括有效双侧夹持、五个物理步 0.05–0.50 N 侧壁承载、手部接触检查、实际 h 和触觉初始化。已捕获初态用事件步号 0 标记为已消耗，首帧真实状态初始化差分得分。
+
+六维高斯的 KL(old || new) 使用当批实发动作的压缩前分布参数，在当前参数重放时求各维之和，再对当前有效 minibatch 取均值。超过 0.015 时丢弃该 minibatch 的联合梯度，本轮后续只更新 Critic。PPO clip 为 0.2。每轮四条固定历史各重放前 20 帧；四组平均轴向动作均上抬时触发物理回归。
+
+| 轮 | 真实动作 | 联合更新样本 | 停更 minibatch / KL | 联合 / Critic 更新 | Actor 新 Capture / Success |
+|---|---:|---:|---:|---:|---:|
+| 1 | 4150 | 2734 | 46 / 0.02590 | 45 / 69 | 17 / 0 |
+| 2 | 4124 | 1150 | 21 / 0.01581 | 20 / 71 | 3 / 0 |
+| 3 | 4096 | 395 | 8 / 0.01735 | 7 / 70 | 1 / 0 |
+| 4 | 4113 | 115 | 3 / 0.01676 | 2 / 71 | 4 / 0 |
+| 5 | 4129 | 472 | 9 / 0.01707 | 8 / 69 | 9 / 0 |
+
+累计 20,612 个真实动作，5,182 个完成联合前向重放，4,866 个用于联合更新，15,746 个因 KL 停更未用于联合更新，非法重放排除 0。Critic 使用全批。训练进程用时 25 分 28 秒。近目标 / 原孔口动作 14,160 / 6,452，发起 reset 106 / 38，交接 100 / 38，另有两个近目标 reset 失败，四个仍在前奏。所有 34 次新 Capture 都来自原孔口，训练精密 Success 为 0。完整训练权重为本实验 `round_05.pt`，`joint.pt` 指向它。
+
+冻结基线和最终策略分别在近目标 33081–33088 上交接 7/8，精密 Success 均为 0/8。33085 两次均因实际剩余距离 0.985 mm 未交接。最终模型在其余七回合最接近轴向目标的采样时刻，轴向残差绝对值为 0.001–0.019 mm，同刻横向偏差为 0.565–0.619 mm，姿态误差为 0.436–1.835°。原孔口 21001–21004 的 Capture 从 4/4 降至 0/4，两者精密 Success 均为 0/4。最终原孔口回归四个回合都达到时限。工作基线继续使用原 Nominal 权重。
+
+固定历史上，旧感知配旧 / 新 Actor 的平均归一化 Z 动作为 −0.04695 / +0.20945，新感知配旧 / 新 Actor 为 −0.04111 / +0.21046。新 Actor 在两种感知下均 80/80 上抬。41 维输入中 q、实测 TCP、上一动作相同。两套感知原始预测四元数点积均为正，按 w 选符号后 4/80 帧选到相反半球，姿态测地差最大约 0.70°。目标及预测 pose 输入最大分量差约 2.00，归一化 TCP 误差输入最大分量差 0.0133。实验最终策略的四条探针均值仍为负；真实原孔口回归前 20 步表现为下探减弱并伴随侧移。
+
+复现时使用新的输出目录；归档目录包含 `updates.csv`、`episodes.csv`、`resets.json`、`probe_*.npz` 和三组评估轨迹。近目标训练前评估使用相同的 8 个 seed 和源权重。命令在项目根目录的 pose2insert 环境中执行。
+
+```bash
+root="$HOME/.cache/pose_while_inserting/joint-ppo"
+src="$root/nominal-progress-v1/round_05.pt"
+out="$root/near-goal-curriculum-v1-repeat"
+args=(--headless --enable_cameras --progress-reward --execution-mode nominal
+      "--kit_args=--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official")
+python scripts/run_00015.py "${args[@]}" --joint-ppo near-hole-parallel-evaluate --reset-distribution near_goal --checkpoint "$src" --eval-seeds {33081..33088} --result-dir "$out/baseline"
+python scripts/run_00015.py "${args[@]}" --joint-ppo near-hole-parallel-train --reset-distribution mixed --fork-from "$src" --train-dir "$out" --num-envs 64 --rollouts 5 --rollout-actions 4096 --online-batch 8 --fragment-batch 4
+python scripts/run_00015.py "${args[@]}" --joint-ppo near-hole-parallel-evaluate --reset-distribution near_goal --checkpoint "$out/joint.pt" --eval-seeds {33081..33088} --result-dir "$out/final_goal"
+python scripts/run_00015.py "${args[@]}" --joint-ppo near-hole-parallel-evaluate --checkpoint "$out/joint.pt" --eval-seeds {21001..21004} --result-dir "$out/final_hole"
+```
+
+
 ## 当前机器与版本
 
 部署机器：`rlc123@192.168.0.106`（SSH 别名 `rlc123`）。以下命令在该机器执行。

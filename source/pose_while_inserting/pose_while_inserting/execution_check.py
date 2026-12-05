@@ -1,5 +1,6 @@
 """Frozen-policy execution comparison and bounded simulation-only contact continuation."""
 import math
+import torch
 
 import numpy as np
 from isaaclab.utils.math import quat_apply, quat_error_magnitude, subtract_frame_transforms
@@ -111,3 +112,64 @@ def compare(env, models, renderer, library, extractor, bg, checkpoint, seeds, di
                         and r["reason"] == kind), None)
         if example is not None:
             rollout("nominal", example["seed"], extend=True)
+
+
+@torch.no_grad()
+def policy_probe(models, renderer, directory, tag, comparison=None):
+    """Two internally recurrent perceptions; actor outputs never enter the archived history."""
+    from copy import deepcopy
+    import torch
+    from .joint_ppo import JOINT_CACHE, Episode, advance
+
+    perceptions = [models[:2]]
+    actors = [models[2]]
+    device = next(models[2].parameters()).device
+    if comparison:
+        weights = torch.load(comparison, weights_only=True, map_location=device)
+        enc, dec, actor = [deepcopy(m) for m in models[:3]]
+        for key, m in zip(('encoder', 'decoder', 'actor'), (enc, dec, actor)):
+            m.load_state_dict(weights[key])
+        perceptions.append((enc, dec))
+        actors.append(actor)
+    data = {}
+    for seed in range(21001, 21005):
+        path = JOINT_CACHE / f'fast-reset-parallel-v1/batched64-v1/validation/27/eval_{seed}.npz'
+        with np.load(path) as src:
+            d = Episode.restore(src, device).d
+        for i, (enc, dec) in enumerate(perceptions):
+            pose, features = None, {}
+            rows = []
+            for t in range(20):
+                detail = {}
+                pose, status = advance(renderer, enc, dec, d, t, pose, features, enc.cfg.history, details=detail)
+                if status != 'ok':
+                    raise RuntimeError(f"probe {seed} frame {t}: {status}")
+                low = d['low'][t:t+1]
+                u, goal = actors[0].geometry_input(low, pose)
+                means = [actor(detail['memory'][:, -1], low, pose) for actor in actors]
+                rows.append(torch.cat([pose, goal, u, *means], dim=1)[0].cpu().numpy())
+            data[f's{seed}_p{i}'] = np.stack(rows)
+    data['std'] = np.stack([m.log_std.detach().clamp(-5,1).exp().cpu().numpy() for m in actors])
+    np.savez_compressed(directory / f'probe_{tag}.npz', **data)
+    return [float(np.tanh(data[f's{seed}_p0'][:, 7+7+41+2]).mean()) for seed in range(21001,21005)]
+
+
+def confirm_capture(checkpoint, directory):
+    import subprocess
+    import sys
+    import csv
+    from pathlib import Path
+
+    directory.mkdir(exist_ok=True)
+    cmd = [sys.executable, "scripts/run_00015.py", "--joint-ppo", "near-hole-parallel-evaluate",
+           "--execution-mode", "nominal", "--headless", "--enable_cameras", "--progress-reward",
+           "--checkpoint", str(checkpoint), "--result-dir", str(directory),
+           "--kit_args=--/persistent/isaac/asset_root/cloud="+str(Path.home()/'.cache/pose_while_inserting/official'),
+           "--eval-seeds", *map(str,range(21001,21005))]
+    with (directory/"evaluation.log").open("w") as stream:
+        subprocess.run(cmd, stdout=stream, stderr=subprocess.STDOUT, check=True)
+    with (directory/"evaluation.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    assert [int(r["seed"]) for r in rows] == list(range(21001,21005))
+    return dict(handoffs=sum(r["handoff"] == 'True' for r in rows),
+                captures=sum(int(r["first_capture_step"]) > 0 for r in rows))

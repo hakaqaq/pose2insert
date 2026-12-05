@@ -79,7 +79,8 @@ class RimResetFailure(RuntimeError):
 
 
 class AssemblyEnv:
-    def __init__(self, app, ctx, robot, socket, plug, faces, obs, *, stabilized=True, entry_reset=True, hybrid=False, scaled_hybrid=False, near_hole=False, progress_reward=False, execution_mode='nominal', log_force_only=False):
+    def __init__(self, app, ctx, robot, socket, plug, faces, obs, *, stabilized=True, entry_reset=True, hybrid=False, scaled_hybrid=False, near_hole=False, progress_reward=False, execution_mode='nominal', log_force_only=False, reset_distribution='original'):
+        self.reset_distribution = reset_distribution
         self.log_force_only = log_force_only
         self.execution_mode = execution_mode
         self.execution_probe = None
@@ -156,11 +157,14 @@ class AssemblyEnv:
                                 first_force_tick=None, force_returned=False, force_axial_mm=None,
                                 after_force_deepest_mm=None, after_force_net_mm=None,
                                 max_grip_mm=0., max_inhand_deg=0.)
+        self.goal_reset = self.reset_distribution == 'near_goal' or (
+            self.reset_distribution == 'mixed' and np.random.default_rng([seed, 32971]).random() < .8)
+        self.reset_source = 'near_goal' if self.goal_reset else 'original_near_hole'
         self.reset_seed = seed
         self.reset_tick = self.ctx.current_time_step_index
         self.reset_clock = perf_counter()
         if self.fast_reset:
-            self.boundary = {}
+            self.boundary = dict(reset_source=self.reset_source)
             self.near_sample = {}
         self.first_precise_step = None
         self.in_prelude = True
@@ -229,7 +233,14 @@ class AssemblyEnv:
             pose = subtract_frame_transforms(*self.fixture, self.plug.data.root_link_pos_w, self.plug.data.root_link_quat_w)
             self.reward.edge_state = self.reward.classify(_matrix(*pose).numpy())
             self.reward.was_captured = self.reward.edge_state["captured"]
-            if self.reward.was_captured:
+            self.boundary.update(reset_source=self.reset_source, initial_captured=self.reward.was_captured)
+            if self.goal_reset:
+                if not self.reward.was_captured:
+                    raise RimResetFailure("near-goal handoff outside capture region")
+                self.reward.capture_step = 0
+                self.reward.capture_physics = self.ctx.current_time_step_index
+                assert not self.reward.pending_capture and self.reward.success_step < 0
+            elif self.reward.was_captured:
                 raise RimResetFailure("Rim reset already satisfies capture")
         if self.progress_reward:
             try:
@@ -254,6 +265,8 @@ class AssemblyEnv:
 
     def prepare_near_hole(self, rng):
         cfg = self.cfg
+        if self.goal_reset:
+            return self.prepare_near_goal(rng)
         goal = self.reward.goal
         xy = rng.uniform(-cfg.near_xy_m, cfg.near_xy_m, 2)
         rv = rng.uniform(-cfg.near_rot_rad, cfg.near_rot_rad, 3)
@@ -300,6 +313,52 @@ class AssemblyEnv:
             if term:
                 raise RimResetFailure(f"Near-hole preparation stopped: {info}")
         raise RimResetFailure(f"Near-hole handoff did not settle: {offset=}, {gap=}, {rot=}")
+
+    def prepare_near_goal(self, rng):
+        target = self.reward.goal.copy()
+        target[2, 3] += rng.uniform(.001, .002)
+        phi = rng.uniform(-math.pi, math.pi)
+        side = np.array([math.cos(phi), math.sin(phi)])
+        rv = rng.uniform(-math.radians(.08), math.radians(.08), 3)
+        vertices = self.plug_vertices.detach().cpu().numpy()
+        def clearance(xy):
+            return self.reward.fixture_nodes(rotated + np.r_[xy, target[2, 3]]).min()
+        for factor in (1., .5, .25, 0.):
+            target[:3, :3] = Rotation.from_rotvec(factor * rv).as_matrix() @ self.reward.goal[:3, :3]
+            rotated = vertices @ target[:3, :3].T
+            if clearance(np.zeros(2)) > .00001:
+                break
+        else:
+            raise RimResetFailure("No free near-goal CAD pose at sampled depth")
+        lo, hi = 0., .001
+        if clearance(side * hi) > 0.:
+            raise RimResetFailure("Sidewall outside near-goal search interval")
+        for _ in range(12):
+            mid = (lo + hi) / 2
+            if clearance(side * mid) > .00001:
+                lo = mid
+            else:
+                hi = mid
+        target[:2, 3] += lo * side
+        self.near_sample = dict(sample_h_mm=1000*target[2,3], sample_xy_mm=(1000*target[:2,3]).tolist(),
+                                sample_rotvec_rad=(factor*rv).tolist())
+        self.place_fast(target)
+        # Move from the free CAD side with the existing prelude OSC. Hold the setpoint
+        # once loaded and require actual support for five consecutive physics ticks.
+        load = 0.
+        good = 0
+        for _ in range(150):
+            action = np.zeros(6)
+            if load < .05 or load > .5:
+                action[:2] = side * (.000004 if load < .05 else -.000004) / ACTION_M
+            _, _, ended, _, info = self.step(action, image=False, substeps=1)
+            load = info['lip_N']
+            if ended:
+                raise RimResetFailure(f"near-goal seating: {info['reason']} at {load:.3f} N")
+            good = good + 1 if .05 <= load <= .5 else 0
+            if good >= 5 and self.ctx.current_time_step_index % STRIDE == 0:
+                return
+        raise RimResetFailure(f"near-goal seating did not hold light contact: {load:.3f} N")
 
     def place_fast(self, target):
         # Reset-only IK. Retain the measured grasp and reconstruct the plug from actual FK.
@@ -381,10 +440,9 @@ class AssemblyEnv:
             self.boundary = snap
         if not (
             np.isfinite(pose).all()
-            and np.max(abs(offset)) <= self.cfg.near_xy_m
-            and np.max(abs(rot)) <= self.cfg.near_rot_rad
-            and abs(gap - self.cfg.near_gap_m)
-            < (self.cfg.fast_gap_tol_m if self.fast_reset else 0.00002)
+            and (self.goal_reset or (np.max(abs(offset)) <= self.cfg.near_xy_m
+                 and np.max(abs(rot)) <= self.cfg.near_rot_rad and abs(gap - self.cfg.near_gap_m)
+                 < (self.cfg.fast_gap_tol_m if self.fast_reset else 0.00002)))
             and min(snap["finger_pair_normal_N"]) > 0.05
             and obs["reset"]
             and snap["step"] == int(obs["physics_step"])
@@ -396,13 +454,15 @@ class AssemblyEnv:
                 f"Invalid near-hole first frame: {snap}, {gap=}, {rot=}"
             )
         if self.fast_reset and (
-            snap["socket_normal_load_N"] > 0.0001
+            (not (.05 <= snap["socket_normal_load_N"] <= .5 and .001 <= pose[2, 3] <= .002
+                  and self.reward.fixture_nodes(self.plug_vertices.cpu().numpy() @ pose[:3,:3].T + pose[:3,3]).min() > -.00005)
+             if self.goal_reset else snap["socket_normal_load_N"] > 0.0001)
             or any(
                 v.get_contact_force_matrix(self.ctx.get_physics_dt()).norm() > 0.0001
                 for v in self.views[1:]
             )
         ):
-            raise RimResetFailure("unexpected fixture contact after direct placement")
+            raise RimResetFailure(f"invalid fixture contact or pose after placement: z={pose[2,3]:.6f} load={snap['socket_normal_load_N']:.4f}")
         if self.fast_reset:
             pad_mm = np.array([PAD_SIZE[0] * 500 + 0.1, PAD_SIZE[1] * 500 + 0.1, 0.65])
             if any(

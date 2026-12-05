@@ -76,7 +76,7 @@ class Actor(nn.Module):
         self.head = mlp([169, 256, 256, 128, 6])
         self.log_std = nn.Parameter(torch.full((6,), c.initial_log_std))
 
-    def forward(self, z, low, pose):
+    def geometry_input(self, low, pose):
         # 00015 CAD assembly target is identity in F. All geometry precedes normalization.
         qi = quat_conjugate(quat(pose[:, 3:]))
         goal = torch.cat((quat_apply(qi, -pose[:, :3]), qi), dim=1)
@@ -94,6 +94,10 @@ class Actor(nn.Module):
             ),
             dim=1,
         )
+        return u, goal
+
+    def forward(self, z, low, pose):
+        u, _ = self.geometry_input(low, pose)
         return self.head(torch.cat((z, u), 1))
 
     def dist(self, mean):
@@ -276,6 +280,7 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
         print("RESET_FAILED", seed, str(exc), flush=True)
         return e
     if env.near_hole:
+        e.difficulty = env.reset_source
         e.reset_boundary = env.boundary
     e.start_distance = env.last_distance
     features = {}
@@ -333,10 +338,14 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
                 pre = actor.dist(mean).sample()
             action = pre.tanh()[0].cpu().numpy()
             logp = actor.logprob(mean, pre).item()
-            return pre, action, logp
+            behavior = {}
+            if env.reset_distribution == 'mixed':
+                behavior = dict(old_mean=mean[0].detach().cpu().numpy().copy(),
+                                old_log_std=actor.dist(mean).scale[0].log().detach().cpu().numpy().copy())
+            return pre, action, logp, behavior
 
         if status == "ok" and policy_boundary is None:
-            pre, action, logp = sample_action()
+            pre, action, logp, behavior = sample_action()
         elapsed = (perf_counter() - tic) * 1000
         e.forward_ms.append(elapsed + e.sense_ms[-1])
         v = value_at(critic, d, t).item()
@@ -387,7 +396,7 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
                 v = value_at(critic, d, t).item()
             if stage:
                 stage("full" if t+1>=enc.cfg.history else "short")
-            pre, action, logp = sample_action()
+            pre, action, logp, behavior = sample_action()
         if reserve_action is not None and not reserve_action(t):
             # The next observation and its privileged bootstrap were just computed.
             e.transitions[-1]["truncated"] = True
@@ -401,7 +410,7 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
             dict(
                 action=action.copy(),
                 pre=pre[0].cpu().numpy(),
-                logp=logp,
+                logp=logp, **behavior,
                 value=v,
                 reward=reward,
                 terminated=term,
@@ -465,10 +474,17 @@ def module_vector(module):
     return torch.cat([p.detach().flatten() for p in module.parameters()])
 
 
-def ppo_loss(actor, z, low, pose, pre, transition, clip):
+def ppo_loss(actor, z, low, pose, pre, transition, clip, distribution_stats=None):
     mean = actor(z, low, pose)
     old, adv = transition["logp"], transition["adv"]
     ratio = (actor.logprob(mean, pre) - old).exp()
+    if distribution_stats is not None:
+        with torch.no_grad():
+            new = actor.dist(mean.detach())
+            old_dist = torch.distributions.Normal(as_tensor(transition['old_mean'], z.device),
+                                                  as_tensor(transition['old_log_std'], z.device).exp())
+            kl = torch.distributions.kl_divergence(old_dist, new).sum(-1)
+            distribution_stats.append((kl.item(), ratio.item(), *new.scale[0].tolist()))
     return -torch.minimum(ratio * adv, ratio.clamp(1 - clip, 1 + clip) * adv).mean(), ratio
 
 
@@ -517,7 +533,7 @@ def prefix_states(group, renderer, enc, dec):
     return states
 
 
-def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_prefix=True, parallel_training=False, gradient_probe=True, prefix_width=1, fragment_width=2, timing=None):
+def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_prefix=True, parallel_training=False, gradient_probe=True, prefix_width=1, fragment_width=2, timing=None, target_kl=None):
     enc, dec, actor, critic = models
     joint_opt, value_opt = opts
     enc.train()
@@ -535,7 +551,9 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
     audit = {} if gradient_probe else None
     from collections import Counter
     replay_excluded = Counter()
-    joint_steps = 0
+    joint_steps = joint_samples = kl_skipped = 0
+    kl_stop = None
+    distribution_log = []
     for offset in range(0, len(chunks), c.minibatch // BPTT):
         with region("minibatch"):
             group = chunks[offset : offset + c.minibatch // BPTT]
@@ -544,7 +562,11 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
             value_opt.zero_grad()
             used = 0
             states = {}
-            if shared_prefix:
+            if kl_stop is not None:
+                from .parallel_update import critic_backward
+                critic_backward(group, critic, models[:3], None, timing)
+                kl_skipped += size
+            if shared_prefix and kl_stop is None:
                 with region("prefix"):
                     if timing:
                         timing.use("prefix")
@@ -553,9 +575,10 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
                         states = parallel_prefix(group, renderer, enc, dec, prefix_width)
                     else:
                         states = prefix_states(group, renderer, enc, dec)
-            if parallel_training:
+            stats = [] if target_kl is not None else None
+            if parallel_training and kl_stop is None:
                 from .parallel_update import backward_group
-                used = backward_group(group, states, models, renderer, sdf, c, size, metrics, audit, width=fragment_width, timing=timing, excluded=replay_excluded)
+                used = backward_group(group, states, models, renderer, sdf, c, size, metrics, audit, width=fragment_width, timing=timing, excluded=replay_excluded, distribution_stats=stats)
                 if timing:
                     timing.use("optimizer")
             for e, start, end in (() if parallel_training else group):
@@ -621,7 +644,26 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
                     )
                     target = as_tensor([r["ret"] for r in e.transitions[ids]], dev)
                     ((v - target).square().sum() / size).backward()
+            if stats:
+                data = np.asarray(stats)
+                kls, ratios = data[:, 0], data[:, 1]
+                if not np.isfinite(data).all():
+                    raise FloatingPointError("Nonfinite policy replay")
+                row = dict(minibatch=len(distribution_log)+1, n=used, kl=float(kls.mean()),
+                           clip_fraction=float((abs(ratios-1)>c.clip).mean()),
+                           max_abs_logp_delta=float(np.abs(np.log(ratios)).max()),
+                           ratio_min=float(ratios.min()), ratio_max=float(ratios.max()),
+                           std=data[:, 2:].mean(0).tolist())
+                if offset == 0 and round_id == 1 and row['max_abs_logp_delta'] > .001:
+                    raise RuntimeError(f"Behavior replay mismatch before first update: {row}")
+                distribution_log.append(row)
+                if row['kl'] > 1.5 * target_kl:
+                    kl_stop = row['minibatch']
+                    joint_opt.zero_grad(set_to_none=True)
+                    kl_skipped += used
+                    used = 0
             if used:
+                joint_samples += used
                 torch.nn.utils.clip_grad_norm_(
                     [*enc.parameters(), *dec.parameters(), *actor.parameters()],
                     c.grad_limit,
@@ -654,6 +696,10 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
         ratio_max=m[:, 4].max(),
         **dict(zip(("d_encoder", "d_decoder", "d_actor", "d_critic"), delta)),
     )
+    if target_kl is not None:
+        result.update(target_kl=target_kl, minibatch_policy=distribution_log,
+                      kl_stop=kl_stop, joint_samples=joint_samples, kl_skipped=kl_skipped)
+        assert result['actions'] == joint_samples + kl_skipped + sum(replay_excluded.values())
     if "dense_reward_weighted" in episodes[0].transitions[0]:
         result.update(value_fit(critic, episodes))
     print("UPDATE", result, flush=True)
