@@ -27,6 +27,8 @@ def main():
     parser.add_argument('--checkpoint', help='Evaluate this physical policy checkpoint')
     parser.add_argument('--eval-seeds', type=int, nargs='+')
     parser.add_argument('--result-dir')
+    parser.add_argument('--pose-ablation', choices=('actor_gt','servo_pred','servo_gt'),
+                        help='Frozen near-goal evaluation only; replace policy pose or action generator.')
     parser.add_argument('--pose-reference', help='Earlier checkpoint for same-trajectory perception comparison')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--joint-ppo', choices=('check', 'train', 'evaluate', 'slip-check', 'slip-recheck', 'continue', 'continue-eval', 'contact-timing', 'reach', 'reset-check', 'reward-check', 'hybrid-check', 'hybrid-train', 'hybrid-continue', 'hybrid-evaluate', 'hybrid-v2-train', 'hybrid-v2-continue', 'hybrid-v2-evaluate', 'near-hole-check', 'near-hole-train', 'near-hole-continue', 'near-hole-evaluate', 'near-hole-progress-check', 'fast-reset-bench', 'near-hole-parallel-train', 'near-hole-parallel-evaluate', 'infra-original', 'infra-single', 'infra-initial', 'infra-trained', 'infra-double', 'infra-four', 'infra-regression', 'infra-activity'),
@@ -64,7 +66,10 @@ def main():
             parser.error('Explicit fast evaluation requires checkpoint, eval-seeds and result-dir')
         if len(set(args.eval_seeds)) != len(args.eval_seeds):
             parser.error('Evaluation reset seeds must be distinct')
-        evaluation = (args.checkpoint, args.eval_seeds, args.result_dir, args.pose_reference)
+        evaluation = (args.checkpoint, args.eval_seeds, args.result_dir, args.pose_reference, args.pose_ablation)
+    if args.pose_ablation and not (evaluation and args.reset_distribution == 'near_goal' and
+            not (args.execution_trace or args.execution_comparison or args.pose_reference)):
+        parser.error('--pose-ablation requires an explicit near-goal deterministic evaluation')
     if args.steps < 2:
         parser.error('--steps must be at least 2')
     if args.num_envs is not None and (args.num_envs < 2 or args.joint_ppo not in ("fast-reset-bench","near-hole-parallel-train")):

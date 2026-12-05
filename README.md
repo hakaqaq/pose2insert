@@ -164,6 +164,29 @@ python scripts/run_00015.py "${args[@]}" --joint-ppo near-hole-parallel-evaluate
 ```
 
 
+
+### 近目标固定 seed 的 pose 来源消融
+
+冻结本课程最终权重 `round_05.pt`，在 33081–33088 上对照动作发生器与 in-hand pose 来源。Actor＋预测直接采用原 `final_goal/`，另外三组使用同样的 reset、Nominal、OSC、真实图像和原保护条件。每条轨迹保留自身实际动作历史，真值组的视觉预测也照常递推并检查失效。Actor 真值组在每次前向中同时替换手内 pose 并重算目标 TCP 与误差。控制律采用 Fixture 系 CAD 原点横向误差和旋转误差的 0.35 倍，单步转角上限 0.12°；横向小于 0.15 mm 且姿态小于 0.25° 时才指令轴向推进，单步轴向上限 0.08 mm，Plug 原点平移向量上限 0.10 mm。换算到 TCP 时补偿绕 CAD 原点旋转的力臂，再通过同一动作缩放和物理执行链。控制律分支的高斯样本及对数概率记作 NaN。
+
+| 组别 | 交接 | 精密成功 | 前20步横向变化中位数 mm | 末态横向中位数 mm | 末态角度中位数 ° | 载荷峰值 合力 / 法向和 N |
+|---|---:|---:|---:|---:|---:|---:|
+| Actor＋预测 | 7/8 | 0/8 | +0.019 | 0.740 | 1.895 | 0.59 / 0.48 |
+| Actor＋真值 | 7/8 | 0/8 | +0.035 | 0.642 | 1.361 | 0.58 / 0.46 |
+| 控制律＋预测 | 8/8 | 0/8 | -0.244 | 0.256 | 0.620 | 0.78 / 0.62 |
+| 控制律＋真值 | 7/8 | 5/8 | -0.411 | 0.076 | 0.021 | 0.05 / 0.00 |
+
+横向变化取各回合真实 Plug 横向误差在第 20 步与交接时之差，再取中位数。各组实际闭环轨迹可从首个动作开始分岔。成功按原精密装配连续保持及夹持条件统计，分母含 reset 失败。日志和评估 NPZ 存在本课程缓存的 `pose-ablation-v1/<组别>/`。
+
+```bash
+root="$HOME/.cache/pose_while_inserting/joint-ppo/near-goal-curriculum-v1"
+group=actor_gt  # 也可指定 servo_pred 或 servo_gt
+python scripts/run_00015.py --headless --enable_cameras --joint-ppo near-hole-parallel-evaluate \
+  --kit_args="--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official" \
+  --execution-mode nominal --progress-reward --reset-distribution near_goal --pose-ablation "$group" \
+  --checkpoint "$root/round_05.pt" --eval-seeds {33081..33088} --result-dir "$root/pose-ablation-repeat/$group"
+```
+
 ## 当前机器与版本
 
 部署机器：`rlc123@192.168.0.106`（SSH 别名 `rlc123`）。以下命令在该机器执行。

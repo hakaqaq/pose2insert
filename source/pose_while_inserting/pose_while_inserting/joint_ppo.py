@@ -251,9 +251,36 @@ def csvout(name, rows):
         tmp.replace(dest)
 
 
+def alignment_action(tcp, inhand):
+    """Bounded diagnostic servo in F; target plug and fixture frames coincide."""
+    from isaaclab.utils.math import quat_box_minus, quat_from_angle_axis
+    from .sequence_capture import ACTION_M, ACTION_RAD
+    tcp_q = quat(tcp[:,3:])
+    arm_to_plug = quat_apply(tcp_q, inhand[:,:3])
+    plug_p = tcp[:,:3] + arm_to_plug
+    plug_q = quat(quat_mul(tcp_q, quat(inhand[:,3:])))
+    identity = torch.zeros_like(plug_q)
+    identity[:,0] = 1
+    rotation_error = quat_box_minus(identity, plug_q)
+    def bounded(vector, limit):
+        return vector / (vector.norm(dim=1,keepdim=True)/limit).clamp_min(1.)
+    rotation = bounded(.35 * rotation_error, math.radians(.12))
+    theta = rotation.norm(dim=1)
+    dq = quat_from_angle_axis(theta, rotation / theta[:,None].clamp_min(1e-12))
+    dp = -.35 * plug_p
+    aligned = (plug_p[:,:2].norm(dim=1)<.00015) & (rotation_error.norm(dim=1)<math.radians(.25))
+    dp[:,2] = torch.where(aligned, dp[:,2].clamp(-.00008,.00008), 0.)
+    dp = bounded(dp,.00010)
+    # Rotate about the estimated CAD origin; the real actuator commands the TCP.
+    translation = bounded(dp + arm_to_plug - quat_apply(dq,arm_to_plug), ACTION_M)
+    return torch.cat((translation/ACTION_M, rotation/ACTION_RAD),dim=1)
+
+
 @torch.no_grad()
-def collect(env, models, renderer, library, extractor, bg, seed, limit, deterministic, *, initial_only=False, batched_retrieval=True, reserve_action=None, policy_boundary=None, stage=None):
+def collect(env, models, renderer, library, extractor, bg, seed, limit, deterministic, *, initial_only=False, batched_retrieval=True, reserve_action=None, policy_boundary=None, stage=None, pose_ablation=None):
     from .ws_observation import UnloadedReferenceError
+    if pose_ablation and (not deterministic or policy_boundary or reserve_action):
+        raise ValueError("Pose ablation is evaluation-only")
     wall_start = perf_counter()
     enc, dec, actor, critic = models
     enc.eval()
@@ -327,8 +354,15 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
         if initial_only:
             return e
         def sample_action():
+            low = d["low"][t:t+1]
+            control_pose = (as_tensor(d["label_pose"][t:t+1], device)
+                            if pose_ablation in ("actor_gt", "servo_gt") else pose)
+            if pose_ablation in ("servo_pred", "servo_gt"):
+                command = alignment_action(low[:,7:14], control_pose)[0].cpu().numpy()
+                # A deterministic servo has no Gaussian action or behavior likelihood.
+                return torch.full_like(control_pose[:, :6], float("nan")), command, float("nan"), {}
             with region("actor"):
-                mean = actor(detail["memory"][:, -1], d["low"][t : t + 1], pose)
+                mean = actor(detail["memory"][:, -1], low, control_pose)
             if deterministic:
                 pre = mean
             elif hasattr(env, "action_rng"):
@@ -952,7 +986,8 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
     if training_paths:
         CACHE = Path(training_paths[0]).expanduser().resolve()
     if evaluation:
-        checkpoint, requested_seeds, directory, reference = evaluation
+        checkpoint, requested_seeds, directory, reference = evaluation[:4]
+        pose_ablation = evaluation[4] if len(evaluation) > 4 else None
         checkpoint = Path(checkpoint).expanduser().resolve(strict=True)
         CACHE = Path(directory).expanduser().resolve()
     CACHE.mkdir(parents=True, exist_ok=True)
@@ -1119,13 +1154,14 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
     if evaluation:
         seeds = requested_seeds
     for seed in seeds:
-        e = collect(env, models, renderer, library, extractor, bg, seed, env.cfg.horizon - 1, True)
+        e = collect(env, models, renderer, library, extractor, bg, seed, env.cfg.horizon - 1, True,
+                    pose_ablation=pose_ablation if evaluation else None)
         e.save("eval")
         row = episode_stats(e, "eval")
         if parallel:
             row.update(split="new" if seed in NEW_SEEDS else "regression", **eval_geometry(e, env))
         if evaluation:
-            row.update(execution_mode=env.execution_mode, split="specified", checkpoint=str(checkpoint), round=weights["round"],
+            row.update(pose_ablation=pose_ablation or "actor_pred", execution_mode=env.execution_mode, split="specified", checkpoint=str(checkpoint), round=weights["round"],
                        reset_error=getattr(e, "reset_error", None), handoff=e.init_id >= 0)
             print("EVAL_RESULT", seed, row["steps"], row["reason"], row["first_success_step"], flush=True)
         stats.append(row)
