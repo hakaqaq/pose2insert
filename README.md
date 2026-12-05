@@ -187,6 +187,32 @@ python scripts/run_00015.py --headless --enable_cameras --joint-ppo near-hole-pa
   --checkpoint "$root/round_05.pt" --eval-seeds {33081..33088} --result-dir "$root/pose-ablation-repeat/$group"
 ```
 
+### 仿真真值手内 pose 的 Actor/Critic 训练对照
+
+`--privileged-actor` 使用当前物理帧的 Plug-in-TCP 真值。采集和 PPO 概率重算都调用原 Actor 的 `geometry_input`，用同帧 TCP 和手内 pose 构造目标及误差。冻结 Encoder 以双侧 RGB、低维输入和最近最多 30 个真实帧生成 z，PPO 在本批复用该固定表征，并重算当前 Actor 概率。此分支跳过候选检索、Decoder 和预测近裁面保护；缺图、无效状态、碰撞、载荷、持物相对运动及真实成功条件仍生效。Actor 和独立 Critic 使用原 Adam 状态、学习率及 KL 停更条件，只有这两组参数更新。该策略依赖仿真特权输入。
+
+为了与原五轮课程在共同起点比较，四个网络和优化器取自 `nominal-progress-v1/round_05.pt`。同样采样 80% 近目标、20% 原孔口 reset。前后分别在近目标 33081–33088、孔口 21001–21004 上实跑真值分支。该对照同时冻结感知并解除预测近裁面终止，结果用于判断准确位姿下的短预算可学习性。
+
+```bash
+root="$HOME/.cache/pose_while_inserting/joint-ppo"
+out="$root/privileged-actor-v1"
+src="$root/nominal-progress-v1/round_05.pt"
+args=(--headless --enable_cameras "--kit_args=--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official" --execution-mode nominal --progress-reward --privileged-actor)
+python scripts/run_00015.py "${args[@]}" --joint-ppo near-hole-parallel-train --reset-distribution mixed --fork-from "$src" --train-dir "$out" --num-envs 64 --rollouts 5 --rollout-actions 4096 --online-batch 8 --fragment-batch 4
+# 使用相同参数分别评估训练前的 $src 与训练后的 $out/round_05.pt，各自指定独立结果目录。
+python scripts/run_00015.py "${args[@]}" --joint-ppo near-hole-parallel-evaluate --reset-distribution near_goal --checkpoint "$out/round_05.pt" --eval-seeds {33081..33088} --result-dir "$out/repeat_goal"
+python scripts/run_00015.py "${args[@]}" --joint-ppo near-hole-parallel-evaluate --reset-distribution original --checkpoint "$out/round_05.pt" --eval-seeds {21001..21004} --result-dir "$out/repeat_hole"
+```
+
+五轮采集 20617 个动作，其中 4760 个用于 Actor 更新。Actor / Critic 分别更新 79 / 352 次，采集期间首次精密成功 0 次。最终权重与源权重逐张量核对，Encoder 与 Decoder 相等，Actor 与 Critic 均有更新。固定 seed 的确定性结果如下。
+
+| 初态 | 策略 | 交接 | 策略获得 Capture 数 | 精密成功 |
+|---|---|---:|---:|---:|
+| 近目标 | 训练前 | 7/8 | 0 | 0/8 |
+| 近目标 | 训练后 | 7/8 | 0 | 0/8 |
+| 原孔口 | 训练前 | 4/4 | 1 | 0/4 |
+| 原孔口 | 训练后 | 4/4 | 1 | 0/4 |
+
 ## 当前机器与版本
 
 部署机器：`rlc123@192.168.0.106`（SSH 别名 `rlc123`）。以下命令在该机器执行。

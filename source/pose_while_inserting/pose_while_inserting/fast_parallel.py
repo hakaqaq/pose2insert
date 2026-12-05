@@ -41,6 +41,7 @@ def run_batches(
     target_kl = .01 if mixed else None
     progress = slots[0].progress_reward
     source = slots[0].reward.source if progress else SOURCE
+    privileged = bool(training_paths and len(training_paths)>3 and training_paths[3])
     fork = bool(training_paths and training_paths[2])
     previous_rounds = 0 if progress else 5
     if progress:
@@ -67,6 +68,7 @@ def run_batches(
             source = saved["source"]
         if (
             saved.get("reset_distribution", "original") != slots[0].reset_distribution
+            or saved.get("privileged_actor", False) != privileged
             or saved["experiment"] != p.CACHE.name
             or saved.get("log_force_only", False) != slots[0].log_force_only
             or saved.get("execution_mode", "leaky") != slots[0].execution_mode
@@ -91,6 +93,9 @@ def run_batches(
     warm_start = progress and not resume_saved and not fork
     for k, m in zip(("encoder", "decoder", "actor", "critic"), models[:3] if warm_start and not training_paths else models):
         m.load_state_dict(saved[k])
+    if privileged:
+        for module in models[:2]:
+            module.requires_grad_(False).eval()
     if not warm_start:
         for k, opt in zip(("joint_optimizer", "value_optimizer"), opts):
             opt.load_state_dict(saved[k])
@@ -120,7 +125,7 @@ def run_batches(
     resets = saved.get("resets", []) if resume_saved else []
     finished = saved.get("finished", []) if resume_saved else []
     del saved
-    if mixed:
+    if mixed and not privileged:
         from .execution_check import policy_probe
         for module in models:
             module.eval()
@@ -233,6 +238,7 @@ def run_batches(
                 seed,
                 env.cfg.horizon - 1,
                 False,
+                pose_ablation='privileged_actor' if privileged else None,
                 policy_boundary=boundary,
                 reserve_action=reserve,
                 stage=partial(stage, i),
@@ -266,6 +272,10 @@ def run_batches(
         else:
             pending[i] = req
 
+    def actor_steps():
+        param = next(models[2].parameters())
+        return int(opts[0].state.get(param, {}).get('step', 0))
+
     attempts_started = Counter()
     stop_requested = False
     def stop_after_update(signum, frame):
@@ -286,7 +296,7 @@ def run_batches(
             )
             prior_wave = None
             clock = ExclusiveWall()
-            before_updates = [optimizer_step(o) for o in opts]
+            before_updates = [actor_steps(), optimizer_step(opts[1])]
             carried = 0
             first_tic = perf_counter()
             first_handoff = None
@@ -381,7 +391,7 @@ def run_batches(
                     gradient_probe=False,
                     prefix_width=online,
                     fragment_width=fragments, target_kl=target_kl,
-                    timing=clock,
+                    timing=clock, privileged=privileged,
                 )
             slots[0].sdf.cpu()
             torch.cuda.synchronize()
@@ -405,7 +415,7 @@ def run_batches(
                     wave_s=dict(wave_s),
                     wave_actions=dict(wave_actions),
                     model_batches=dict(counts),
-                    joint_updates=optimizer_step(opts[0]) - before_updates[0],
+                    joint_updates=actor_steps() - before_updates[0],
                     critic_updates=optimizer_step(opts[1]) - before_updates[1],
                     peak_allocated_MiB=torch.cuda.max_memory_allocated(dev) / 2**20,
                     global_target=batch,
@@ -422,7 +432,7 @@ def run_batches(
             err_sum = valid_pose = 0
             for e in segments:
                 for t in range(e.update_start, len(e.transitions)):
-                    if e.status[t] == "ok":
+                    if not privileged and e.status[t] == "ok":
                         mm, rad = p.pose_errors(np.asarray(e.online_pose[t], dtype=float)[None], e.d["label_pose"][t])
                         err_sum += float(1000 * np.hypot(mm[0], p.GRIP_Z * rad[0]))
                         valid_pose += 1
@@ -435,7 +445,7 @@ def run_batches(
                 precise_success=sum(t["success_reward"] for t in transitions),
                 dense_weighted=sum(t["dense_reward_weighted"] for t in transitions),
                 total_reward=sum(t["reward"] for t in transitions),
-                online_pose_valid=valid_pose, online_pose_D_mm=err_sum / valid_pose if valid_pose else None,
+                privileged_actor=privileged, online_pose_valid=None if privileged else valid_pose, online_pose_D_mm=err_sum / valid_pose if valid_pose else None,
             )
             if slots[0].log_force_only:
                 summary["unfinished_force_crossed"] = sum(slots[i].force_stats["first_force_tick"] is not None for i in ready)
@@ -448,7 +458,7 @@ def run_batches(
             if mixed:
                 for module in models:
                     module.eval()
-                axis = policy_probe(models, renderer, p.CACHE, local_round)
+                axis = [] if privileged else policy_probe(models, renderer, p.CACHE, local_round)
                 summary['probe_axis'] = axis
                 for source_name in ('near_goal', 'original_near_hole'):
                     rr = [r for r in resets[reset_start:] if r.get('reset_source') == source_name]
@@ -470,7 +480,7 @@ def run_batches(
                         success=sum(t['success_reward'] for t in tt), reward=sum(t['reward'] for t in tt),
                         endings=dict(Counter(r['reason'] for r in ee)),
                         axial_min_mm=min((r['min_axial_abs_mm'] for r in ee), default=None))
-                probe_check = all(x > 0 for x in axis)
+                probe_check = bool(axis) and all(x > 0 for x in axis)
             else:
                 probe_check = False
             summary = plain(summary)
@@ -496,7 +506,7 @@ def run_batches(
                 torch.save(
                     dict(
                         log_force_only=slots[0].log_force_only, source=source, execution_mode=slots[0].execution_mode,
-                        reset_distribution=slots[0].reset_distribution, target_kl=target_kl,
+                        privileged_actor=privileged, reset_distribution=slots[0].reset_distribution, target_kl=target_kl,
                         reward_config=dict(version=slots[0].reward.experiment, dense_weight=slots[0].reward.dense_weight,
                                            capture=1., success=1., progress_difference=progress),
                         experiment=p.CACHE.name,

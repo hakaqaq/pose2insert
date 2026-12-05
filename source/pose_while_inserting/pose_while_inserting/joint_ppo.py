@@ -23,7 +23,7 @@ from .ppo_env import CACHE as JOINT_CACHE, RimResetFailure
 from .reward_00015 import REWARD_FIELDS
 from .sdf_00015 import FixtureSDF
 from .sequence_capture import DIRECTORY
-from .sequence_pose import BPTT, GRIP_Z, advance, load_model
+from .sequence_pose import BPTT, GRIP_Z, advance, load_model, memory_at
 
 
 CACHE = JOINT_CACHE
@@ -279,7 +279,8 @@ def alignment_action(tcp, inhand):
 @torch.no_grad()
 def collect(env, models, renderer, library, extractor, bg, seed, limit, deterministic, *, initial_only=False, batched_retrieval=True, reserve_action=None, policy_boundary=None, stage=None, pose_ablation=None):
     from .ws_observation import UnloadedReferenceError
-    if pose_ablation and (not deterministic or policy_boundary or reserve_action):
+    privileged = pose_ablation == 'privileged_actor'
+    if pose_ablation and not privileged and (not deterministic or policy_boundary or reserve_action):
         raise ValueError("Pose ablation is evaluation-only")
     wall_start = perf_counter()
     enc, dec, actor, critic = models
@@ -319,7 +320,7 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
         tic = perf_counter()
         e.append(obs, extractor, bg, device)
         d = e.d
-        if t == 0:
+        if t == 0 and not privileged:
             with region("retrieve"):
                 r = retrieve_top8(
                     renderer,
@@ -335,7 +336,15 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
             )
         detail = {}
         prior = pose
-        pose, status = advance(renderer, enc, dec, d, t, pose, features, enc.cfg.history, details=detail)
+        if privileged:
+            pose = as_tensor(d["label_pose"][t:t+1], device)
+            status = 'ok' if d['available'][t].all() else 'missing_image'
+            if not torch.isfinite(pose).all():
+                status = 'invalid_sim_pose'
+            if status == 'ok':
+                detail['memory'] = memory_at(enc, d, t, enc.cfg.history, features)
+        else:
+            pose, status = advance(renderer, enc, dec, d, t, pose, features, enc.cfg.history, details=detail)
         if status in ("illegal_prior", "illegal_update"):
             failed = prior if status == "illegal_prior" else pose
             status += (
@@ -376,6 +385,8 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
             if env.reset_distribution == 'mixed':
                 behavior = dict(old_mean=mean[0].detach().cpu().numpy().copy(),
                                 old_log_std=actor.dist(mean).scale[0].log().detach().cpu().numpy().copy())
+            if privileged and not deterministic:
+                behavior['frozen_z'] = detail['memory'][0,-1].detach().clone()
             return pre, action, logp, behavior
 
         if status == "ok" and policy_boundary is None:
@@ -401,7 +412,10 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
             )
             break
         if policy_boundary is not None:
-            if policy_boundary(e, t):
+            changed = policy_boundary(e, t)
+            if changed and privileged:
+                v = value_at(critic, d, t).item()
+            if changed and not privileged:
                 if stage:
                     stage("rebuild")
                 # The optimizer changed both encoder and tracker. Rebuild from this
@@ -518,7 +532,7 @@ def ppo_loss(actor, z, low, pose, pre, transition, clip, distribution_stats=None
             old_dist = torch.distributions.Normal(as_tensor(transition['old_mean'], z.device),
                                                   as_tensor(transition['old_log_std'], z.device).exp())
             kl = torch.distributions.kl_divergence(old_dist, new).sum(-1)
-            distribution_stats.append((kl.item(), ratio.item(), *new.scale[0].tolist()))
+            distribution_stats.extend(torch.cat((kl[:,None], ratio.reshape(-1,1), new.scale), dim=1).tolist())
     return -torch.minimum(ratio * adv, ratio.clamp(1 - clip, 1 + clip) * adv).mean(), ratio
 
 
@@ -567,11 +581,11 @@ def prefix_states(group, renderer, enc, dec):
     return states
 
 
-def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_prefix=True, parallel_training=False, gradient_probe=True, prefix_width=1, fragment_width=2, timing=None, target_kl=None):
+def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_prefix=True, parallel_training=False, gradient_probe=True, prefix_width=1, fragment_width=2, timing=None, target_kl=None, privileged=False):
     enc, dec, actor, critic = models
     joint_opt, value_opt = opts
-    enc.train()
-    dec.train()
+    enc.train(not privileged)
+    dec.train(not privileged)
     advantage_diagnostics = gae(episodes, c)
     # One epoch over actions. Contiguous fragments stay within their own physical reset.
     chunks = [
@@ -600,7 +614,7 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
                 from .parallel_update import critic_backward
                 critic_backward(group, critic, models[:3], None, timing)
                 kl_skipped += size
-            if shared_prefix and kl_stop is None:
+            if shared_prefix and kl_stop is None and not privileged:
                 with region("prefix"):
                     if timing:
                         timing.use("prefix")
@@ -610,7 +624,23 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
                     else:
                         states = prefix_states(group, renderer, enc, dec)
             stats = [] if target_kl is not None else None
-            if parallel_training and kl_stop is None:
+            if privileged and kl_stop is None:
+                from .parallel_update import critic_backward
+                # Frozen z depends only on the archived images and actual action history.
+                records = [(e, t) for e, start, end in group for t in range(start, end)]
+                z = torch.stack([e.transitions[t]['frozen_z'] for e,t in records])
+                low = torch.stack([e.d['low'][t] for e,t in records])
+                pose = as_tensor(np.stack([e.d['label_pose'][t] for e,t in records]), z.device)
+                transitions = [e.transitions[t] for e,t in records]
+                batch = {k: as_tensor(np.stack([r[k] for r in transitions]), z.device)
+                         for k in ('pre','adv','logp','old_mean','old_log_std')}
+                loss, ratio = ppo_loss(actor, z, low, pose, batch['pre'], batch, c.clip, stats)
+                loss.backward()
+                objective = loss.detach().item()
+                metrics.extend((objective, np.nan, np.nan, np.nan, v) for v in ratio.detach().tolist())
+                used = len(records)
+                critic_backward(group, critic, models[:3], None, timing)
+            elif parallel_training and kl_stop is None:
                 from .parallel_update import backward_group
                 used = backward_group(group, states, models, renderer, sdf, c, size, metrics, audit, width=fragment_width, timing=timing, excluded=replay_excluded, distribution_stats=stats)
                 if timing:
@@ -730,6 +760,10 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
         ratio_max=m[:, 4].max(),
         **dict(zip(("d_encoder", "d_decoder", "d_actor", "d_critic"), delta)),
     )
+    if privileged:
+        assert delta[0] == delta[1] == 0
+        for key in ('Lp', 'LR', 'Lsdf'):
+            result[key] = None
     if target_kl is not None:
         result.update(target_kl=target_kl, minibatch_policy=distribution_log,
                       kl_stop=kl_stop, joint_samples=joint_samples, kl_skipped=kl_skipped)
@@ -1121,6 +1155,8 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
         return
     weights = torch.load(checkpoint if evaluation else CACHE / "joint.pt", map_location=dev, weights_only=True)
     if evaluation:
+        if weights.get('privileged_actor', False) and pose_ablation != 'privileged_actor':
+            raise ValueError('Privileged policy evaluation requires --privileged-actor')
         if weights.get("log_force_only", False) != env.log_force_only:
             raise ValueError("Evaluation force termination setting differs from checkpoint")
         if (weights.get("reward_config", {}).get("version", weights["experiment"]) if env.progress_reward else weights["experiment"]) != (env.reward.experiment if env.progress_reward else "batched64-v1") or Config(**weights["config"]) != replace(c, **{k: weights["config"][k] for k in ("seed", "rounds", "batch")}):
@@ -1162,7 +1198,7 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
             row.update(split="new" if seed in NEW_SEEDS else "regression", **eval_geometry(e, env))
         if evaluation:
             row.update(pose_ablation=pose_ablation or "actor_pred", execution_mode=env.execution_mode, split="specified", checkpoint=str(checkpoint), round=weights["round"],
-                       reset_error=getattr(e, "reset_error", None), handoff=e.init_id >= 0)
+                       reset_error=getattr(e, "reset_error", None), handoff=bool(e.status and e.status[0] == 'ok'))
             print("EVAL_RESULT", seed, row["steps"], row["reason"], row["first_success_step"], flush=True)
         stats.append(row)
         if before:

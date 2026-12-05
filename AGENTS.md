@@ -17,6 +17,8 @@
 
 ## 当前阶段
 
+已完成仿真特权 Actor/Critic 对照，使用逐帧真值手内 pose、冻结 RGB Encoder 和相同混合课程。部署路径仍使用原感知模型。训练量与前后固定 seed 结果见 README。
+
 已完成近目标固定 seed 的冻结 Actor / 纠偏控制律与预测 / 真值 pose 四组物理对照。复现与结果见 README；真值替换限于诊断评估。
 
 已完成 near-goal-curriculum-v1 的五轮混合课程和固定 seed 评估。精密成功为零，原孔口回归捕获从 4/4 降为 0/4。后续工作基线仍为 nominal-progress-v1/round_05.pt，使用 Nominal 和原 4 N / 6 N 终止条件。实验结果与复现命令见 README。
