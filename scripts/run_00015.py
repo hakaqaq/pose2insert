@@ -16,7 +16,7 @@ def main():
     parser.add_argument('--privileged-actor', action='store_true', help='Use live simulator in-hand pose and frozen causal RGB encoder for Actor PPO/evaluation')
     parser.add_argument('--warm-start', help='Initialize all four networks from an explicit progress checkpoint')
     parser.add_argument('--fork-from', help='New training experiment: inherit weights, both Adam states and RNG streams')
-    parser.add_argument('--reset-distribution', choices=('original', 'mixed', 'near_goal'), default='original')
+    parser.add_argument('--reset-distribution', choices=('original', 'mixed', 'near_goal', 'success_neighborhood'), default='original')
     parser.add_argument('--log-force-only', action='store_true', help='Policy steps log plug/socket force crossings and retain other termination conditions')
     parser.add_argument('--train-dir', help='Independent progress PPO experiment directory')
     parser.add_argument('--execution-trace', action='store_true', help='Evaluate only the selected execution mode with substep metrics')
@@ -58,7 +58,10 @@ def main():
         if not (args.joint_ppo == "near-hole-parallel-train" and args.progress_reward and args.train_dir
                 and sum(map(bool, (args.warm_start, args.fork_from, args.resume))) == 1):
             parser.error('Use --train-dir with one of --warm-start, --fork-from or --resume for progress PPO training')
-    if args.reset_distribution != 'original':
+    if args.reset_distribution == 'success_neighborhood':
+        if not args.privileged_actor or not (args.checkpoint or args.resume):
+            parser.error('Success neighborhood requires privileged evaluation or resume from its initialized checkpoint')
+    elif args.reset_distribution != 'original':
         expected = 'near-hole-parallel-train' if args.reset_distribution == 'mixed' else 'near-hole-parallel-evaluate'
         if args.joint_ppo != expected or not args.progress_reward or args.log_force_only or args.execution_mode != 'nominal':
             parser.error('Mixed training and near-goal evaluation require Nominal progress PPO with force termination')
@@ -73,7 +76,7 @@ def main():
                                   and args.num_envs == 64 and args.rollout_actions == 4096 and args.train_dir):
         parser.error('--oracle-batch requires one 4096-action privileged fork with 64 slots')
     if args.privileged_actor:
-        train = args.joint_ppo == 'near-hole-parallel-train' and args.train_dir and (args.fork_from or args.resume) and args.reset_distribution == 'mixed'
+        train = args.joint_ppo == 'near-hole-parallel-train' and args.train_dir and (args.fork_from or args.resume) and args.reset_distribution in ('mixed', 'success_neighborhood')
         if not (train or evaluation) or not args.progress_reward or args.execution_mode != 'nominal' or args.log_force_only or args.pose_ablation or args.pose_reference or args.execution_trace or args.execution_comparison:
             parser.error('--privileged-actor requires a mixed training fork/resume or explicit Nominal progress evaluation')
         if evaluation:

@@ -1,4 +1,4 @@
-"""Bounded oracle-policy diagnostic. A uses archived physical transitions only."""
+"""Oracle-policy diagnostics and initialization for the local PPO benchmark."""
 
 import csv
 import json
@@ -576,11 +576,50 @@ def compare_evaluations():
     csvout("physical.csv", summary)
 
 
+def initialize_easy():
+    from dataclasses import asdict, replace
+    import torch
+    from pose_while_inserting import joint_ppo as p
+
+    dest = ROOT / "oracle-easy-v1"
+    dest.mkdir(exist_ok=True)
+    initial, latest = dest / "round_00.pt", dest / "joint.pt"
+    if initial.exists() or latest.exists():
+        raise FileExistsError(f"Initial checkpoint already exists in {dest}")
+    source = ROOT / "nominal-progress-v1/round_05.pt"
+    cfg = p.easy_config(replace(p.Config(), seed=80001, rounds=5, batch=4096))
+    torch.manual_seed(cfg.seed)
+    dev = "cuda:0"
+    src = torch.load(source, map_location="cpu", weights_only=True)
+    _, enc, dec = p.load_model(p.DIRECTORY, "stability_temporal_best.pt", dev)
+    for key, module in (("encoder", enc), ("decoder", dec)):
+        module.load_state_dict(src[key])
+        module.requires_grad_(False).eval()
+    actor, critic = p.Actor(cfg).to(dev), p.Critic(cfg).to(dev)
+    torch.nn.init.orthogonal_(actor.head[-1].weight, gain=.01)
+    torch.nn.init.zeros_(actor.head[-1].bias)
+    joint, value = p.optimizers((enc, dec, actor, critic), cfg)
+    ckpt = dict(source=str(source), experiment=dest.name, round=0, added_round=0, cumulative_actions=0,
+                reset_distribution="success_neighborhood", execution_mode="nominal", log_force_only=False,
+                privileged_actor=True, num_envs=64, target_kl=.01, config=asdict(cfg),
+                reward_config=src["reward_config"], next_seeds={},
+                action_rng=[torch.Generator(device=dev).manual_seed(cfg.seed+i).get_state() for i in range(64)],
+                numpy_rng=np.random.default_rng(cfg.seed).bit_generator.state,
+                torch_rng=torch.get_rng_state(), cuda_rng=torch.cuda.get_rng_state(dev),
+                encoder=enc.state_dict(), decoder=dec.state_dict(), actor=actor.state_dict(), critic=critic.state_dict(),
+                joint_optimizer=joint.state_dict(), value_optimizer=value.state_dict())
+    tmp = initial.with_suffix(".tmp")
+    torch.save(ckpt, tmp)
+    tmp.replace(initial)
+    latest.symlink_to(initial.name)
+    print("ORACLE_EASY_INIT", initial, source, flush=True)
+
+
 if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("reward", "update", "compare"))
+    parser.add_argument("stage", choices=("reward", "update", "compare", "init-easy"))
     args = parser.parse_args()
     if args.stage == "compare":
         compare_evaluations()
@@ -591,7 +630,9 @@ if __name__ == "__main__":
     app = AppLauncher(headless=True, kit_args=f"--/persistent/isaac/asset_root/cloud={assets}").app
     try:
         OUT.mkdir(exist_ok=True)
-        if args.stage == "reward":
+        if args.stage == "init-easy":
+            initialize_easy()
+        elif args.stage == "reward":
             reward_check()
         else:
             replay()

@@ -51,6 +51,19 @@ class Config:
     velocity_rad_s: float = 2.0
 
 
+def easy_config(cfg):
+    return replace(cfg, actor_lr=3e-5, initial_log_std=math.log(.05))
+
+
+def optimizers(models, cfg):
+    enc, dec, actor, critic = models
+    joint = torch.optim.Adam([
+        dict(params=[*enc.parameters(), *dec.parameters()], lr=cfg.perception_lr),
+        dict(params=actor.parameters(), lr=cfg.actor_lr),
+    ])
+    return joint, torch.optim.Adam(critic.parameters(), lr=cfg.value_lr)
+
+
 def mlp(dims, activate_last=False):
     layers = []
     for i, (a, b) in enumerate(zip(dims, dims[1:])):
@@ -382,7 +395,7 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
             action = pre.tanh()[0].cpu().numpy()
             logp = actor.logprob(mean, pre).item()
             behavior = {}
-            if env.reset_distribution == 'mixed':
+            if env.reset_distribution in ('mixed', 'success_neighborhood'):
                 behavior = dict(old_mean=mean[0].detach().cpu().numpy().copy(),
                                 old_log_std=actor.dist(mean).scale[0].log().detach().cpu().numpy().copy())
             if privileged and not deterministic:
@@ -800,6 +813,7 @@ def episode_stats(e, round_id):
         difficulty=e.difficulty,
         execution_mode=e.execution_mode,
         **getattr(e, "force_stats", {}),
+        **{k: v for k, v in e.final_info.items() if k.startswith(('first_success_axial', 'first_success_xy', 'first_success_deg', 'post_success_'))},
         start_D_mm=e.start_distance * 1000,
         end_D_mm=e.end_distance * 1000,
         wall_s=e.wall_s,
@@ -1027,6 +1041,8 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
     CACHE.mkdir(parents=True, exist_ok=True)
     continuing = mode in ("continue", "continue-eval")
     c = replace(Config(), rounds=20, batch=1024, seed=70001) if parallel else Config()
+    if env.reset_distribution == 'success_neighborhood':
+        c = easy_config(c)
     torch.manual_seed(c.seed)
     rng = np.random.default_rng(c.seed)
     dev = env.robot.device
@@ -1054,13 +1070,7 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
             print("NEAR_RESET_OK", seed, e.init_id, json.dumps(e.reset_boundary), flush=True)
         return
     if fast or mode in ("train","continue","parallel-train"):
-        joint = torch.optim.Adam(
-            [
-                dict(params=[*enc.parameters(), *dec.parameters()], lr=c.perception_lr),
-                dict(params=actor.parameters(), lr=c.actor_lr),
-            ]
-        )
-        val = torch.optim.Adam(critic.parameters(), lr=c.value_lr)
+        joint, val = optimizers(models, c)
         if fast:
             from .fast_parallel import run_batches
             return run_batches(slots,models,(joint,val),renderer,library,extractor,bg,c,rng,rollout_budget,training_paths=training_paths)

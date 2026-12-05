@@ -38,7 +38,8 @@ def run_batches(
         rounds, batch = (2, 8 * n) if regression else (1, 16 * n)
     cfg = replace(cfg, batch=batch, rounds=rounds, seed=80001)
     mixed = slots[0].reset_distribution == "mixed"
-    target_kl = .01 if mixed else None
+    easy = slots[0].reset_distribution == "success_neighborhood"
+    target_kl = .01 if mixed or easy else None
     progress = slots[0].progress_reward
     source = slots[0].reward.source if progress else SOURCE
     privileged = bool(training_paths and len(training_paths)>3 and training_paths[3])
@@ -455,6 +456,9 @@ def run_batches(
                 total_reward=sum(t["reward"] for t in transitions),
                 privileged_actor=privileged, online_pose_valid=None if privileged else valid_pose, online_pose_D_mm=err_sum / valid_pose if valid_pose else None,
             )
+            if easy:
+                summary["behavior_mean"] = np.mean([t["old_mean"] for t in transitions], axis=0).tolist()
+                summary["behavior_std"] = np.exp(transitions[0]["old_log_std"]).tolist()
             if slots[0].log_force_only:
                 summary["unfinished_force_crossed"] = sum(slots[i].force_stats["first_force_tick"] is not None for i in ready)
                 summary["replay_excluded"] = actual - result["replayed"]

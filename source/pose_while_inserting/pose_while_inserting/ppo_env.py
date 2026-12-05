@@ -157,9 +157,11 @@ class AssemblyEnv:
                                 first_force_tick=None, force_returned=False, force_axial_mm=None,
                                 after_force_deepest_mm=None, after_force_net_mm=None,
                                 max_grip_mm=0., max_inhand_deg=0.)
-        self.goal_reset = self.reset_distribution == 'near_goal' or (
+        self.easy_reset = self.reset_distribution == 'success_neighborhood'
+        self.success_diagnostics = {}
+        self.goal_reset = self.easy_reset or self.reset_distribution == 'near_goal' or (
             self.reset_distribution == 'mixed' and np.random.default_rng([seed, 32971]).random() < .8)
-        self.reset_source = 'near_goal' if self.goal_reset else 'original_near_hole'
+        self.reset_source = ('success_neighborhood' if self.easy_reset else 'near_goal') if self.goal_reset else 'original_near_hole'
         self.reset_seed = seed
         self.reset_tick = self.ctx.current_time_step_index
         self.reset_clock = perf_counter()
@@ -265,6 +267,20 @@ class AssemblyEnv:
 
     def prepare_near_hole(self, rng):
         cfg = self.cfg
+        if self.easy_reset:
+            target = self.reward.goal.copy()
+            h = rng.uniform(.00035, .00055)
+            phi = rng.uniform(-math.pi, math.pi)
+            xy = .00006 * math.sqrt(rng.random()) * np.array([math.cos(phi), math.sin(phi)])
+            axis = rng.normal(size=3)
+            rv = axis / np.linalg.norm(axis) * rng.uniform(0., math.radians(.06))
+            target[:3, 3] += np.r_[xy, h]
+            target[:3, :3] = Rotation.from_rotvec(rv).as_matrix() @ target[:3, :3]
+            self.near_sample = dict(sample_h_mm=1000*h, sample_xy_mm=(1000*xy).tolist(),
+                                    sample_rotvec_rad=rv.tolist())
+            if self.fixture_clearance(target) < -.00005:
+                raise RimResetFailure("success neighborhood CAD penetration before placement")
+            return self.place_fast(target)
         if self.goal_reset:
             return self.prepare_near_goal(rng)
         goal = self.reward.goal
@@ -313,6 +329,10 @@ class AssemblyEnv:
             if term:
                 raise RimResetFailure(f"Near-hole preparation stopped: {info}")
         raise RimResetFailure(f"Near-hole handoff did not settle: {offset=}, {gap=}, {rot=}")
+
+    def fixture_clearance(self, transform):
+        xyz = self.plug_vertices.cpu().numpy() @ transform[:3, :3].T + transform[:3, 3]
+        return float(self.reward.fixture_nodes(xyz).min())
 
     def prepare_near_goal(self, rng):
         target = self.reward.goal.copy()
@@ -453,17 +473,24 @@ class AssemblyEnv:
             raise RimResetFailure(
                 f"Invalid near-hole first frame: {snap}, {gap=}, {rot=}"
             )
-        if self.fast_reset and (
-            (not (.05 <= snap["socket_normal_load_N"] <= .5 and .001 <= pose[2, 3] <= .002
-                  and self.reward.fixture_nodes(self.plug_vertices.cpu().numpy() @ pose[:3,:3].T + pose[:3,3]).min() > -.00005)
-             if self.goal_reset else snap["socket_normal_load_N"] > 0.0001)
-            or any(
-                v.get_contact_force_matrix(self.ctx.get_physics_dt()).norm() > 0.0001
-                for v in self.views[1:]
-            )
-        ):
-            raise RimResetFailure(f"invalid fixture contact or pose after placement: z={pose[2,3]:.6f} load={snap['socket_normal_load_N']:.4f}")
+        if self.easy_reset:
+            h = pose[2, 3] - self.reward.goal[2, 3]
+            if not (.00030 <= h <= .00060 and np.linalg.norm(offset) <= .00008
+                    and np.linalg.norm(rot) <= math.radians(.10)
+                    and snap["socket_resultant_N"] <= self.cfg.net_limit_N
+                    and snap["socket_normal_load_N"] <= self.cfg.normal_limit_N
+                    and self.fixture_clearance(pose) >= -.00005):
+                raise RimResetFailure(f"success neighborhood handoff outside bounds: {snap}")
         if self.fast_reset:
+            if self.reset_source == 'near_goal':
+                allowed_contact = (.05 <= snap["socket_normal_load_N"] <= .5 and .001 <= pose[2, 3] <= .002
+                                   and self.fixture_clearance(pose) > -.00005)
+            else:
+                allowed_contact = self.easy_reset or snap["socket_normal_load_N"] <= .0001
+            if not allowed_contact or any(
+                v.get_contact_force_matrix(self.ctx.get_physics_dt()).norm() > .0001 for v in self.views[1:]
+            ):
+                raise RimResetFailure(f"invalid fixture contact or pose after placement: z={pose[2,3]:.6f} load={snap['socket_normal_load_N']:.4f}")
             pad_mm = np.array([PAD_SIZE[0] * 500 + 0.1, PAD_SIZE[1] * 500 + 0.1, 0.65])
             if any(
                 not pts or not np.all(np.abs(pts) <= pad_mm)
@@ -727,6 +754,13 @@ class AssemblyEnv:
                 if (not self.in_prelude and self.first_precise_step is None and not reason
                         and self.settled * dt >= 0.1 and min(self.contacts()[0]) > 0.05):
                     self.first_precise_step = self.ctx.current_time_step_index
+                    if self.easy_reset:
+                        self.success_diagnostics = dict(first_success_axial_mm=ax*1000,
+                            first_success_xy_mm=lat*1000, first_success_deg=math.degrees(ang),
+                            post_success_ticks=0, post_success_aligned_ticks=0)
+                elif self.easy_reset and self.first_precise_step is not None:
+                    self.success_diagnostics['post_success_ticks'] += 1
+                    self.success_diagnostics['post_success_aligned_ticks'] += int(bool(self.settled) and not reason)
                 if self.hybrid and not self.in_prelude:
                     pose = subtract_frame_transforms(*self.fixture, self.plug.data.root_link_pos_w, self.plug.data.root_link_quat_w)
                     self.reward.substep(_matrix(*pose).detach().numpy(), self.count + 1, self.ctx.current_time_step_index,
@@ -765,6 +799,7 @@ class AssemblyEnv:
             angle_deg=math.degrees(ang),
             substeps=substep + 1,
             **(self.force_stats if self.log_force_only and not self.in_prelude else {}),
+            **self.success_diagnostics,
             **parts,
         )
         return (
