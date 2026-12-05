@@ -17,6 +17,8 @@
 
 ## 当前阶段
 
+已完成 oracle-learning-diagnostic-v1 的归档奖励复算、单批配对更新和八个物理回归。真值纠偏整回合回报在两种 SAPU 记账下均优于退离 Actor；较小 Actor 学习率保住了早期推进，两个分支精密成功均为 0/4。工作基线和默认奖励保持原配置。入口与数据见 README。
+
 已完成仿真特权 Actor/Critic 对照，使用逐帧真值手内 pose、冻结 RGB Encoder 和相同混合课程。部署路径仍使用原感知模型。训练量与前后固定 seed 结果见 README。
 
 已完成近目标固定 seed 的冻结 Actor / 纠偏控制律与预测 / 真值 pose 四组物理对照。复现与结果见 README；真值替换限于诊断评估。

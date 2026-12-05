@@ -49,6 +49,9 @@ def run_batches(
             raise ValueError("Progress experiment requires 64 slots and at most 20 rounds")
         if not json.loads((p.JOINT_CACHE / slots[0].reward.experiment / "reward-check.json").read_text())["passed"]:
             raise ValueError("Progress reward has not passed the physical ranking check")
+    archive_only = bool(training_paths and len(training_paths)>4 and training_paths[4])
+    if archive_only and (p.CACHE / 'batch.npz').exists():
+        raise FileExistsError('Diagnostic batch already exists; replay the archive')
     destination = p.CACHE / "joint.pt"
     if training_paths and not resume_saved:
         source = str(Path(training_paths[1]).expanduser().resolve(strict=True))
@@ -376,6 +379,11 @@ def run_batches(
             actual = sum(len(e.transitions) - e.update_start for e in segments)
             if not (batch <= actual == issued):
                 raise RuntimeError(f"Invalid action accounting: {actual=} {issued=}")
+            if archive_only:
+                from .oracle_batch import save_batch
+                save_batch(p.CACHE, segments, source, rng, cfg)
+                print("ORACLE_BATCH_COMPLETE", actual, flush=True)
+                return
             clock.use("optimizer")
             with torch.enable_grad():
                 result = p.update(

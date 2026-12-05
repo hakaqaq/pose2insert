@@ -213,6 +213,29 @@ python scripts/run_00015.py "${args[@]}" --joint-ppo near-hole-parallel-evaluate
 | 原孔口 | 训练前 | 4/4 | 1 | 0/4 |
 | 原孔口 | 训练后 | 4/4 | 1 | 0/4 |
 
+### 真值 Actor 的单批学习信号诊断
+
+`scripts/oracle_00015.py reward` 按 checkpoint、pose 来源及 seed 读取近目标真实轨迹。A0 使用归档首帧基线和实际动作后 SAPU 分支，A1 独立维护分数，仅把正常分支的乘法权重固定为 1。首帧同时用 CAD 和真实交接变换核对。折扣从第一个动作的 0 次方开始。按真实 Plug 在 F 系的相邻位置定义退离（局部 +Z）；这包含成功后回正或调整的步。成功前、首次成功步和成功后三段都用回合起点的折扣。
+
+下列命令在 `pose2insert` 中执行。输出目录独立，仅采一次新 batch。B0/B1 从同一行为 checkpoint 和两套 Adam 开始，共享实发动作、冻结 z、真值 pose、边界 bootstrap 和片段排列。两个分支的唯一优化配置差异为 Actor 学习率。固定输入探针比较在实际状态上的确定性指令，将 TCP 的平移与旋转一并换算到 Plug 原点。物理效果另由四个固定 seed 的回归测量。
+
+```bash
+root="$HOME/.cache/pose_while_inserting/joint-ppo"
+o="$root/oracle-learning-diagnostic-v1"
+args=(--headless --enable_cameras "--kit_args=--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official" --execution-mode nominal --progress-reward --privileged-actor)
+python scripts/oracle_00015.py reward
+python scripts/run_00015.py "${args[@]}" --oracle-batch --joint-ppo near-hole-parallel-train --reset-distribution mixed --train-dir "$o" --fork-from "$root/nominal-progress-v1/round_05.pt" --num-envs 64 --rollouts 1 --rollout-actions 4096 --online-batch 8 --fragment-batch 4
+python scripts/oracle_00015.py update
+for b in B0 B1; do
+  python scripts/run_00015.py "${args[@]}" --joint-ppo near-hole-parallel-evaluate --reset-distribution near_goal --checkpoint "$o/$b.pt" --result-dir "$o/eval_$b" --eval-seeds {33081..33084}
+done
+python scripts/oracle_00015.py compare
+```
+
+三组近目标归档各交接 7/8，33085 均在 reset 失败。共同 seed 的折扣回报 A0 均值（训练前 Actor、五轮后 Actor、真值纠偏）为 −0.0130、−0.0783、+0.6770；A1 为 −0.0125、−0.0780、+0.6768。纠偏的五条成功轨迹中两条成功后触发预测近裁面终止，完整回报只算到最后一个实际动作。其余三条成功到时限的轨迹也均优于各自配对 Actor。没有高穿透冻结。退离 Actor 在实际 +Z 步上的正密集贡献均值 +0.0118、负贡献 −0.0967，权重变化净贡献 +0.00213。逐 seed 及成功前/当步/后的账目见 `rewards.csv`。
+
+唯一新批有 4,150 个动作（近目标 2,750、原孔口 1,400），64 个跨批截断均保留 bootstrap，12 次新 Capture、0 次 Success。原始 GAE 的分解见 `learning_signal.npz`；近目标实际退离步的平均即时奖励 −0.00058、价值差 +0.00066、原始 GAE +0.02367（其中后续折扣奖励项 +0.00447、折扣价值差项 +0.01920）。两分支 Critic 最终参数逐项相同。B0/B1 的全批末态 KL 为 0.01123/0.00157；Actor 实际使用 3,639/4,150 与 4,150/4,150 个样本。33081–33084 均交接，未更新、B0、B1 精密成功各 0/4。三组前 20 步实际轴向推进中位数 0.646/0.358/0.641 mm。B1 保住初段动作，三条轨迹后来越过目标轴向平面并触发手部与 Socket 接触。每条轨迹的同刻误差和结束原因见 `physical.csv`。这些结果只覆盖一次更新和这组固定 seed。
+
 ## 当前机器与版本
 
 部署机器：`rlc123@192.168.0.106`（SSH 别名 `rlc123`）。以下命令在该机器执行。
