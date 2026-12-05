@@ -176,12 +176,24 @@ def confirm_capture(checkpoint, directory):
 
 
 @torch.no_grad()
-def zero_action_hold(env):
+def zero_action_hold(env, factor="baseline"):
     """Seed 35082, ordinary success-neighborhood handoff, 64 zero Nominal commands."""
     from .ppo_env import CACHE
 
     seed = 35082
+    if factor == 'velocity-fd':
+        env.effort_trace = []  # Retrieve the physical sample immediately preceding handoff.
     env.reset(seed)
+    if factor == 'velocity-fd':
+        last = env.effort_trace[-1]
+        assert last['tick'] == env.start_physics_step
+        env.velocity_prior_B = env.desired[0].new_tensor([last['tcp_before_B']])
+    elif factor == 'payload':
+        mass = env.plug.root_physx_view.get_masses().item()
+        env.support_force_W = -mass * env.desired[0].new_tensor([env.ctx.cfg.gravity])
+    elif factor == 'fixed-target':
+        env.handoff_target = tuple(x.clone() for x in env.measured())
+    env.zero_hold_factor = factor
     start = env.contact_snapshot()
     initial_tcp = vec(env.measured())
     env.effort_trace = []
@@ -197,9 +209,9 @@ def zero_action_hold(env):
     rows, env.effort_trace = env.effort_trace, None
     path = CACHE / 'oracle-easy-v1/zero-hold'
     path.mkdir(parents=True, exist_ok=True)
-    dest = path / f'{seed}.npz'
+    dest = path / (f'{seed}.npz' if factor == 'baseline' else f'{seed}-{factor}.npz')
     np.savez_compressed(dest, **{k: np.stack([r[k] for r in rows]) for k in rows[0]},
-        actions=actions, forces=forces, reasons=reasons, initial_tcp_F=initial_tcp,
+        factor=factor, actions=actions, forces=forces, reasons=reasons, initial_tcp_F=initial_tcp,
         initial_plug_F=np.r_[np.array(start['plug_pos_F_mm']) / 1000, start['plug_quat_F_wxyz']],
         T_W_F=env.T_W_F, T_W_B=_matrix(env.robot.data.root_link_pos_w, env.robot.data.root_link_quat_w).numpy(),
         gravity_W=env.ctx.cfg.gravity, plug_mass_kg=env.plug.root_physx_view.get_masses().item(),

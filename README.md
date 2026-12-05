@@ -288,6 +288,19 @@ python scripts/run_00015.py "${args[@]}" --joint-ppo near-hole-parallel-evaluate
 
 复现命令为 `python scripts/run_00015.py --headless --enable_cameras "--kit_args=--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official" --joint-ppo near-hole-zero-hold`。每物理子步的期望/实测位姿、OSC 速度、雅可比、重力力矩、指令与 PhysX 驱动力矩读回在 `oracle-easy-v1/zero-hold/35082.npz`。其中 `forces` 按策略步记录 Plug–Socket 峰值合力、峰值法向载荷和、手部–Socket 峰值法向载荷、步末左/右夹持法向载荷，单位 N。
 
+**零动作单因素物理对照。** 复用上面的 35082 基线，每个对照在单独仿真进程中执行相同 reset，交接后才启用一个变化。三组交接时的实测 Plug/TCP 位姿与基线一致到记录精度，各执行 64 个全零动作、320 个物理子步。表中位移相对各自交接时刻，Fixture Z 正向为退出方向，横向为末态 XY 净位移的范数。
+
+| 唯一变化 | TCP ΔZ mm | Plug ΔZ mm | Plug 横向 mm | Plug 转角变化 ° | 峰值合力 N | 首次精密成功动作 |
+|---|---:|---:|---:|---:|---:|---:|
+| 原 Nominal 基线 | −0.50372 | −0.50352 | 0.02308 | 0.0130 | 0 | 40 |
+| 加入 19 g Plug 质心重力前馈 | +0.00004 | +0.00404 | 0.11264 | 0.0301 | 0 | — |
+| 阻尼速度改用同一 TCP 在基座系的因果位姿差分 | −1.93367 | −1.93737 | 0.51843 | 0.1073 | 0.382 | — |
+| 将零动作目标固定为交接时实测 TCP | −0.01163 | −0.01488 | 0.01346 | 0.0086 | 0 | — |
+
+载荷前馈使用实测质量、当前 Plug 质心与 TCP 之间的力臂，将抵消重力的力与力矩通过雅可比转置加入关节力矩。速度对照使用相邻两个 240 Hz 物理时刻的同点同系位姿计算六维 twist，第一步使用交接前的最后一个真实物理区间。参考固定对照仅用于全零命令。所有组均保持双指接触且无保护终止。此 seed 上，单独补偿载荷基本消除轴向漂移，但横向漂移变大；单独固定位置参考也大幅减少下沉，最后 16 周期 Plug 仅再下移 0.00023 mm。单独替换速度反馈加大了漂移。它们反映局部零动作保持行为；奖励、Actor 和非零控制性能未在本组比较。
+
+在上面的零动作命令末尾分别添加 `--zero-hold-factor payload`、`--zero-hold-factor velocity-fd`、`--zero-hold-factor fixed-target` 即可复现。分支轨迹在原目录 `35082-<factor>.npz`，原轨迹 `35082.npz` 保留。
+
 ## 当前机器与版本
 
 部署机器：`rlc123@192.168.0.106`（SSH 别名 `rlc123`）。以下命令在该机器执行。

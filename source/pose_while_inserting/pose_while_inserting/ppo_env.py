@@ -85,6 +85,7 @@ class AssemblyEnv:
         self.execution_mode = execution_mode
         self.execution_probe = None
         self.effort_trace = None
+        self.zero_hold_factor = None
         self.progress_reward = progress_reward
         self.fast_reset = False
         self.trace = None
@@ -615,7 +616,13 @@ class AssemblyEnv:
         J[:, :3] += torch.cross(J[:, 3:].transpose(1, 2), lever[:, None], dim=-1).transpose(1, 2)
         R = matrix_from_quat(base[1]).transpose(1, 2)
         J = torch.cat((R @ J[:, :3], R @ J[:, 3:]), 1)
-        velocity = (J @ r.data.joint_vel[:, arm, None]).squeeze(-1)
+        joint_velocity = (J @ r.data.joint_vel[:, arm, None]).squeeze(-1)
+        velocity = joint_velocity
+        if self.zero_hold_factor == 'velocity-fd':
+            previous = self.velocity_prior_B
+            velocity = torch.cat((tcp_b[:, :3] - previous[:, :3],
+                                  quat_box_minus(tcp_b[:, 3:], previous[:, 3:])), 1) / self.ctx.get_physics_dt()
+            self.velocity_prior_B = tcp_b.detach().clone()
         gravity = rv.get_gravity_compensation_forces()[:, arm]
         tau = self.osc.compute(
             J,
@@ -633,6 +640,12 @@ class AssemblyEnv:
             implicit_mass = mass + J.mT @ ((dt * b + dt**2 * k)[:, None] * J)
             rhs = (tau - gravity).unsqueeze(-1) - dt * J.mT @ (k * velocity).unsqueeze(-1)
             tau = gravity + (mass @ torch.linalg.solve(implicit_mass, rhs)).squeeze(-1)
+        if self.zero_hold_factor == 'payload':
+            # Independent rigid-body load applied at its measured COM, expressed at TCP in B.
+            force_B = (R @ self.support_force_W[:, :, None]).squeeze(-1)
+            lever_B = (R @ (self.plug.data.root_com_pos_w - p)[:, :, None]).squeeze(-1)
+            wrench_B = torch.cat((force_B, torch.cross(lever_B, force_B, dim=1)), 1)
+            tau = tau + (J.mT @ wrench_B[:, :, None]).squeeze(-1)
         if self.probe_rows is not None:
             self.probe_cmd = tau[0].cpu().numpy().copy()
         r.set_joint_effort_target(tau, joint_ids=arm)
@@ -649,6 +662,7 @@ class AssemblyEnv:
                 tcp_after_F=vec(self.measured()), plug_after_F=vec(subtract_frame_transforms(
                     *self.fixture, self.plug.data.root_link_pos_w, self.plug.data.root_link_quat_w)),
                 target_B=target_b[0].tolist(), velocity_B=velocity[0].tolist(),
+                jacobian_velocity_B=joint_velocity[0].tolist(),
                 J_B=J[0].tolist(), gravity=gravity[0].tolist(), command=tau[0].tolist(),
                 actuation=rv.get_dof_actuation_forces()[0, arm].tolist()))
 
@@ -667,7 +681,9 @@ class AssemblyEnv:
         def bound(v, limit):
             return v * (limit / v.norm().clamp_min(1.0e-12)).clamp(max=1.0)
 
-        if self.execution_mode == "nominal" and not self.in_prelude:
+        if self.zero_hold_factor == 'fixed-target':
+            self.desired = self.handoff_target
+        elif self.execution_mode == "nominal" and not self.in_prelude:
             self.desired = (p + ACTION_M * a[:, :3], quat_box_plus(q, ACTION_RAD * a[:, 3:]))
         else:
             dp = self.desired[0] + ACTION_M * a[:, :3] - p

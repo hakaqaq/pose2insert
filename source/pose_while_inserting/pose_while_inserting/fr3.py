@@ -151,7 +151,7 @@ def exercise(app, sim_ctx, robot, socket, plug, steps):
     print("FR3_OK", flush=True)
 
 
-def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, touch=False, observe=False, rgb=False, mask_clip=None, reset_frames=False, sequences=False, joint_ppo=None, num_envs=None, rollout_budget=None, evaluation=None, progress_reward=False, execution_mode='nominal', execution_comparison=False, training_paths=None, log_force_only=False, reset_distribution='original'):
+def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, touch=False, observe=False, rgb=False, mask_clip=None, reset_frames=False, sequences=False, joint_ppo=None, num_envs=None, rollout_budget=None, evaluation=None, progress_reward=False, execution_mode='nominal', execution_comparison=False, training_paths=None, log_force_only=False, reset_distribution='original', zero_hold_factor='baseline'):
     zero_hold = joint_ppo == "near-hole-zero-hold"
     if zero_hold:
         joint_ppo = "near-hole-parallel-evaluate"
@@ -236,7 +236,7 @@ def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, tou
                 if zero_hold:
                     from .execution_check import zero_action_hold
                     env.fast_reset = True
-                    zero_action_hold(env)
+                    zero_action_hold(env, zero_hold_factor)
                 elif joint_ppo == "hybrid-progress-check":
                     from .progress_check import check
                     env.fast_reset = True
