@@ -1897,3 +1897,62 @@ transfer：各 seed 首十步命令分量范围，平移 / 旋转（归一化）
 训练后首十步的负 Z 输出明显减小。需横向纠偏的四条验证轨迹中只有一条首十步命令的平均横向分量朝向目标；需旋转纠偏的四条也只有一条旋转分量朝向目标。36082 和 36083 的初始 X 误差分别为 +0.077 和 −0.169 mm，但二者首十步平均归一化 X 命令均约 +0.0022。联合组 36084 和 36090 的初始旋转误差向量约为 (−0.062,+0.176,−0.315)° 和 (+0.040,−0.204,+0.201)°，策略三个旋转分量都保持相同符号。真值显式控制律在七次合法交接中均达到成功，首次成功在第 11–23 个动作；固定负 Z 控制仅在成功邻域交接样本上成功，其余六条均触发 hand_socket。各验证回合中途的正负误差及原始六维命令可由 eval_*.npz 复算。
 
 迁移到原近目标侧壁集合后，33082、33084、33085 仍未交接，其余五个全部到时限，精密成功 0/8（交接后 0/5）。平均轴向推进仅 0.086 mm，末态横向 0.425 mm、旋转 0.538°；同组原冻结 Actor 的归档结果为 0/8、推进 2.267 mm。最终 bridge 评估耗时 392.16 s，侧壁迁移 300.15 s。结果与可续训权重分别在配置目录的 `terminal_results.csv`、`updates.csv`、`round_05.pt`。本轮在第五轮停止。较小的中间误差提高了相对侧壁训练的采样成功密度，但确定性推进减弱，未观察到可靠的随方向纠偏或侧壁成功。Critic EV 较低，旋转局部得分排序也比平移弱；本实验无法独立判定输入归一化、探索与信用分配各自的影响。
+
+## Bridge Actor 的显式几何误差尺度
+
+两个 Actor 都使用冻结的 30 帧触觉 Encoder、同刻真实手内 pose 和动作前的六维有界控制参考误差。175 维输入的零基列 149–151 是目标 TCP 减实测 TCP 的 F 系平移，列 152–155 是相应的规范化 wxyz 误差四元数。Plug 原点相对目标的平移还受到 TCP 旋转力臂的影响。旧模式 `legacy` 将平移除以 0.03 m。候选 `precision` 将平移除以 0.001 m，只将四元数 xyz 除以 sin(0.5°)。从原 bridge 初始权重出发，将第一层同列除以相应的放大倍数，保留偏置、log-std 和其余参数。缺少 `actor_observation_profile` 字段的历史权重按 legacy 加载。
+
+在原 align、before、after 的 128、1,331、1,785 个动作前状态上复算完整因果输入。转换前后 mean 和 tanh(mean) 最大绝对差均为 2.80×10⁻⁹ 以内，标准差差为零，log-prob 最大差 9.54×10⁻⁷。before、after 使用归档的压缩前动作；显式控制律没有行为概率，在 align 上对两模型使用同一压缩前探针动作。第 5 轮 Actor 在 before 状态上，显式平移和旋转误差组对第一层的去均值贡献范数分别为 0.0156 和 0.00157，对六维确定性动作的局部 Jacobian Frobenius 范数均值分别为 0.000160、0.000133。固定其余输入，将显式平移误差设成该组样本均值，Z 动作的 RMS 改变量为 0.00000227。这是旧策略对单个输入组的局部响应；当前 TCP、目标 TCP 和手内 pose 还携带相关信息。逐组分位数、各输入列、输出灵敏度与带力臂的正负误差响应保存在诊断目录的 CSV 中。
+
+教师轨迹从 110001 起按现有 seed→课程类别映射分别选前八次尝试，每类前六个 seed 训练、后两个留出。划分先于采集，保留交接失败。监督目标是有界参考反解后经实际执行链下发的命令，使用动作前 RGB、原 low、因果 z、实测参考误差和真值手内 pose。两个诊断 Actor 从相同输出函数出发，各使用空 Adam、学习率 3e−4、同一 500×64 索引表及六维确定性动作 MSE。闭环评估由冻结 Actor 单独驱动。方向统计使用包含有界历史参考和旋转力臂的目标位移，物理成功采用原精密判据。
+
+复现命令在项目根目录的 pose2insert 环境中运行。结果分别保存在 `actor-scale-diagnostic-v1/teacher`、`legacy_fit`、`precision_fit` 和两份 `*_eval` 目录。
+
+```bash
+root="$HOME/.cache/pose_while_inserting/joint-ppo"
+base="$root/oracle-bridge-pgs-v1"
+out="$root/actor-scale-diagnostic-v1"
+args=(--headless --enable_cameras "--kit_args=--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official" --execution-mode bounded-reference --progress-reward --privileged-actor --reset-distribution bridge --success-terminal)
+ev=(--joint-ppo near-hole-parallel-evaluate)
+seeds=(36081 36086 36082 36083 36085 36087 36084 36090)
+python scripts/actor_scale_00015.py inputs
+read -ra teacher <<< "$(python scripts/actor_scale_00015.py seeds)"
+python scripts/run_00015.py "${args[@]}" "${ev[@]}" --checkpoint "$base/round_00.pt" --eval-seeds "${teacher[@]}" --result-dir "$out/teacher" --oracle-control align
+python scripts/actor_scale_00015.py fit
+for profile in legacy precision; do
+  python scripts/run_00015.py "${args[@]}" "${ev[@]}" --checkpoint "$out/${profile}_fit/actor.pt" --eval-seeds "${seeds[@]}" --result-dir "$out/${profile}_eval"
+done
+python scripts/actor_scale_00015.py results
+```
+
+监督数据共 32 次尝试，其中 110007 未通过原成功邻域的交接验收。23 个训练回合提供 430 个真实动作，8 个独立留出回合提供 155 个。下表为与实际执行教师命令的归一化六轴 RMSE。
+
+| 输入 / 划分 | X | Y | Z | Rx | Ry | Rz |
+|---|---:|---:|---:|---:|---:|---:|
+| 原尺度 / 训练 | .02045 | .01780 | .02120 | .02368 | .02533 | .01980 |
+| 精密尺度 / 训练 | .00881 | .01542 | .02118 | .01990 | .01152 | .01497 |
+| 原尺度 / 留出 | .02470 | .01695 | .02090 | .01307 | .02177 | .03228 |
+| 精密尺度 / 留出 | .01414 | .01563 | .02090 | .01179 | .01517 | .02992 |
+
+留出集总 RMSE 由 0.02244 降至 0.01891，逐回合有 6/8 个改善。仅统计动作前超过对应容差的状态，横向向内比例由 12/15 升到 14/15，旋转均为 24/24。正负误差下仍有分量偏差。例如初始到终止间所有留出状态按 X 误差负/正分组，显式控制律产生的平均横向目标 X 位移为 +0.0044/−0.0223 mm，精密尺度 Actor 为 +0.0082/−0.0094 mm。负 Ry 误差组的平均目标旋转分量为 −0.0015°，教师为 +0.0005°。正确的二维或三维总方向允许个别轴响应偏弱或反向。
+
+| 冻结物理评估 | 36081 | 36086 | 36082 | 36083 | 36085 | 36087 | 36084 | 36090 | 成功 / 尝试 |
+|---|---|---|---|---|---|---|---|---|---:|
+| 类别 | 邻域 | 邻域 | 横向 | 横向 | 旋转 | 旋转 | 联合 | 联合 | |
+| 监督原尺度 | 交接失败 | 成功 15 | 手部碰撞 212 | 手部碰撞 208 | 手部碰撞 196 | 成功 31 | 手部碰撞 200 | 手部碰撞 196 | 2/8 |
+| 监督精密尺度 | 交接失败 | 成功 15 | 手部碰撞 209 | 手部碰撞 204 | 成功 17 | 成功 20 | 手部碰撞 197 | 手部碰撞 196 | 3/8 |
+
+表内数字为到终止的实际动作数。两个监督 Actor 在训练集外的旋转组表现不同，但都未能处理四个横向或联合回合。为检验这种输入改动能否通过强化学习利用，纯 PPO 单独从原 bridge 第 0 轮转换；初始 Encoder、Decoder、Critic、Actor 的 log-std 和其余 Actor 参数完全一致，两套 Adam 均为空。
+
+纯 PPO 使用相同的 64 槽、80001 起的训练随机流、探索标准差、每批约 4096 动作、单 epoch 和原 KL 停更规则。执行转换会保留第 0 轮 Critic 的逐项权重及两套空 Adam。以下命令依赖上面的 shell 变量。
+
+```bash
+s="$root/oracle-bridge-scaled-v1"
+python scripts/actor_scale_00015.py init-ppo
+python scripts/run_00015.py "${args[@]}" "${ev[@]}" --checkpoint "$s/round_00.pt" --eval-seeds "${seeds[@]}" --result-dir "$s/before"
+python scripts/run_00015.py "${args[@]}" --joint-ppo near-hole-parallel-train --train-dir "$s" --resume --num-envs 64 --rollouts 5 --rollout-actions 4096 --online-batch 8 --fragment-batch 4
+python scripts/run_00015.py "${args[@]}" "${ev[@]}" --checkpoint "$s/round_05.pt" --eval-seeds "${seeds[@]}" --result-dir "$s/after"
+python scripts/actor_scale_00015.py results
+```
+
+在由监督 Actor 真实访问、最终发生手部碰撞的回合中，按归档状态离线反解同刻显式纠偏命令。精密尺度的四个失败回合，前 10 步、第 11–50 步及其后命令的总 RMSE 分别为 0.0625、0.0681、0.1051，原尺度五个失败回合分别为 0.0862、0.0925、0.1240。两组失败子集不同。这说明拟合误差在前十步就已存在，随后在自主访问的状态上加大。原教师验证轨迹上，同法重建命令与实际下发值的最大分量差为 0.000041；监督目标始终取实际下发值。

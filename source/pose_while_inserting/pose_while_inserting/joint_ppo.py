@@ -86,8 +86,27 @@ class Actor(nn.Module):
     def __init__(self, c, reference_policy=False):
         super().__init__()
         self.cfg = c
+        self.observation_profile = "legacy"
+        self.register_buffer(
+            "precision_error_scale",
+            torch.tensor([c.err_m / .001] * 3 + [1.] + [1 / math.sin(math.radians(.5))] * 3),
+            persistent=False,
+        )
         self.head = mlp([169 + (6 if reference_policy else 0), 256, 256, 128, 6])
         self.log_std = nn.Parameter(torch.full((6,), c.initial_log_std))
+
+    def set_observation_profile(self, name):
+        if name not in ("legacy", "precision"):
+            raise ValueError(f"Unknown Actor geometry profile {name!r}")
+        self.observation_profile = name
+
+    @torch.no_grad()
+    def convert_to_precision(self):
+        if self.observation_profile != "legacy":
+            raise ValueError("Expected legacy Actor weights")
+        # z128, q7, current TCP7, goal TCP7 precede the explicit error.
+        self.head[0].weight[:, 149:156].div_(self.precision_error_scale)
+        self.set_observation_profile("precision")
 
     def geometry_input(self, low, pose):
         # 00015 CAD assembly target is identity in F. All geometry precedes normalization.
@@ -96,12 +115,15 @@ class Actor(nn.Module):
         tcp = low[:, 7:14]
         err = torch.cat((goal[:, :3] - tcp[:, :3], quat_mul(qi, quat_conjugate(quat(tcp[:, 3:])))), dim=1)
         c = self.cfg
+        explicit_error = norm_pose(err, c.err_m)
+        if self.observation_profile == "precision":
+            explicit_error = explicit_error * self.precision_error_scale
         u = torch.cat(
             (
                 low[:, :7] / math.pi,
                 norm_pose(tcp, c.pos_m),
                 norm_pose(goal, c.pos_m),
-                norm_pose(err, c.err_m),
+                explicit_error,
                 low[:, 15:],
                 norm_pose(pose, c.pos_m),
             ),
@@ -216,6 +238,8 @@ class Episode:
         }
         fields.update({k: v for k, v in d.items() if k.startswith("initial_")})
         tr = self.transitions
+        if tr and "teacher_z" in tr[0]:
+            fields["frozen_z"] = np.stack([x["teacher_z"] for x in tr])
         for k in (
             "action",
             "pre",
@@ -295,6 +319,16 @@ def alignment_action(tcp, inhand):
     # Rotate about the estimated CAD origin; the real actuator commands the TCP.
     translation = bounded(dp + arm_to_plug - quat_apply(dq,arm_to_plug), ACTION_M)
     return torch.cat((translation/ACTION_M, rotation/ACTION_RAD),dim=1)
+
+
+def alignment_command(tcp, pose, base_p, base_q):
+    """Invert the executed reference update for the diagnostic servo target."""
+    from isaaclab.utils.math import quat_box_minus, quat_box_plus
+    from .sequence_capture import ACTION_M, ACTION_RAD
+    nominal = alignment_action(tcp, pose)
+    goal_p = tcp[:, :3] + ACTION_M * nominal[:, :3]
+    goal_q = quat_box_plus(tcp[:, 3:], ACTION_RAD * nominal[:, 3:])
+    return torch.cat(((goal_p - base_p) / ACTION_M, quat_box_minus(goal_q, base_q) / ACTION_RAD), 1).clamp(-1, 1)
 
 
 @torch.no_grad()
@@ -396,20 +430,16 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
             control_pose = (as_tensor(d["label_pose"][t:t+1], device)
                             if pose_ablation in ("actor_gt", "servo_gt") else pose)
             if deterministic and getattr(env, "oracle_control", None):
-                from .sequence_capture import ACTION_M, ACTION_RAD
-                from isaaclab.utils.math import quat_box_minus, quat_box_plus
                 command = np.zeros(6, np.float32)
                 if env.oracle_control == "align":
                     tcp = low[:,7:14]
-                    nominal = alignment_action(tcp, control_pose)
-                    base_p, base_q = env.carried_reference(tcp[:,:3], tcp[:,3:])
-                    goal_p = tcp[:,:3] + ACTION_M * nominal[:,:3]
-                    goal_q = quat_box_plus(tcp[:,3:], ACTION_RAD * nominal[:,3:])
-                    command = torch.cat(((goal_p-base_p)/ACTION_M,
-                                         quat_box_minus(goal_q,base_q)/ACTION_RAD), 1).clamp(-1,1)[0].cpu().numpy()
+                    base = env.carried_reference(tcp[:, :3], tcp[:, 3:])
+                    command = alignment_command(tcp, control_pose, *base)[0].cpu().numpy()
                 elif env.oracle_control in ("axial", "retreat"):
                     command[2] = -.10 if env.oracle_control == "axial" else .10
-                return torch.full_like(control_pose[:,:6], float("nan")), command, float("nan"), {}
+                return (torch.full_like(control_pose[:,:6], float("nan")), command, float("nan"),
+                        {"teacher_z": detail["memory"][0,-1].detach().cpu().numpy().copy()}
+                        if env.oracle_control == "align" and privileged else {})
             if pose_ablation in ("servo_pred", "servo_gt"):
                 command = alignment_action(low[:,7:14], control_pose)[0].cpu().numpy()
                 # A deterministic servo has no Gaussian action or behavior likelihood.
@@ -1265,6 +1295,7 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
             tmp.replace(CACHE / "joint.pt")
         return
     weights = torch.load(checkpoint if evaluation else CACHE / "joint.pt", map_location=dev, weights_only=True)
+    models[2].set_observation_profile(weights.get("actor_observation_profile", "legacy"))
     if evaluation:
         override = len(evaluation) > 5 and evaluation[5]
         if weights.get("success_terminal", False) != env.success_terminal and not (
@@ -1320,7 +1351,7 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
             print("EVAL_RESULT", seed, row["steps"], row["reason"], row["first_success_step"], flush=True)
         if evaluation:
             row.update(success_terminal=env.success_terminal, source_success_terminal=weights.get("success_terminal", False),
-                       control=env.oracle_control or "actor")
+                       actor_observation_profile=actor.observation_profile, control=env.oracle_control or "actor")
             if e.reason == "success" and env.success_terminal:
                 last = e.transitions[-1]
                 assert last["terminated"] and not last["truncated"] and last["next_value"] == 0

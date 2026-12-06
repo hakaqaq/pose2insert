@@ -69,6 +69,7 @@ def run_batches(
         map_location=dev,
         weights_only=True,
     )
+    models[2].set_observation_profile(saved.get("actor_observation_profile", "legacy"))
     profile = p.reference_profile() if slots[0].reference_policy else None
     if saved.get("controller_profile") != profile:
         raise ValueError("Training controller/input profile differs from checkpoint")
@@ -555,6 +556,7 @@ def run_batches(
                 torch.save(
                     dict(
                         log_force_only=slots[0].log_force_only, source=source, execution_mode=slots[0].execution_mode,
+                        actor_observation_profile=models[2].observation_profile,
                         controller_profile=profile, success_terminal=slots[0].success_terminal, privileged_actor=privileged, reset_distribution=slots[0].reset_distribution, target_kl=target_kl,
                         reward_config=dict(version=slots[0].reward.experiment, dense_weight=slots[0].reward.dense_weight,
                                            capture=1., success=1., progress_difference=progress),
