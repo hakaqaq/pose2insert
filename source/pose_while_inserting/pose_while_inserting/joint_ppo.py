@@ -312,6 +312,7 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
         stage("reset")
     e = Episode(seed, limit)
     e.execution_mode = env.execution_mode
+    e.success_terminal = env.success_terminal
     e.reward_fields = (*REWARD_FIELDS, *env.reward.extra_fields)
     e.difficulty = "near_hole" if env.near_hole else "rim_contact"
     try:
@@ -341,6 +342,13 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
         tic = perf_counter()
         e.append(obs, extractor, bg, device)
         d = e.d
+        if env.success_terminal and t and e.transitions[-1]["terminated"]:
+            # Snapshot the terminating substep, including RGB. No subsequent Actor call or bootstrap.
+            e.status.append("terminal")
+            e.online_pose.append(d["label_pose"][t].copy())
+            e.forward_ms.append(e.sense_ms[-1])
+            e.transitions[-1]["next_value"] = 0.
+            break
         if t == 0 and not privileged:
             with region("retrieve"):
                 r = retrieve_top8(
@@ -387,6 +395,21 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
             low = d["low"][t:t+1]
             control_pose = (as_tensor(d["label_pose"][t:t+1], device)
                             if pose_ablation in ("actor_gt", "servo_gt") else pose)
+            if deterministic and getattr(env, "oracle_control", None):
+                from .sequence_capture import ACTION_M, ACTION_RAD
+                from isaaclab.utils.math import quat_box_minus, quat_box_plus
+                command = np.zeros(6, np.float32)
+                if env.oracle_control == "align":
+                    tcp = low[:,7:14]
+                    nominal = alignment_action(tcp, control_pose)
+                    base_p, base_q = env.carried_reference(tcp[:,:3], tcp[:,3:])
+                    goal_p = tcp[:,:3] + ACTION_M * nominal[:,:3]
+                    goal_q = quat_box_plus(tcp[:,3:], ACTION_RAD * nominal[:,3:])
+                    command = torch.cat(((goal_p-base_p)/ACTION_M,
+                                         quat_box_minus(goal_q,base_q)/ACTION_RAD), 1).clamp(-1,1)[0].cpu().numpy()
+                elif env.oracle_control in ("axial", "retreat"):
+                    command[2] = -.10 if env.oracle_control == "axial" else .10
+                return torch.full_like(control_pose[:,:6], float("nan")), command, float("nan"), {}
             if pose_ablation in ("servo_pred", "servo_gt"):
                 command = alignment_action(low[:,7:14], control_pose)[0].cpu().numpy()
                 # A deterministic servo has no Gaussian action or behavior likelihood.
@@ -404,7 +427,7 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
             action = pre.tanh()[0].cpu().numpy()
             logp = actor.logprob(mean, pre).item()
             behavior = {}
-            if env.reset_distribution in ('mixed', 'success_neighborhood'):
+            if env.reset_distribution in ('mixed', 'success_neighborhood') or env.success_terminal:
                 behavior = dict(old_mean=mean[0].detach().cpu().numpy().copy(),
                                 old_log_std=actor.dist(mean).scale[0].log().detach().cpu().numpy().copy())
             if privileged and not deterministic:
@@ -421,6 +444,8 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
             prev["next_value"] = v
             if status != "ok" and not prev["terminated"]:
                 prev.update(terminated=True, truncated=False)
+                if env.success_terminal:
+                    prev["next_value"] = 0.
                 e.reason = status
             if prev["terminated"] or prev["truncated"]:
                 break
@@ -582,6 +607,8 @@ def value_fit(critic, episodes):
     fit = dict(old_value_mean=np.mean(old_values), old_value_std=np.std(old_values),
                value_target_mean=target.mean(), value_target_std=target.std())
     for name, values in (("before", old_values), ("after", new_values)):
+        fit["value_variance_" + name] = np.var(values)
+        fit["target_variance"] = target_var
         residual = target - values
         fit["critic_mse_" + name] = np.mean(residual ** 2)
         fit["critic_ev_" + name] = 1 - residual.var() / target_var if target_var > 1e-12 else None
@@ -605,12 +632,68 @@ def prefix_states(group, renderer, enc, dec):
     return states
 
 
+@torch.no_grad()
+def check_terminal_rollout(episodes, actor, critic, c, first):
+    """Replay each new state/action pair before updating, including the cut bootstrap."""
+    errors, targets, raw, normalized, ticks, scores = [], [], [], [], [], []
+    nterm = ncut = 0
+    for e in episodes:
+        d, start = e.d, e.update_start
+        tr = e.transitions[start:]
+        stop = len(e.transitions)
+        dev = d["low"].device
+        def array(key):
+            return as_tensor(np.stack([r[key] for r in tr]), dev)
+        def value(a, b):
+            return critic(d["low"][a:b], *(as_tensor(d[k][a:b], dev) for k in critic_fields(d)))
+        z = torch.stack([r["frozen_z"] for r in tr])
+        mean = actor(z, d["low"][start:stop], as_tensor(d["label_pose"][start:stop], dev),
+                     as_tensor(d["reference_error"][start:stop], dev))
+        logp = actor.logprob(mean, array("pre"))
+        errors.append(float((logp-array("logp")).abs().max()))
+        torch.testing.assert_close(array("pre").tanh(), array("action"))
+        np.testing.assert_array_equal(d["previous_action"][start+1:stop+1], array("action").cpu().numpy())
+        np.testing.assert_array_equal(np.diff(d["physics_step"][start:stop+1]), [r["substeps"] for r in tr])
+        torch.testing.assert_close(value(start,stop), array("value"), rtol=1e-4, atol=2e-5)
+        if tr[-1]["terminated"]:
+            assert not tr[-1]["truncated"] and tr[-1]["next_value"] == 0
+            nterm += 1
+        elif tr[-1]["truncated"]:
+            torch.testing.assert_close(value(stop,stop+1), array("next_value")[-1:], rtol=1e-4, atol=2e-5)
+            ncut += 1
+        targets.extend(r["ret"] for r in tr)
+        ticks.extend(d["settled_ticks"][start:stop])
+        scores.extend(r["previous_score"] for r in tr)
+        if first:
+            g = tr[-1]["next_value"]
+            for r in reversed(tr):
+                tail = r["next_value"] if r["truncated"] else g
+                g = r["reward"] + (0 if r["terminated"] else c.gamma*((1-c.gae)*r["next_value"] + c.gae*tail))
+                np.testing.assert_allclose(g, r["ret"], atol=1e-7)
+                raw.append(g-r["value"])
+                normalized.append(r["adv"])
+    assert max(errors) < .001
+    if first:
+        a = np.array(raw)
+        np.testing.assert_allclose((a-a.mean())/max(a.std(),1e-8), normalized, atol=1e-6)
+    ret, score = np.asarray(targets), np.asarray(scores)
+    def group_stats(mask):
+        return [int(mask.sum()), float(ret[mask].mean()) if mask.any() else None]
+    return dict(full_replay_n=len(ret), full_max_logp_error=max(errors), terminals_checked=nterm,
+                truncations_checked=ncut, return_by_settled=[group_stats(np.array(ticks)==0), group_stats(np.array(ticks)>0)],
+                score_median=float(np.median(score)),
+                return_by_score=[group_stats(score<=np.median(score)), group_stats(score>np.median(score))])
+
+
 def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_prefix=True, parallel_training=False, gradient_probe=True, prefix_width=1, fragment_width=2, timing=None, target_kl=None, privileged=False):
     enc, dec, actor, critic = models
     joint_opt, value_opt = opts
     enc.train(not privileged)
     dec.train(not privileged)
     advantage_diagnostics = gae(episodes, c)
+    terminal_run = privileged and getattr(episodes[0], "success_terminal", False)
+    if terminal_run:
+        advantage_diagnostics.update(check_terminal_rollout(episodes, actor, critic, c, round_id == 1))
     # One epoch over actions. Contiguous fragments stay within their own physical reset.
     chunks = [
         (e, t, min(t + BPTT, len(e.transitions)))
@@ -661,6 +744,11 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
                 if "reference_error" in records[0][0].d:
                     batch["reference_error"] = as_tensor(np.stack([e.d["reference_error"][t] for e,t in records]), z.device)
                 loss, ratio = ppo_loss(actor, z, low, pose, batch['pre'], batch, c.clip, stats)
+                if terminal_run and round_id == 1:
+                    adv = batch["adv"].detach().cpu().numpy()
+                    rat = ratio.detach().cpu().numpy()
+                    clipped = np.where(adv >= 0, np.minimum(rat, 1+c.clip), np.maximum(rat, 1-c.clip))
+                    np.testing.assert_allclose(loss.item(), -(adv*clipped).mean(), atol=1e-6)
                 loss.backward()
                 objective = loss.detach().item()
                 metrics.extend((objective, np.nan, np.nan, np.nan, v) for v in ratio.detach().tolist())
@@ -824,7 +912,7 @@ def episode_stats(e, round_id):
         seed=e.seed,
         steps=len(tr),
         difficulty=e.difficulty,
-        execution_mode=e.execution_mode,
+        execution_mode=e.execution_mode, success_terminal=getattr(e, "success_terminal", False),
         **getattr(e, "force_stats", {}),
         **{k: v for k, v in e.final_info.items() if k.startswith(('first_success_axial', 'first_success_xy', 'first_success_deg', 'first_success_net', 'first_success_normal', 'post_success_'))},
         start_D_mm=e.start_distance * 1000,
@@ -1054,7 +1142,7 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
     CACHE.mkdir(parents=True, exist_ok=True)
     continuing = mode in ("continue", "continue-eval")
     c = replace(Config(), rounds=20, batch=1024, seed=70001) if parallel else Config()
-    if env.reset_distribution == 'success_neighborhood':
+    if env.reset_distribution == 'success_neighborhood' or env.success_terminal:
         c = easy_config(c)
     torch.manual_seed(c.seed)
     rng = np.random.default_rng(c.seed)
@@ -1178,6 +1266,11 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
         return
     weights = torch.load(checkpoint if evaluation else CACHE / "joint.pt", map_location=dev, weights_only=True)
     if evaluation:
+        override = len(evaluation) > 5 and evaluation[5]
+        if weights.get("success_terminal", False) != env.success_terminal and not (
+                override and env.success_terminal and not weights.get("success_terminal", False)):
+            raise ValueError("Success termination differs from checkpoint; explicit frozen baseline evaluation required")
+        env.oracle_control = evaluation[6] if len(evaluation) > 6 else None
         if weights.get("controller_profile") != (reference_profile() if env.reference_policy else None):
             raise ValueError("Evaluation controller/input profile differs from checkpoint")
         if weights.get('privileged_actor', False) and pose_ablation != 'privileged_actor':
@@ -1225,6 +1318,15 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
             row.update(pose_ablation=pose_ablation or "actor_pred", execution_mode=env.execution_mode, split="specified", checkpoint=str(checkpoint), round=weights["round"],
                        reset_error=getattr(e, "reset_error", None), handoff=bool(e.status and e.status[0] == 'ok'))
             print("EVAL_RESULT", seed, row["steps"], row["reason"], row["first_success_step"], flush=True)
+        if evaluation:
+            row.update(success_terminal=env.success_terminal, source_success_terminal=weights.get("success_terminal", False),
+                       control=env.oracle_control or "actor")
+            if e.reason == "success" and env.success_terminal:
+                last = e.transitions[-1]
+                assert last["terminated"] and not last["truncated"] and last["next_value"] == 0
+                assert e.d["physics_step"][e.n-1] == env.first_precise_step
+                assert sum(tr["success_reward"] for tr in e.transitions) == last["success_reward"] == 1
+                row.update(env.hold_after_success())
         stats.append(row)
         if before:
             controls.extend(pose_controls(e, models, before, renderer))

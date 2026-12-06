@@ -99,6 +99,7 @@ class AssemblyEnv:
         self.zero_hold_factor = None
         self.progress_reward = progress_reward
         self.fast_reset = False
+        self.success_terminal = False
         self.reference_policy = False
         self.unified_com = False
         self.trace = None
@@ -368,6 +369,9 @@ class AssemblyEnv:
         phi = rng.uniform(-math.pi, math.pi)
         side = np.array([math.cos(phi), math.sin(phi)])
         rv = rng.uniform(-math.radians(.08), math.radians(.08), 3)
+        if self.success_terminal:
+            # Specialist only: a symmetric tilt spanning the precise angular tolerance.
+            rv *= rng.uniform(math.radians(.35), math.radians(.50)) / np.linalg.norm(rv)
         vertices = self.plug_vertices.detach().cpu().numpy()
         def clearance(xy):
             return self.reward.fixture_nodes(rotated + np.r_[xy, target[2, 3]]).min()
@@ -598,6 +602,7 @@ class AssemblyEnv:
         F, P = _matrix(*tcp), _matrix(*pose)
         return dict(
             **({"reference_error": self.reference_observation(*tcp)} if self.reference_policy else {}),
+            **({"settled_ticks": self.settled} if self.success_terminal else {}),
             sense_ms=sense,
             rgb=im["rgb"],
             valid=im["valid"],
@@ -715,7 +720,7 @@ class AssemblyEnv:
             return self.carried_reference(*self.measured())
         return self.desired if self.execution_mode == "leaky" or self.in_prelude else self.measured()
 
-    def step(self, action, *, image=True, slip_probe=False, substeps=STRIDE):
+    def step(self, action, *, image=True, slip_probe=False, substeps=STRIDE, hold_samples=None):
         action = np.asarray(action, dtype=np.float32)
         if action.shape != (6,) or not np.isfinite(action).all() or (np.abs(action) > 1).any():
             raise ValueError("Expected a finite six-axis normalized action")
@@ -725,7 +730,10 @@ class AssemblyEnv:
         def bound(v, limit):
             return v * (limit / v.norm().clamp_min(1.0e-12)).clamp(max=1.0)
 
-        if self.zero_hold_factor == 'fixed-target':
+        if hold_samples is not None:
+            assert self.success_terminal and self.first_precise_step == self.ctx.current_time_step_index
+            self.desired = (p.clone(), q.clone())
+        elif self.zero_hold_factor == 'fixed-target':
             self.desired = self.handoff_target
         elif self.execution_mode in ("nominal", "bounded-reference") and not self.in_prelude:
             if self.execution_mode == "bounded-reference":
@@ -805,6 +813,13 @@ class AssemblyEnv:
                     reason = "overload"
                 elif grip_m > self.cfg.grip_limit_m or rotation > self.cfg.grip_limit_rad:
                     reason = "grasp_slip"
+                if hold_samples is not None:
+                    left, right = self.contacts()[0]
+                    hold_samples.append((self.ctx.current_time_step_index, ax*1000, lat*1000,
+                                         math.degrees(ang), left, right, net, loads[0], reason))
+                    if reason or min(left, right) <= .05:
+                        break
+                    continue
                 if self.log_force_only and not self.in_prelude:
                     tick = self.ctx.current_time_step_index - self.start_physics_step
                     stats = self.force_stats
@@ -830,7 +845,7 @@ class AssemblyEnv:
                 if (not self.in_prelude and self.first_precise_step is None and not reason
                         and self.settled * dt >= 0.1 and min(self.contacts()[0]) > 0.05):
                     self.first_precise_step = self.ctx.current_time_step_index
-                    if self.easy_reset:
+                    if self.easy_reset or self.success_terminal:
                         self.success_diagnostics = dict(first_success_axial_mm=ax*1000,
                             first_success_xy_mm=lat*1000, first_success_deg=math.degrees(ang),
                             first_success_net_N=net, first_success_normal_N=loads[0],
@@ -842,6 +857,9 @@ class AssemblyEnv:
                     pose = subtract_frame_transforms(*self.fixture, self.plug.data.root_link_pos_w, self.plug.data.root_link_quat_w)
                     self.reward.substep(_matrix(*pose).detach().numpy(), self.count + 1, self.ctx.current_time_step_index,
                                         self.first_precise_step is not None, failed=bool(reason))
+                if self.success_terminal and self.first_precise_step == self.ctx.current_time_step_index and not self.in_prelude:
+                    assert not reason
+                    reason = "success"
                 if slip_probe:
                     self.probe_rows.append(self.probe_state(reason or "running", self.desired))
                     if reason == "grasp_slip":
@@ -851,6 +869,8 @@ class AssemblyEnv:
                                                          (ax, lat, ang), reason)
                 if reason:
                     break
+        if hold_samples is not None:
+            return
         self.count += 1
         self.previous = action.copy()
         self.last_distance = dist
@@ -859,12 +879,12 @@ class AssemblyEnv:
             with torch.no_grad():
                 pose = subtract_frame_transforms(*self.fixture, self.plug.data.root_link_pos_w,
                                                  self.plug.data.root_link_quat_w)
-                parts = self.reward.step(_matrix(*pose).numpy(), self.T_W_F, self.count, bool(reason))
+                parts = self.reward.step(_matrix(*pose).numpy(), self.T_W_F, self.count, bool(reason and reason != "success"))
                 if self.log_force_only and self.force_stats["first_force_action"] == self.count:
                     print("FORCE_ACTION", self.reset_seed, self.count, "ticks", substep+1,
                           "step_failed", bool(reason), "reward", parts["total_reward"],
                           "natural_last", parts["natural_last"], flush=True)
-                if parts["natural_last"] and self.entry_reset:
+                if parts["natural_last"] and self.entry_reset and not reason:
                     reason = "horizon"
         info = dict(
             reason=reason,
@@ -886,6 +906,19 @@ class AssemblyEnv:
             False,  # external rollout cuts are handled by the collector
             info,
         )
+
+    def hold_after_success(self):
+        target = vec(self.measured()).tolist()
+        rows = []
+        ticks = round(1 / self.ctx.get_physics_dt())
+        self.step(np.zeros(6), image=False, substeps=ticks, hold_samples=rows)
+        data = np.asarray([r[:-1] for r in rows], dtype=float)
+        aligned = (abs(data[:,1]) < .2) & (data[:,2] < .15) & (data[:,3] < .25)
+        return dict(hold_tcp_F=target, hold_ticks=len(rows), hold_all_aligned=bool(aligned.all()),
+                    hold_reason=rows[-1][-1] or ("grip_contact" if min(rows[-1][4:6]) <= .05 else "complete"),
+                    hold_max_abs_errors=np.abs(data[:,1:4]).max(0).tolist(),
+                    hold_final_errors=data[-1,1:4].tolist(), hold_min_fingers_N=data[:,4:6].min(0).tolist(),
+                    hold_peak_socket_N=data[:,6:8].max(0).tolist(), hold_final_loads_N=data[-1,4:8].tolist())
 
     def contact_snapshot(self):
         """At the current completed physical step; contact points and normals in fixture F."""

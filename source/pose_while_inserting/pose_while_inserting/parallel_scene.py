@@ -95,7 +95,7 @@ def batch_call(model, method, items):
     return call(*args).split(sizes, dim=0)
 
 
-def run_clones(app, sim, scene, robot, socket, plug, faces, mode, rollout_budget=None, *, progress_reward=False, execution_mode='nominal', training_paths=None, log_force_only=False, reset_distribution='original'):
+def run_clones(app, sim, scene, robot, socket, plug, faces, mode, rollout_budget=None, *, success_terminal=False, progress_reward=False, execution_mode='nominal', training_paths=None, log_force_only=False, reset_distribution='original'):
     greenlets()
     scene.clone_environments(copy_from_source=True)
     scene.filter_collisions([])
@@ -141,6 +141,7 @@ def run_clones(app, sim, scene, robot, socket, plug, faces, mode, rollout_budget
                 near_hole=True,
                 reset_distribution=reset_distribution, log_force_only=log_force_only, progress_reward=progress_reward, execution_mode=execution_mode,
             )
+            env.success_terminal = success_terminal
             if execution_mode == "bounded-reference":
                 env.enable_reference_policy()
             root = scene.env_prim_paths[i] + "/"

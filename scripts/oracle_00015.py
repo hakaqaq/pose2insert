@@ -576,17 +576,74 @@ def compare_evaluations():
     csvout("physical.csv", summary)
 
 
-def initialize_easy(reference_policy=False):
+def terminal_results():
+    """Recount archived physical episodes without inferring events from sampled frames."""
+    from scipy.spatial.transform import Rotation
+    out = ROOT / "oracle-near-goal-pgs-v1"
+    episodes = []
+    for tag, directory in [("old_continuing", ROOT / "oracle-easy-pgs-v1/after"),
+                           *((name, out / name) for name in ("easy_hold","align","zero","axial","retreat","before","after"))]:
+        source = directory / "evaluation.csv"
+        if not source.exists():
+            continue
+        with source.open() as stream:
+            for row in csv.DictReader(stream):
+                seed = int(row["seed"])
+                entry = dict(group=tag, seed=seed, handoff=row["handoff"], reason=row["reason"],
+                             reset_error=row["reset_error"], actions=int(row["steps"]))
+                episodes.append(entry)
+                if row["handoff"] != "True":
+                    continue
+                with np.load(directory / f"eval_{seed}.npz") as a:
+                    reward = a["reward"]
+                    discounted = .99**np.arange(len(reward)) * reward
+                    hit = np.flatnonzero(a["success_reward"])
+                    split = hit[0]+1 if len(hit) else len(reward)
+                    tf = assembly(a["label_T_F_TCP"], a["label_pose"])
+                    p = tf[:, :3, 3]*1000
+                    rv = Rotation.from_matrix(tf[:, :3, :3]).as_rotvec(degrees=True)
+                    n = min(10,len(reward))
+                    acts = a["action"][:n]
+                    # Actor-command contribution about TCP, excluding history carry.
+                    lever = p[:n] - a["label_T_F_TCP"][:n,:3,3]*1000
+                    da = .5*acts[:,3:]
+                    dp = .8*acts[:,:3] + Rotation.from_rotvec(da,degrees=True).apply(lever)-lever
+                    def inward(delta, error):
+                        return float(np.mean(-np.sum(delta*error, axis=1) / np.maximum(np.linalg.norm(error,axis=1),1e-12)))
+                    entry.update(discounted_return=discounted.sum(), through_success=discounted[:split].sum(),
+                                 tail_after_success=discounted[split:].sum() if len(hit) else None,
+                                 success_events=len(hit), success_action=int(split) if len(hit) else None,
+                                 first_precise_s=row["first_precise_s"], terminated=bool(a["terminated"][-1]),
+                                 truncated=bool(a["truncated"][-1]), terminal_next_value=a["next_value"][-1],
+                                 initial_xyz_mm=p[0].tolist(), initial_rotvec_deg=rv[0].tolist(),
+                                 initial_xy_mm=np.linalg.norm(p[0,:2]), initial_angle_deg=np.linalg.norm(rv[0]),
+                                 end_xyz_mm=p[-1].tolist(), end_xy_mm=np.linalg.norm(p[-1,:2]),
+                                 end_angle_deg=np.linalg.norm(rv[-1]), advance_mm=p[0,2]-p[-1,2],
+                                 mean_action_first10=acts.mean(0).tolist(),
+                                 first10_xy_inward_mm=inward(dp[:,:2],p[:n,:2]), first10_rot_inward_deg=inward(da,rv[:n]),
+                                 peak_net_N=row["net_N"], peak_normal_N=row["lip_N"])
+                    entry.update({k: v for k,v in row.items() if k.startswith("hold_")})
+    with (out / "terminal_results.csv").open("w", newline="") as stream:
+        w = csv.DictWriter(stream, fieldnames=list(dict.fromkeys(k for row in episodes for k in row)))
+        w.writeheader()
+        w.writerows(episodes)
+
+
+def initialize_easy(reference_policy=False, specialist=False):
     from dataclasses import asdict, replace
     import torch
     from pose_while_inserting import joint_ppo as p
 
     dest = ROOT / ("oracle-easy-pgs-v1" if reference_policy else "oracle-easy-v1")
+    if specialist:
+        dest = ROOT / "oracle-near-goal-pgs-v1"
     dest.mkdir(exist_ok=True)
     initial, latest = dest / "round_00.pt", dest / "joint.pt"
     if initial.exists() or latest.exists():
         raise FileExistsError(f"Initial checkpoint already exists in {dest}")
     source = ROOT / ("oracle-easy-v1/round_00.pt" if reference_policy else "nominal-progress-v1/round_05.pt")
+    if specialist:
+        source = ROOT / "oracle-easy-pgs-v1/round_05.pt"
     cfg = p.easy_config(replace(p.Config(), seed=80001, rounds=5, batch=4096))
     torch.manual_seed(cfg.seed)
     dev = "cuda:0"
@@ -596,7 +653,10 @@ def initialize_easy(reference_policy=False):
         module.load_state_dict(src[key])
         module.requires_grad_(False).eval()
     actor, critic = p.Actor(cfg, reference_policy).to(dev), p.Critic(cfg, reference_policy).to(dev)
-    if reference_policy:
+    if specialist:
+        assert src["controller_profile"] == p.reference_profile()
+        actor.load_state_dict(src["actor"])
+    elif reference_policy:
         for key, module, first in (("actor", actor, "head.0.weight"), ("critic", critic, "state.0.weight")):
             weights = dict(src[key])
             weights[first] = torch.nn.functional.pad(weights[first], (0, 6))
@@ -606,7 +666,7 @@ def initialize_easy(reference_policy=False):
         torch.nn.init.zeros_(actor.head[-1].bias)
     joint, value = p.optimizers((enc, dec, actor, critic), cfg)
     ckpt = dict(source=str(source), experiment=dest.name, round=0, added_round=0, cumulative_actions=0,
-                reset_distribution="success_neighborhood", execution_mode="bounded-reference" if reference_policy else "nominal",
+                success_terminal=specialist, reset_distribution="near_goal" if specialist else "success_neighborhood", execution_mode="bounded-reference" if reference_policy else "nominal",
                 controller_profile=p.reference_profile() if reference_policy else None, log_force_only=False,
                 privileged_actor=True, num_envs=64, target_kl=.01, config=asdict(cfg),
                 reward_config=src["reward_config"], next_seeds={},
@@ -626,8 +686,11 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("reward", "update", "compare", "init-easy", "init-easy-pgs"))
+    parser.add_argument("stage", choices=("reward", "update", "compare", "init-easy", "init-easy-pgs", "init-near-goal-pgs", "terminal-results"))
     args = parser.parse_args()
+    if args.stage == "terminal-results":
+        terminal_results()
+        raise SystemExit
     if args.stage == "compare":
         compare_evaluations()
         raise SystemExit
@@ -637,8 +700,8 @@ if __name__ == "__main__":
     app = AppLauncher(headless=True, kit_args=f"--/persistent/isaac/asset_root/cloud={assets}").app
     try:
         OUT.mkdir(exist_ok=True)
-        if args.stage in ("init-easy", "init-easy-pgs"):
-            initialize_easy(args.stage == "init-easy-pgs")
+        if args.stage in ("init-easy", "init-easy-pgs", "init-near-goal-pgs"):
+            initialize_easy(args.stage != "init-easy", args.stage == "init-near-goal-pgs")
         elif args.stage == "reward":
             reward_check()
         else:

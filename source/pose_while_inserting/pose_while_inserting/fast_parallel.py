@@ -39,7 +39,7 @@ def run_batches(
     cfg = replace(cfg, batch=batch, rounds=rounds, seed=80001)
     mixed = slots[0].reset_distribution == "mixed"
     easy = slots[0].reset_distribution == "success_neighborhood"
-    target_kl = .01 if mixed or easy else None
+    target_kl = .01 if mixed or easy or slots[0].success_terminal else None
     progress = slots[0].progress_reward
     source = slots[0].reward.source if progress else SOURCE
     privileged = bool(training_paths and len(training_paths)>3 and training_paths[3])
@@ -53,6 +53,9 @@ def run_batches(
     archive_only = bool(training_paths and len(training_paths)>4 and training_paths[4])
     if archive_only and (p.CACHE / 'batch.npz').exists():
         raise FileExistsError('Diagnostic batch already exists; replay the archive')
+    if slots[0].success_terminal:
+        assert len({id(env.reward) for env in slots}) == n
+        assert len({id(env) for env in slots}) == n
     destination = p.CACHE / "joint.pt"
     if training_paths and not resume_saved:
         source = str(Path(training_paths[1]).expanduser().resolve(strict=True))
@@ -68,6 +71,8 @@ def run_batches(
     profile = p.reference_profile() if slots[0].reference_policy else None
     if saved.get("controller_profile") != profile:
         raise ValueError("Training controller/input profile differs from checkpoint")
+    if saved.get("success_terminal", False) != slots[0].success_terminal:
+        raise ValueError("Training and checkpoint success termination differ")
     completed = saved["added_round"] if resume_saved else 0
     old_actions = saved.get("cumulative_actions", 0) if resume_saved else 0
     if resume_saved:
@@ -464,12 +469,13 @@ def run_batches(
                 precise_success=sum(t["success_reward"] for t in transitions),
                 dense_weighted=sum(t["dense_reward_weighted"] for t in transitions),
                 total_reward=sum(t["reward"] for t in transitions),
-                privileged_actor=privileged, online_pose_valid=None if privileged else valid_pose, online_pose_D_mm=err_sum / valid_pose if valid_pose else None,
+                success_terminal=slots[0].success_terminal, privileged_actor=privileged, online_pose_valid=None if privileged else valid_pose, online_pose_D_mm=err_sum / valid_pose if valid_pose else None,
             )
             if profile:
                 active = [slots[i] for i in ready]
                 for component in range(2):
                     assert len({env.desired[component].data_ptr() for env in active}) == len(active)
+                assert len({id(env.previous) for env in active}) == len(active)
                 ref = np.concatenate([e.d["reference_error"][e.update_start:len(e.transitions)] for e in segments])
                 norms = np.linalg.norm(ref.reshape(-1, 2, 3), axis=2)
                 summary.update(reference_mean=ref.mean(0).tolist(), reference_std=ref.std(0).tolist(),
@@ -537,7 +543,7 @@ def run_batches(
                 torch.save(
                     dict(
                         log_force_only=slots[0].log_force_only, source=source, execution_mode=slots[0].execution_mode,
-                        controller_profile=profile, privileged_actor=privileged, reset_distribution=slots[0].reset_distribution, target_kl=target_kl,
+                        controller_profile=profile, success_terminal=slots[0].success_terminal, privileged_actor=privileged, reset_distribution=slots[0].reset_distribution, target_kl=target_kl,
                         reward_config=dict(version=slots[0].reward.experiment, dense_weight=slots[0].reward.dense_weight,
                                            capture=1., success=1., progress_difference=progress),
                         experiment=p.CACHE.name,

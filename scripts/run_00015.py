@@ -12,6 +12,9 @@ def main():
     parser.add_argument('--rollouts', type=int, help='Number of batches in a bounded training run')
     parser.add_argument('--online-batch', type=int, default=8)
     parser.add_argument('--fragment-batch', type=int, default=4)
+    parser.add_argument('--success-terminal', action='store_true', help='Terminate on the first precise success substep')
+    parser.add_argument('--evaluate-continuing-policy', action='store_true', help='Explicitly evaluate continuing-task weights under success termination')
+    parser.add_argument('--oracle-control', choices=('align','zero','axial','retreat'), help='Fixed true-state feasibility controls for terminal evaluation')
     parser.add_argument('--oracle-batch', action='store_true', help='Archive one privileged behavior batch and stop before optimization')
     parser.add_argument('--privileged-actor', action='store_true', help='Use live simulator in-hand pose and frozen causal RGB encoder for Actor PPO/evaluation')
     parser.add_argument('--warm-start', help='Initialize all four networks from an explicit progress checkpoint')
@@ -59,7 +62,11 @@ def main():
     AppLauncher.add_app_launcher_args(parser)
     args = parser.parse_args()
     reference_policy = (args.execution_mode == 'bounded-reference' and args.privileged_actor
-                        and args.reset_distribution == 'success_neighborhood')
+                        and args.reset_distribution in ('near_goal', 'success_neighborhood'))
+    if args.success_terminal and not reference_policy:
+        parser.error('Success termination requires the bounded-reference privileged policy')
+    if (args.evaluate_continuing_policy or args.oracle_control) and not (args.success_terminal and args.checkpoint):
+        parser.error('Diagnostic overrides require explicit success-terminal evaluation')
     if args.execution_mode == 'bounded-reference' and not (args.reference_memory_check or reference_policy):
         parser.error('Use bounded-reference with the reference probe or privileged success neighborhood')
     if args.reference_memory_check and not (
@@ -94,7 +101,7 @@ def main():
     if args.reset_distribution == 'success_neighborhood':
         if not args.privileged_actor or not (args.checkpoint or args.resume):
             parser.error('Success neighborhood requires privileged evaluation or resume from its initialized checkpoint')
-    elif args.reset_distribution != 'original':
+    elif args.reset_distribution != 'original' and not (args.success_terminal and args.reset_distribution == 'near_goal'):
         expected = 'near-hole-parallel-train' if args.reset_distribution == 'mixed' else 'near-hole-parallel-evaluate'
         if args.joint_ppo != expected or not args.progress_reward or args.log_force_only or args.execution_mode != 'nominal':
             parser.error('Mixed training and near-goal evaluation require Nominal progress PPO with force termination')
@@ -109,11 +116,11 @@ def main():
                                   and args.num_envs == 64 and args.rollout_actions == 4096 and args.train_dir):
         parser.error('--oracle-batch requires one 4096-action privileged fork with 64 slots')
     if args.privileged_actor:
-        train = args.joint_ppo == 'near-hole-parallel-train' and args.train_dir and (args.fork_from or args.resume) and args.reset_distribution in ('mixed', 'success_neighborhood')
+        train = args.joint_ppo == 'near-hole-parallel-train' and args.train_dir and (args.fork_from or args.resume) and (args.reset_distribution in ('mixed', 'success_neighborhood') or (args.success_terminal and args.reset_distribution == 'near_goal'))
         if not (train or evaluation) or not args.progress_reward or (args.execution_mode != 'nominal' and not reference_policy) or args.log_force_only or args.pose_ablation or args.pose_reference or args.execution_trace or args.execution_comparison:
             parser.error('--privileged-actor requires a mixed training fork/resume or explicit Nominal progress evaluation')
         if evaluation:
-            evaluation = (*evaluation[:4], 'privileged_actor')
+            evaluation = (*evaluation[:4], 'privileged_actor', args.evaluate_continuing_policy, args.oracle_control)
     if args.pose_ablation and not (evaluation and args.reset_distribution == 'near_goal' and
             not (args.execution_trace or args.execution_comparison or args.pose_reference)):
         parser.error('--pose-ablation requires an explicit near-goal deterministic evaluation')
@@ -139,7 +146,7 @@ def main():
     try:
         if args.fr3 or args.xense or args.grasp or args.insert or args.touch or observe:
             from pose_while_inserting.fr3 import run_scene
-            stop_reason = run_scene(app, args.steps, args.device, zero_hold_factor=args.zero_hold_factor, payload_probe=args.payload_probe, reference_memory_check=args.reference_memory_check, solver_probe=args.solver_probe, unified_com=args.unified_com, probe_external_forces=args.probe_external_forces_every_iteration, xense=args.xense, grasp=args.grasp, insert=args.insert, touch=args.touch, observe=observe, sequences=args.sequences, joint_ppo=args.joint_ppo, num_envs=args.num_envs, progress_reward=args.progress_reward or args.joint_ppo=="near-hole-progress-check", evaluation=evaluation, execution_mode=args.execution_mode, reset_distribution=args.reset_distribution, log_force_only=args.log_force_only, training_paths=(args.train_dir,args.warm_start or args.fork_from,bool(args.fork_from),args.privileged_actor,args.oracle_batch) if args.train_dir else None, execution_comparison="trace" if args.execution_trace else args.execution_comparison, rollout_budget=(args.rollouts,args.rollout_actions,args.online_batch,args.fragment_batch,args.resume), rgb=bool(args.joint_ppo) or args.sequences or args.reset_frames or args.observe_rgb or bool(args.mask_clip), mask_clip=args.mask_clip, reset_frames=args.reset_frames)
+            stop_reason = run_scene(app, args.steps, args.device, success_terminal=args.success_terminal, zero_hold_factor=args.zero_hold_factor, payload_probe=args.payload_probe, reference_memory_check=args.reference_memory_check, solver_probe=args.solver_probe, unified_com=args.unified_com, probe_external_forces=args.probe_external_forces_every_iteration, xense=args.xense, grasp=args.grasp, insert=args.insert, touch=args.touch, observe=observe, sequences=args.sequences, joint_ppo=args.joint_ppo, num_envs=args.num_envs, progress_reward=args.progress_reward or args.joint_ppo=="near-hole-progress-check", evaluation=evaluation, execution_mode=args.execution_mode, reset_distribution=args.reset_distribution, log_force_only=args.log_force_only, training_paths=(args.train_dir,args.warm_start or args.fork_from,bool(args.fork_from),args.privileged_actor,args.oracle_batch) if args.train_dir else None, execution_comparison="trace" if args.execution_trace else args.execution_comparison, rollout_budget=(args.rollouts,args.rollout_actions,args.online_batch,args.fragment_batch,args.resume), rgb=bool(args.joint_ppo) or args.sequences or args.reset_frames or args.observe_rgb or bool(args.mask_clip), mask_clip=args.mask_clip, reset_frames=args.reset_frames)
         else:
             from pose_while_inserting.automate_00015 import run_scene
             run_scene(app, args.steps, args.device)

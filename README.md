@@ -1724,3 +1724,39 @@ KL、clip fraction 按各 minibatch 实际样本数加权。第 4 轮有 14 个 
 最终策略至首次成功的平均归一化 Z 命令在七个 seed 上为 −0.01251 至 −0.01229，物理轴向进给约 0.19–0.35 mm。成功后仍持续下探，七条轨迹到时限时均已越过目标，末态横向误差 0.470–0.574 mm、旋转误差 0.405–0.606°。七条轨迹的全程最大合力 0.192 N、最大法向载荷和 0.185 N。首次成功要求双指有效夹持；表中零载荷对应 Plug–Socket。训练前、后评估进程分别用时 393.12 和 388.13 s。
 
 旧 `oracle-easy-v1` 有 65 个探索成功，固定 seed 精密成功从 6/8 降到 0/8。本实验相应为 9 个、0/8 到 7/8。七个成功交接的 seed 显示训练后 Actor 能主动完成短程推进，目标处稳定保持仍未达成。比较同时涉及执行链和控制状态观测，适用范围为使用仿真真值手内 pose 和实时质心的成功邻域基准。
+
+### 精密成功终止、控制权交接与近目标纠偏
+
+`--success-terminal` 在合法首次成功的物理子步锁存事件、结束当前命令，按该子步同步的几何状态结算差分 SDF+SAPU 和一次 Success +1，保存 terminal observation，置 terminated、清除 truncated，terminal bootstrap 为零。同子步保护失败优先。原任务的 255 动作自然时限仍单独记为 horizon，采集边界单独截断并保留 bootstrap。旧权重的默认语义为成功后继续；只有显式 `--evaluate-continuing-policy` 才能用旧权重做本节的跨语义冻结评估。每槽维持原 bounded-reference、PGS 32/16、统一 COM Jacobian、交接后的负载重力补偿和全部原保护条件。
+
+**成功后交接。** 每次完成 RL episode 后，固定成功子步实测的 Fixture 系 TCP 位姿，关闭策略输出，原 OSC 继续执行 240 个物理步。保持阶段沿用逐子步的碰撞、载荷和持物相对运动保护，并监测双指接触；保持步不写入 RL transition 或奖励。下表误差依次为轴向 mm、横向 mm、整体旋转 °。峰值列分别取整个保持窗口各分量的最大绝对值。
+
+| seed | 首次成功动作 / 物理子步 | terminal 误差 | 保持峰值 | 保持末态 | 左 / 右夹持载荷最小值 N |
+|---:|---:|---|---|---|---|
+| 35081 | 37 / 3 | 0.1540 / 0.0780 / 0.0839 | 0.1562 / 0.0787 / 0.0850 | 0.1532 / 0.0770 / 0.0832 | 2.5497 / 2.5551 |
+| 35082 | 20 / 5 | 0.1535 / 0.0775 / 0.0597 | 0.1559 / 0.0785 / 0.0614 | 0.1535 / 0.0775 / 0.0591 | 2.5500 / 2.5528 |
+| 35083 | 24 / 5 | 0.1536 / 0.0883 / 0.0511 | 0.1564 / 0.0908 / 0.0529 | 0.1542 / 0.0904 / 0.0508 | 2.5500 / 2.5528 |
+| 35084 | 35 / 3 | 0.1533 / 0.0453 / 0.0735 | 0.1560 / 0.0459 / 0.0744 | 0.1539 / 0.0449 / 0.0728 | 2.5445 / 2.5475 |
+| 35085 | 27 / 2 | 0.1547 / 0.0211 / 0.0566 | 0.1573 / 0.0233 / 0.0585 | 0.1552 / 0.0229 / 0.0571 | 2.5499 / 2.5528 |
+| 35086 | 33 / 5 | 0.1542 / 0.0956 / 0.1370 | 0.1565 / 0.0973 / 0.1385 | 0.1540 / 0.0969 / 0.1366 | 2.5365 / 2.5398 |
+| 35087 | 22 / 2 | 0.1536 / 0.1061 / 0.0877 | 0.1563 / 0.1084 / 0.0894 | 0.1540 / 0.1077 / 0.0874 | 2.5500 / 2.5529 |
+| 35088 | reset 未交接 | — | — | — | — |
+
+七个交接回合在 1,680 个保持物理步内始终满足容差，Plug–Socket 合力和法向载荷和的峰值均为 0 N。35088 实际横向误差 0.0924 mm，超过原 0.08 mm 交接上限。七个成功 episode 的最后一条 transition 均只发一次 +1，terminated=True、truncated=False、next_value=0。
+
+旧 255 步轨迹按 γ=0.99 从首动作计折扣，七个成功 seed 截至首次成功所在策略步的平均回报为 0.8054，全回合为 0.7183。成功后的已执行动作平均贡献 -0.0871，七条均为负。旧归档按动作分段，新实验可在动作内部结束；逐 seed 结果见缓存 terminal_results.csv。
+
+**近目标初态和对照。** 复用既有 1–2 mm 剩余轴向距离、随机方向侧壁就位和 0.05–0.50 N 连续五子步接触的验收。旧旋转采样三个分量各 ±0.08°，命令扰动的最大整体角度约 0.139°，低于 0.25° 成功容差。本实验沿用对称随机轴，整体扰动角取 0.35–0.50°；沿用原 CAD 检查对不可行的倾转逐级缩小，再按真实交接误差统计旋转难度。八个 seed 固定为 33081–33088。真值控制律先按实测 TCP 计算对齐目标，再从 bounded-reference 目标基座反解平移及左乘旋转命令；动作按原范围限幅。单轴对照使用固定归一化 Z 命令 −0.10 或 +0.10，其余五维为零。
+
+```bash
+root="$HOME/.cache/pose_while_inserting/joint-ppo"
+o="$root/oracle-near-goal-pgs-v1"
+base="$root/oracle-easy-pgs-v1/round_05.pt"
+args=(--headless --enable_cameras "--kit_args=--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official" --execution-mode bounded-reference --privileged-actor --progress-reward --success-terminal)
+eval_args=(--joint-ppo near-hole-parallel-evaluate --checkpoint "$base" --evaluate-continuing-policy)
+python scripts/run_00015.py "${args[@]}" "${eval_args[@]}" --reset-distribution success_neighborhood --eval-seeds {35081..35088} --result-dir "$o/easy_hold"
+for mode in align zero axial retreat; do
+  python scripts/run_00015.py "${args[@]}" "${eval_args[@]}" --reset-distribution near_goal --oracle-control "$mode" --eval-seeds {33081..33088} --result-dir "$o/$mode"
+done
+python scripts/oracle_00015.py terminal-results
+```
