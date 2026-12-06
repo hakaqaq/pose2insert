@@ -348,6 +348,58 @@ trace_dir="$HOME/.cache/pose_while_inserting/joint-ppo/oracle-easy-v1/payload-mo
 python scripts/check_payload_kinematics.py "$trace_dir"/*.npz
 ```
 
+**求解器与第 4 关节（solver-diagnostic-v1）。** A0 使用上节已归档、交接后开启 COM 修正的 TGS 32/16 轨迹。A1 仅将 FR3 速度迭代设为 1；A2 仅改为 PGS。四次新 reset 均用 35082，沿用旧 IK 前奏。三组每次执行 8 个 ±Z 脉冲、56 个零动作。运行时场景外力逐迭代开关均为关，位置/速度迭代上下限保持 1–255 / 0–255，Plug 和 Socket 刚体均为 192/1，Socket articulation 为 32/1。迭代数取运行中场景与 articulation 属性，关节参数由 PhysX tensor view 读回。
+
+第 4 关节在六条旧轨迹的每个 40 子步脉冲内均保持单一 float32 位型。A0 初值 −2.0812084674835205 rad，ULP 为 2.3842×10⁻⁷ rad。硬限位 [−3.04210, −0.15180] rad，距边界 0.96089 / 1.92941 rad，软限位几乎相同。交接后该轴驱动刚度、阻尼和 armature 为零。PhysX 的静摩擦力矩、动摩擦力矩和黏性系数均读回零；另在统一候选验收中核对了旧式 joint friction coefficient，七轴读回也均为零。双指与 Plug 的接触材料保持原样。该轴速度上限 2.62 rad/s、力矩上限 87 Nm。A0 命令与 PhysX actuation 读回逐值一致，脉冲时第 4 轴约 22.31–22.47 Nm。交接 TCP Jacobian 奇异值 [1.8312, 1.7505, 1.0913, 0.3760, 0.3503, 0.1998]，按原 m/rad 坐标不加重标度的条件数为 9.17。没有限位或驱动力矩饱和证据。
+
+下表均为 Fixture 系 8 个动作内轴向位移（mm）。速度列依次为步前、步末和梯形积分。q4 两列为实测角增量与梯形速度积分（mrad）。
+
+| 配置 / 指令 | TCP | Plug | ΣJΔq | ΣJq̇Δt 前 / 末 / 梯形 | q4 实测 / 积分 |
+|---|---:|---:|---:|---:|---:|
+| A0 TGS 32/16 +Z | −0.0273 | −0.0152 | −0.0275 | +0.1570 / +0.1682 / +0.1626 | 0 / +0.390 |
+| A0 −Z | +0.0429 | +0.0383 | +0.0429 | −0.2495 / −0.2526 / −0.2511 | 0 / −0.657 |
+| A1 TGS 32/1 +Z | −0.0171 | −0.0048 | −0.0170 | +0.1556 / +0.1668 / +0.1612 | 0 / +0.391 |
+| A1 −Z | +0.0364 | +0.0327 | +0.0365 | −0.2486 / −0.2515 / −0.2500 | 0 / −0.655 |
+| A2 PGS 32/16 +Z | +0.1544 | +0.1542 | +0.1541 | +0.1429 / +0.1525 / +0.1477 | +0.375 / +0.365 |
+| A2 −Z | −0.2159 | −0.2160 | −0.2161 | −0.2154 / −0.2173 / −0.2164 | −0.587 / −0.581 |
+
+| 配置 / 指令 | 脉冲 TCP 横向 mm / 转角 ° | 脉冲 Plug 横向 mm / 转角 ° | 后续 56 个零动作 Plug ΔXYZ mm |
+|---|---:|---:|---|
+| A0 +Z | 0.0655 / 0.0182 | 0.0747 / 0.0141 | -0.0465, -0.0850, -0.0205 |
+| A0 −Z | 0.1010 / 0.0275 | 0.1232 / 0.0249 | +0.0359, -0.0938, +0.0199 |
+| A1 +Z | 0.0404 / 0.0111 | 0.0463 / 0.0127 | -0.0194, -0.0005, -0.0132 |
+| A1 −Z | 0.0856 / 0.0234 | 0.1087 / 0.0240 | +0.0272, -0.0097, +0.0171 |
+| A2 +Z | 0.0090 / 0.0068 | 0.0160 / 0.0083 | +0.0264, -0.0392, +0.0624 |
+| A2 −Z | 0.0056 / 0.0018 | 0.0049 / 0.0011 | +0.0378, -0.0437, -0.0443 |
+
+A0/A1/A2 的 6 条轨迹均完成 64 个动作，Plug–Socket 合力、法向载荷和与手部–Socket 峰值均为零，双指步末法向载荷均高于 2.55 N。A0/A1/A2 首帧左右载荷分别为 2.565/2.574、2.568/2.570、2.550/2.553 N。相对 A0，A1 的 Plug / TCP 交接姿态相差 0.00824 mm、0.00808° / 0.00414 mm、0.00331°；A2 为 0.02467 mm、0.01371° / 0.20579 mm、0.10010°。七轴交接最大关节位置/速度差分别为 A1 0.0402 mrad / 0.000695 rad/s，A2 1.4910 mrad / 0.000208 rad/s。逐轴原始值保存在时间对齐的 NPZ 中。
+
+统一 COM 执行候选复用 `tcp_jacobian_w`，将 PhysX 世界系 Jacobian 从刚体质心平移到 TCP，OSC 再将线速度与角速度行一起转到基座系。该候选覆盖抓持 Differential IK、快速 reset IK、OSC 及负载补偿。历史 checkpoint 和求解器消融仍可使用原前奏；`--unified-com` 显式启用候选。
+
+**统一 COM、PGS 32/16 的执行验收。** seed 35082 的全零 64 周期，TCP 的轴向 / 横向 / 三维净漂移为 −0.0183 / 0.0474 / 0.0508 mm，Plug 为 −0.0182 / 0.0630 / 0.0656 mm。两者最大瞬时平移偏差分别为 0.0508 / 0.0656 mm；最大和末态转角分别为 TCP 0.0162°、Plug 0.0167°。最后 16 周期两者仍净移 0.0135 / 0.0170 mm。按本轮 0.05 mm 与 0.05° 的工程目标，角度过关，位置未过关。
+
+同 seed 各自重新交接，8 周期小脉冲的 TCP 指令轴净位移：X +0.1745 / −0.1658 mm，Y +0.1893 / −0.2008 mm，Z +0.1542 / −0.2159 mm；绕 Fixture Y 的旋转向量分量 +0.0595 / −0.0634°。对应 Plug 为 X +0.2026 / −0.1877 mm、Y +0.2022 / −0.2159 mm、Z +0.1543 / −0.2156 mm、绕 Y +0.0601 / −0.0676°。旋转命令伴随 Plug 沿 X −0.1524 / +0.1675 mm 的运动。独立进程重复 +Z，初始 TCP、全部 320 个子步的 TCP/Plug 位姿及力矩读回在记录精度内一致。重复仅检验该 seed 下的幅度复现。
+
+seed 51010 实际孔沿载荷和 0.1205 N，8 个零命令内卸载，随后 +Z 清开 3 步。原 −Z 轻触命令执行 229 步，Plug 下移 0.0934 mm，重新出现弱接触，法向载荷和峰值 0.0469 N、末值 0.0415 N。未达到既有 0.5 N 反向触发值，240 动作预算耗尽；没有执行再接触后的反向命令。全回合合力/法向和峰值 0.1211 / 0.1153 N，双指步末最小载荷 2.510 / 2.514 N，没有保护终止。此项验收未完成，保留 PGS 为候选。未改摩擦、限位或阈值，未启动 PPO。载荷补偿使用仿真实时质心。
+
+从项目根目录复现（已激活 pose2insert）。第一组沿用原抓持前奏，第二组从抓持开始使用 COM 修正。首表的 A0 来自原文件，无需重跑。每个 probe 独立启动仿真并用既定 seed 交接；再次运行同名 probe 会写同名诊断文件。
+
+```bash
+easy="$HOME/.cache/pose_while_inserting/joint-ppo/oracle-easy-v1"
+out="$easy/solver-diagnostic-v1"
+probe=(python scripts/run_00015.py --headless --enable_cameras
+  "--kit_args=--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+  --joint-ppo payload-motion-check --execution-mode nominal)
+for solver in tgs-32-1 pgs-32-16; do
+  for axis in pos-z neg-z; do "${probe[@]}" --solver-probe "$solver" --payload-probe "$axis"; done
+done
+for axis in zero pos-z neg-z pos-x neg-x pos-y neg-y pos-ry neg-ry rim; do
+  "${probe[@]}" --solver-probe pgs-32-16 --unified-com --payload-probe "$axis"
+done
+python scripts/check_payload_kinematics.py "$easy"/payload-motion/kinematics/*-com-external-0.npz \
+  "$out"/*.npz "$out"/unified-com/*.npz
+```
+
 ## 当前机器与版本
 
 部署机器：`rlc123@192.168.0.106`（SSH 别名 `rlc123`）。以下命令在该机器执行。

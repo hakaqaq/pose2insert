@@ -17,6 +17,38 @@ def shift(twist, offset):
     return np.column_stack((twist[:, :3] + np.cross(twist[:, 3:], offset), twist[:, 3:]))
 
 
+def motion_summary(data):
+    tick_phases = data['phases'][data['action_index'] - 1]
+    spans = {}
+    for phase in dict.fromkeys(tick_phases):
+        indices = np.flatnonzero(tick_phases == phase)
+        spans[phase] = (indices[0], indices[-1] + 1)
+    if spans.get('zero', (0, 0))[1] == len(tick_phases):
+        spans['last16'] = (max(spans['zero'][0], len(tick_phases) - 80), len(tick_phases))
+    result = dict(force_peaks_N=data['forces'][:, :3].max(axis=0).tolist(),
+                  finger_load_min_N=data['forces'][:, 3:].min(axis=0).tolist(),
+                  actions=len(data['actions']), stop_reason=str(data['reasons'][-1]))
+    if len(data['endpoint_normal_N']):
+        result['rim_loads'] = {}
+        for phase in spans:
+            mask = data['phases'] == phase
+            result['rim_loads'][phase] = dict(actions=int(mask.sum()),
+                                              peak_net_normal_N=data['forces'][mask, :2].max(axis=0).tolist(),
+                                              first_last_normal_N=data['endpoint_normal_N'][mask][[0, -1]].tolist())
+    for name in ('tcp', 'plug'):
+        states = np.vstack((data[f'initial_{name}_F'], data[f'{name}_after_F'])).astype(float)
+        result[name] = {}
+        for phase, (start, stop) in spans.items():
+            delta = pose_delta_world(states[start:start+1], states[start+1:stop+1])
+            xyz = 1000*delta[:, :3]
+            rot = np.rad2deg(delta[:, 3:])
+            result[name][phase] = dict(xyz_mm=xyz[-1].tolist(), xy_mm=np.linalg.norm(xyz[-1, :2]),
+                                       rotvec_deg=rot[-1].tolist(), angle_deg=np.linalg.norm(rot[-1]),
+                                       peak_mm=np.linalg.norm(xyz, axis=1).max(),
+                                       peak_deg=np.linalg.norm(rot, axis=1).max())
+    return result
+
+
 def summary(data):
     cfg = json.loads(str(data['kinematic_config']))
     arm, row = cfg['arm'], cfg['hand_jacobian_row']
@@ -73,6 +105,24 @@ def summary(data):
                   integrated_joint_velocity_mrad=(500*dt*(qds[0]+qds[1]).sum(axis=0)).tolist(),
                   actual_joint_increment_rms_urad=1e6*rms(dq),
                   dq_minus_trapezoid_qd_dt_rms_urad=1e6*rms(dq - .5*(qds[0]+qds[1])*dt))
+    result.update(motion_summary(data))
+    joint4 = data['q_before'][:n, arm[3]]
+    singular = np.linalg.svd(data['J_B'][0], compute_uv=False)
+    command = data['command'][:n, 3]
+    result.update(Jqd_trapezoid_z_mm=.5*(result['before']['Jqd_dt_z_mm']+result['after']['Jqd_dt_z_mm']),
+                  joint4_position_rad=float(joint4[0]), joint4_dtype=str(joint4.dtype),
+                  joint4_distinct=int(np.unique(np.r_[joint4, data['q_after'][n-1, arm[3]]]).size),
+                  joint4_ulp_rad=float(abs(np.spacing(joint4[0]))),
+                  joint4_tau_range_Nm=[float(command.min()), float(command.max())],
+                  tau_max_readback_error_Nm=float(np.abs(data['command']-data['actuation']).max()),
+                  singular_values=singular.tolist(), condition=float(singular[0]/singular[-1]),
+                  pulse_hand_load_min_N=data['forces'][:8, 3:].min(axis=0).tolist(),
+                  handoff_q_rad=data['q_before'][0, arm].tolist(),
+                  handoff_qd_rad_s=data['qd_before'][0, arm].tolist(),
+                  handoff_plug_F=data['initial_plug_F'].tolist(), handoff_tcp_F=data['initial_tcp_F'].tolist(),
+                  handoff_finger_N=json.loads(str(data['initial_contact']))['finger_pair_normal_N'],
+                  joint4_command_readback_max_error_Nm=float(np.abs(command-data['actuation'][:n, 3]).max()))
+
     return result
 
 
@@ -81,4 +131,5 @@ if __name__ == '__main__':
     parser.add_argument('traces', type=Path, nargs='+')
     for path in parser.parse_args().traces:
         with np.load(path) as data:
-            print(path.name, json.dumps(summary(data), ensure_ascii=False, indent=2))
+            report = summary(data) if 'q_before' in data else motion_summary(data)
+            print(path.name, json.dumps(report, ensure_ascii=False, indent=2))

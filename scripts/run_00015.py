@@ -21,7 +21,10 @@ def main():
     parser.add_argument('--train-dir', help='Independent progress PPO experiment directory')
     parser.add_argument('--probe-external-forces-every-iteration', action='store_true',
                         help='Use the TGS per-iteration external force setting for a signed Z diagnostic')
-    parser.add_argument('--payload-probe', choices=('pos-z','neg-z','pos-x','neg-x','rim'),
+    parser.add_argument('--unified-com', action='store_true',
+                        help='Use the COM-referenced Jacobian during reset IK and execution diagnostics')
+    parser.add_argument('--solver-probe', choices=('tgs-32-1', 'pgs-32-16'))
+    parser.add_argument('--payload-probe', choices=('pos-z','neg-z','pos-x','neg-x','pos-y','neg-y','pos-ry','neg-ry','zero','rim'),
                         help='Nonzero Nominal action test with measured Plug load compensation')
     parser.add_argument('--zero-hold-factor', choices=('baseline', 'payload', 'velocity-fd', 'fixed-target'),
                         default='baseline', help='Change one controller input only during the zero-action diagnostic')
@@ -56,6 +59,13 @@ def main():
     args = parser.parse_args()
     if args.probe_external_forces_every_iteration and args.payload_probe not in ('pos-z', 'neg-z'):
         parser.error('--probe-external-forces-every-iteration requires a signed Z payload probe')
+    if args.unified_com and not (args.fr3 or (args.payload_probe and args.solver_probe)):
+        parser.error('--unified-com requires a solver diagnostic or the unloaded FR3 check')
+    if args.solver_probe and (not args.payload_probe or args.probe_external_forces_every_iteration or
+                              (not args.unified_com and args.payload_probe not in ('pos-z', 'neg-z'))):
+        parser.error('Solver comparison uses signed Z; acceptance probes require --unified-com')
+    if args.payload_probe in ('pos-y', 'neg-y', 'pos-ry', 'neg-ry', 'zero') and not args.unified_com:
+        parser.error('This acceptance probe requires --unified-com')
     if bool(args.payload_probe) != (args.joint_ppo == 'payload-motion-check'):
         parser.error('Select --joint-ppo payload-motion-check and one --payload-probe together')
     if args.zero_hold_factor != 'baseline' and args.joint_ppo != 'near-hole-zero-hold':
@@ -118,7 +128,7 @@ def main():
     try:
         if args.fr3 or args.xense or args.grasp or args.insert or args.touch or observe:
             from pose_while_inserting.fr3 import run_scene
-            stop_reason = run_scene(app, args.steps, args.device, zero_hold_factor=args.zero_hold_factor, payload_probe=args.payload_probe, probe_external_forces=args.probe_external_forces_every_iteration, xense=args.xense, grasp=args.grasp, insert=args.insert, touch=args.touch, observe=observe, sequences=args.sequences, joint_ppo=args.joint_ppo, num_envs=args.num_envs, progress_reward=args.progress_reward or args.joint_ppo=="near-hole-progress-check", evaluation=evaluation, execution_mode=args.execution_mode, reset_distribution=args.reset_distribution, log_force_only=args.log_force_only, training_paths=(args.train_dir,args.warm_start or args.fork_from,bool(args.fork_from),args.privileged_actor,args.oracle_batch) if args.train_dir else None, execution_comparison="trace" if args.execution_trace else args.execution_comparison, rollout_budget=(args.rollouts,args.rollout_actions,args.online_batch,args.fragment_batch,args.resume), rgb=bool(args.joint_ppo) or args.sequences or args.reset_frames or args.observe_rgb or bool(args.mask_clip), mask_clip=args.mask_clip, reset_frames=args.reset_frames)
+            stop_reason = run_scene(app, args.steps, args.device, zero_hold_factor=args.zero_hold_factor, payload_probe=args.payload_probe, solver_probe=args.solver_probe, unified_com=args.unified_com, probe_external_forces=args.probe_external_forces_every_iteration, xense=args.xense, grasp=args.grasp, insert=args.insert, touch=args.touch, observe=observe, sequences=args.sequences, joint_ppo=args.joint_ppo, num_envs=args.num_envs, progress_reward=args.progress_reward or args.joint_ppo=="near-hole-progress-check", evaluation=evaluation, execution_mode=args.execution_mode, reset_distribution=args.reset_distribution, log_force_only=args.log_force_only, training_paths=(args.train_dir,args.warm_start or args.fork_from,bool(args.fork_from),args.privileged_actor,args.oracle_batch) if args.train_dir else None, execution_comparison="trace" if args.execution_trace else args.execution_comparison, rollout_budget=(args.rollouts,args.rollout_actions,args.online_batch,args.fragment_batch,args.resume), rgb=bool(args.joint_ppo) or args.sequences or args.reset_frames or args.observe_rgb or bool(args.mask_clip), mask_clip=args.mask_clip, reset_frames=args.reset_frames)
         else:
             from pose_while_inserting.automate_00015 import run_scene
             run_scene(app, args.steps, args.device)

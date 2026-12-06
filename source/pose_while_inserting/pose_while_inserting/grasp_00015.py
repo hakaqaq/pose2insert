@@ -14,7 +14,7 @@ from isaaclab.utils.math import (
     subtract_frame_transforms,
 )
 
-from .fr3 import ARM, FINGERS, TCP, reset_robot, step_robot
+from .fr3 import ARM, FINGERS, TCP, reset_robot, step_robot, tcp_jacobian_w
 from .xense import ASSETS, LINKS
 
 # At plug z=39.5 mm the two head flats are at y=±5.123 mm.
@@ -203,11 +203,8 @@ def demonstrate(app, ctx, robot, socket, plug, steps, faces, insertion=None, tou
     def drive(jaw_target, goal, orient):
         p, q = tcp_pose()
         ik.set_command(torch.cat((goal, orient), dim=-1))
-        jac = rv.get_jacobians()[:, hand - 1, :, arm].clone()
-        offset_w = quat_apply(q, tcp_local)
-        jac[:, :3, :] += torch.cross(
-            jac[:, 3:, :].transpose(1, 2), offset_w[:, None, :], dim=-1
-        ).transpose(1, 2)
+        jac = tcp_jacobian_w(robot, hand, arm, p, com=getattr(sequence, 'unified_com', False),
+                             legacy_offset=quat_apply(q, tcp_local))
         robot.set_joint_position_target(ik.compute(p, q, jac, data.joint_pos[:, arm]), joint_ids=arm)
         robot.set_joint_position_target(tensor([jaw_target]), joint_ids=fingers[:1])
         step_robot(app, ctx, robot, socket, plug, arm, render=sequence is None)

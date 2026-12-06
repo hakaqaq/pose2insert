@@ -198,6 +198,12 @@ def kinematic_config(env):
                scene={name: getattr(scene, 'Get' + name + 'Attr')().Get() for name in
                       ('EnableExternalForcesEveryIteration', 'MinPositionIterationCount',
                        'MaxPositionIterationCount', 'MinVelocityIterationCount', 'MaxVelocityIterationCount')})
+    view = env.robot.root_physx_view
+    cfg['joint_parameters'] = {name: getattr(view, 'get_dof_' + name)()[0].tolist()
+                               for name in ('limits', 'stiffnesses', 'dampings', 'armatures', 'friction_properties',
+                                            'friction_coefficients', 'max_forces', 'max_velocities')}
+    cfg['joint_parameters']['soft_limits'] = env.robot.data.soft_joint_pos_limits[0].tolist()
+    cfg['reset_com_jacobian'] = env.unified_com
     cfg['actor_iterations'] = {}
     for prim in env.ctx.stage.Traverse():
         if prim.HasAPI(UsdPhysics.ArticulationRootAPI):
@@ -213,7 +219,7 @@ def kinematic_config(env):
 
 
 @torch.no_grad()
-def hold_or_motion_probe(env, factor, motion):
+def hold_or_motion_probe(env, factor, motion, solver_probe=None):
     """Independent physical trials; only the rim test starts from the validated loaded rim."""
     from .ppo_env import CACHE
 
@@ -227,6 +233,8 @@ def hold_or_motion_probe(env, factor, motion):
     seed = 51010 if rim else 35082
     if factor == 'velocity-fd':
         env.effort_trace = []  # Retrieve the physical sample immediately preceding handoff.
+    if solver_probe:
+        print("SOLVER_SETUP", kinematic_config(env), flush=True)
     env.reset(seed)
     if factor == 'velocity-fd':
         last = env.effort_trace[-1]
@@ -239,9 +247,15 @@ def hold_or_motion_probe(env, factor, motion):
         env.handoff_target = tuple(x.clone() for x in env.measured())
     env.zero_hold_factor = factor
     kinematics = motion in ('pos-z', 'neg-z')
-    if kinematics:
+    if kinematics or solver_probe:
         config = kinematic_config(env)
-        env.kinematic_snapshot = kinematic_snapshot
+        if solver_probe:
+            expected = ('PGS', 16) if solver_probe == 'pgs-32-16' else ('TGS', 1)
+            assert (config['solver'], config['actor_iterations']['/World/FR3'][1]) == expected
+            assert config['actor_iterations']['/World/FR3'][0] == 32
+            assert not config['scene']['EnableExternalForcesEveryIteration']
+        if kinematics:
+            env.kinematic_snapshot = kinematic_snapshot
     start = env.contact_snapshot()
     initial_tcp = vec(env.measured())
     env.effort_trace = []
@@ -255,9 +269,10 @@ def hold_or_motion_probe(env, factor, motion):
         if rim:
             action[2] = {'rim_hold': 0., 'clear': retreat, 'approach': approach,
                          'withdraw': retreat, 'clear_hold': 0.}[phase]
-        elif motion and i < 8:
+        elif motion and motion != 'zero' and i < 8:
             phase = 'pulse'
-            action[2 if motion.endswith('z') else 0] = .10 if motion.startswith('pos') else -.10
+            sign, axis = motion.split('-')
+            action[{'x': 0, 'y': 1, 'z': 2, 'ry': 4}[axis]] = .10 if sign == 'pos' else -.10
         else:
             phase = 'zero'
         phases.append(phase)
@@ -305,6 +320,14 @@ def hold_or_motion_probe(env, factor, motion):
         path.mkdir(exist_ok=True)
         dest = path / f'{seed}-{motion}-com-external-{int(flag)}.npz'
         extra['kinematic_config'] = json.dumps(config)
+    if solver_probe:
+        path = CACHE / 'oracle-easy-v1/solver-diagnostic-v1'
+        path.mkdir(parents=True, exist_ok=True)
+        if env.unified_com:
+            path = path / 'unified-com'
+            path.mkdir(exist_ok=True)
+        extra['kinematic_config'] = json.dumps(config)
+        dest = path / f'{seed}-{solver_probe}-{motion}.npz'
     np.savez_compressed(dest, **extra, phases=phases, endpoint_normal_N=end_loads,
         initial_contact=json.dumps(start), trigger_contact=json.dumps(trigger), **{k: np.stack([r[k] for r in rows]) for k in rows[0]},
         factor=factor, actions=actions, forces=forces, reasons=reasons, initial_tcp_F=initial_tcp,

@@ -26,7 +26,7 @@ from isaaclab.utils.math import (
     subtract_frame_transforms,
 )
 
-from .fr3 import ARM, reset_robot
+from .fr3 import ARM, reset_robot, tcp_jacobian_w
 from .grasp_00015 import GRIP_Z, PAD_SIZE, demonstrate
 from .sdf_00015 import FixtureSDF
 from .reward_00015 import AssemblyReward, EXPERIMENT
@@ -89,6 +89,7 @@ class AssemblyEnv:
         self.zero_hold_factor = None
         self.progress_reward = progress_reward
         self.fast_reset = False
+        self.unified_com = False
         self.trace = None
         self.combine_contact_reads = True
         self.entry_reset = entry_reset
@@ -402,11 +403,7 @@ class AssemblyEnv:
             err = torch.cat((goal - p, quat_box_minus(orient, q)), 1)
             if err[:, :3].norm() < 1e-5 and err[:, 3:].norm() < 0.0002:
                 break
-            jac = robot.root_physx_view.get_jacobians()[
-                :, self.hand - 1, :, self.arm
-            ].clone()
-            lever = p - robot.data.body_link_pos_w[:, self.hand]
-            jac[:, :3] += torch.cross(jac[:, 3:].mT, lever[:, None, :], dim=-1).mT
+            jac = tcp_jacobian_w(robot, self.hand, self.arm, p, com=self.unified_com)
             dq = jac.mT @ torch.linalg.solve(
                 jac @ jac.mT + 0.0001 * torch.eye(6, device=robot.device),
                 err[:, :, None],
@@ -612,13 +609,7 @@ class AssemblyEnv:
             subtract_frame_transforms(*base, *combine_frame_transforms(*self.fixture, *self.desired)), 1
         )
         self.osc.set_command(target_b)
-        J = rv.get_jacobians()[:, self.hand - 1, :, arm].clone()
-        # PhysX hand Jacobian linear rows refer to its COM. The payload diagnostic
-        # corrects this point after handoff; keep the original setup and policy baselines.
-        hand_point = (r.data.body_com_pos_w if self.zero_hold_factor == 'payload'
-                      else r.data.body_link_pos_w)
-        lever = p - hand_point[:, self.hand]
-        J[:, :3] += torch.cross(J[:, 3:].transpose(1, 2), lever[:, None], dim=-1).transpose(1, 2)
+        J = tcp_jacobian_w(r, self.hand, arm, p, com=self.unified_com or self.zero_hold_factor == 'payload')
         R = matrix_from_quat(base[1]).transpose(1, 2)
         J = torch.cat((R @ J[:, :3], R @ J[:, 3:]), 1)
         joint_velocity = (J @ r.data.joint_vel[:, arm, None]).squeeze(-1)

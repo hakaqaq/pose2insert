@@ -33,6 +33,19 @@ ROBOT = ArticulationCfg(
 )
 
 
+def tcp_jacobian_w(robot, link, arm, tcp_w, *, com, legacy_offset=None):
+    """Fixed-base PhysX link COM Jacobian shifted to the measured TCP in W."""
+    J = robot.root_physx_view.get_jacobians()[:, link - 1, :, arm].clone()
+    if com:
+        offset = tcp_w - robot.data.body_com_pos_w[:, link]
+    elif legacy_offset is not None:
+        offset = legacy_offset
+    else:
+        offset = tcp_w - robot.data.body_link_pos_w[:, link]
+    J[:, :3] += torch.cross(J[:, 3:].mT, offset[:, None, :], dim=-1).mT
+    return J
+
+
 def reset_robot(robot, plug, q0, v0):
     robot.reset()
     robot.write_joint_state_to_sim(q0, v0)
@@ -53,7 +66,7 @@ def step_robot(app, sim_ctx, robot, socket, plug, arm, *, render=True):
         body.update(sim_ctx.get_physics_dt())
 
 
-def exercise(app, sim_ctx, robot, socket, plug, steps):
+def exercise(app, sim_ctx, robot, socket, plug, steps, unified_com=False):
     data = robot.data
     arm = robot.find_joints(ARM, preserve_order=True)[0]
     fingers = robot.find_joints(FINGERS, preserve_order=True)[0]
@@ -125,7 +138,7 @@ def exercise(app, sim_ctx, robot, socket, plug, steps):
     ik.set_command(goal)
     for _ in range(steps):
         current = pose()
-        jac = robot.root_physx_view.get_jacobians()[:, tcp - 1, :, arm]
+        jac = tcp_jacobian_w(robot, tcp, arm, current[:, :3], com=unified_com)
         cmd = ik.compute(current[:, :3], current[:, 3:], jac, data.joint_pos[:, arm])
         robot.set_joint_position_target(cmd, joint_ids=arm)
         step()
@@ -151,7 +164,7 @@ def exercise(app, sim_ctx, robot, socket, plug, steps):
     print("FR3_OK", flush=True)
 
 
-def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, touch=False, observe=False, rgb=False, mask_clip=None, reset_frames=False, sequences=False, joint_ppo=None, num_envs=None, rollout_budget=None, evaluation=None, progress_reward=False, execution_mode='nominal', execution_comparison=False, training_paths=None, log_force_only=False, reset_distribution='original', zero_hold_factor='baseline', payload_probe=None, probe_external_forces=False):
+def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, touch=False, observe=False, rgb=False, mask_clip=None, reset_frames=False, sequences=False, joint_ppo=None, num_envs=None, rollout_budget=None, evaluation=None, progress_reward=False, execution_mode='nominal', execution_comparison=False, training_paths=None, log_force_only=False, reset_distribution='original', zero_hold_factor='baseline', payload_probe=None, probe_external_forces=False, solver_probe=None, unified_com=False):
     zero_hold = joint_ppo == "near-hole-zero-hold"
     if zero_hold or payload_probe:
         rim = payload_probe == "rim"
@@ -183,6 +196,8 @@ def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, tou
         if sim_cfg.physx.solver_type != 1 or payload_probe not in ('pos-z', 'neg-z'):
             raise ValueError("Per-iteration forces comparison requires TGS and a signed Z probe")
         sim_cfg.physx.enable_external_forces_every_iteration = True
+    if solver_probe == "pgs-32-16":
+        sim_cfg.physx.solver_type = 0
     sim_ctx = sim.SimulationContext(sim_cfg)
     nenv = num_envs or {"fast-reset-bench": 4, "infra-double": 2, "infra-four": 4, "near-hole-parallel-train": 4}.get(joint_ppo, 1)
     scene = None
@@ -213,6 +228,10 @@ def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, tou
         if insert:
             from .insert_00015 import enable_reports
             enable_reports(sim_ctx.stage, robot.cfg.prim_path, plug.cfg.prim_path)
+        if solver_probe == 'tgs-32-1':
+            from pxr import PhysxSchema
+            api = PhysxSchema.PhysxArticulationAPI(sim_ctx.stage.GetPrimAtPath(robot_cfg.prim_path))
+            api.CreateSolverVelocityIterationCountAttr().Set(1)
         observation = None
         if observe:
             from .ws_observation import PairedObservation, install as install_observation
@@ -238,11 +257,12 @@ def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, tou
                             reset_distribution=reset_distribution, log_force_only=log_force_only, execution_mode=execution_mode, progress_reward=progress_reward, hybrid=joint_ppo.startswith('hybrid-'), scaled_hybrid=scaled_hybrid, near_hole=near_hole,
                             stabilized=joint_ppo not in ('check', 'slip-check'),
                             entry_reset=joint_ppo in ('train', 'evaluate', 'continue', 'continue-eval', 'reset-check', 'reward-check', 'hybrid-check', 'hybrid-train', 'hybrid-continue', 'hybrid-evaluate', 'hybrid-parallel-evaluate', 'hybrid-progress-check'))
+            env.unified_com = unified_com
             try:
                 if zero_hold or payload_probe:
                     from .execution_check import hold_or_motion_probe
                     env.fast_reset = not rim
-                    hold_or_motion_probe(env, 'payload' if payload_probe else zero_hold_factor, payload_probe)
+                    hold_or_motion_probe(env, 'payload' if payload_probe else zero_hold_factor, payload_probe, solver_probe)
                 elif joint_ppo == "hybrid-progress-check":
                     from .progress_check import check
                     env.fast_reset = True
@@ -306,6 +326,6 @@ def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, tou
         elif xense:
             check_motion(app, sim_ctx, robot, socket, plug, steps)
         else:
-            exercise(app, sim_ctx, robot, socket, plug, steps)
+            exercise(app, sim_ctx, robot, socket, plug, steps, unified_com)
     finally:
         del robot, socket, plug
