@@ -17,7 +17,9 @@
 
 ## 当前阶段
 
-PGS 32/16、统一 COM 和仿真负载补偿下的 `bounded-reference` 已通过本次有界执行检查：35082 严格零动作 255 步 Plug 净漂移 0.00361 mm，±Z 实测方向正确；51010 再接触后反向清载并退出 0.09798 mm。入口为 `--reference-memory-check`，独立缓存 `oracle-easy-v1/reference-memory-v1/`。旧执行模式保留。尚未接入正式 64 环境训练；真实 reset、跨 rollout 的参考状态以及 Actor/Critic 的可观测性约定见 README。
+PGS 有界参考的 64 槽真值策略基准 `oracle-easy-pgs-v1` 已完成并停止。执行采用 FR3 32/16、统一 COM Jacobian 和交接后的 Plug 重力补偿。归一化六维参考误差独立进入 175 维 Actor 与 41 维 Critic 状态分支，跨 rollout 保存现场参考。五轮 20,554 个真实动作、9 个探索首次精密成功；35081–35088 的确定性评估从 0/8 到 7/8，七个交接回合均主动达到目标后继续越过。35088 交接超出横向范围。初末 checkpoint、复现命令与逐轮数据见 README 的“PGS 有界参考的成功邻域真值策略”。
+
+PGS 32/16、统一 COM 和仿真负载补偿下的 `bounded-reference` 已通过本次有界执行检查：35082 严格零动作 255 步 Plug 净漂移 0.00361 mm，±Z 实测方向正确；51010 再接触后反向清载并退出 0.09798 mm。入口为 `--reference-memory-check`，独立缓存 `oracle-easy-v1/reference-memory-v1/`。旧执行模式保留。该单环境检查早于上面的 64 环境基准；真实 reset、跨 rollout 的参考状态以及 Actor/Critic 的可观测性约定见 README。
 
 35082 的 A1（TGS 32/1）仍有反向 Z 响应；A2（PGS 32/16）恢复了 ±Z 方向。显式 `--unified-com` 让抓持、reset IK 和 OSC 共用同一个 COM→TCP Jacobian。PGS 候选的三轴小脉冲方向正确，但严格零动作 Plug 漂移 0.0656 mm，51010 未达到 0.5 N 反向触发值。仍为执行候选，保留历史控制路径。命令、交接差异和具体数据见 README 的“求解器与第 4 关节”。
 
