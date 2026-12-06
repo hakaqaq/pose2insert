@@ -89,7 +89,7 @@ class RimResetFailure(RuntimeError):
 
 
 class AssemblyEnv:
-    def __init__(self, app, ctx, robot, socket, plug, faces, obs, *, stabilized=True, entry_reset=True, hybrid=False, scaled_hybrid=False, near_hole=False, progress_reward=False, execution_mode='nominal', log_force_only=False, reset_distribution='original'):
+    def __init__(self, app, ctx, robot, socket, plug, faces, obs, *, stabilized=True, entry_reset=True, hybrid=False, scaled_hybrid=False, near_hole=False, progress_reward=False, reward_profile='sdf-progress', execution_mode='nominal', log_force_only=False, reset_distribution='original'):
         self.reset_distribution = reset_distribution
         self.log_force_only = log_force_only
         self.execution_mode = execution_mode
@@ -98,6 +98,7 @@ class AssemblyEnv:
         self.trace_rim_load = False
         self.kinematic_snapshot = None
         self.zero_hold_factor = None
+        self.reward_profile = reward_profile
         self.progress_reward = progress_reward
         self.fast_reset = False
         self.success_terminal = False
@@ -125,8 +126,8 @@ class AssemblyEnv:
             from .blind_00015 import HybridReward, ScaledHybridReward
             reward_type = ScaledHybridReward if scaled_hybrid else HybridReward
         if progress_reward:
-            from .blind_00015 import ProgressReward
-            reward_type = ProgressReward
+            from .blind_00015 import ProgressReward, PoseProgressReward
+            reward_type = {"sdf-progress": ProgressReward, "pose-progress": PoseProgressReward}[reward_profile]
         self.reward = reward_type(plug_cad, cad_triangles('socket'), robot.device, self.cfg)
         self.experiment = "near-hole-reset-v1" if near_hole else self.reward.experiment
         self.sdf = FixtureSDF(self.reward.fixture_nodes)

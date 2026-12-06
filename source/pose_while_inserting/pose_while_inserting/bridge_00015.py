@@ -7,6 +7,27 @@ from scipy.spatial.transform import Rotation
 BRIDGE_GROUPS = ("success_neighborhood", "lateral", "rotation", "combined")
 
 
+POSE_FIELDS = ("pose_axial_reward", "pose_lateral_reward", "pose_rotation_reward")
+POSE_TOLERANCE = np.array([.00020, .00015, math.radians(.25)])
+
+
+def huber_cost(errors):
+    d = np.abs(errors) / POSE_TOLERANCE
+    return np.where(d <= 1, .5*d*d, d-.5)
+
+
+def assembly_cost(target_relative):
+    """A single Plug pose or a batch, expressed in the CAD target frame."""
+    rot = target_relative[..., :3, :3]
+    angle = Rotation.from_matrix(rot).magnitude()
+    return huber_cost(np.stack((target_relative[..., 2, 3],
+                                np.linalg.norm(target_relative[..., :2, 3], axis=-1), angle), axis=-1))
+
+
+def pose_progress(before, after, blocked):
+    return np.where(np.asarray(blocked)[..., None], 0., .1 * (before-after))
+
+
 def bridge_group(seed):
     # Category RNG does not consume the grasp/placement random stream.
     return np.random.default_rng([seed, 36000]).choice(BRIDGE_GROUPS, p=(.2, .3, .3, .2)).item()
@@ -66,3 +87,50 @@ def bridge_update_stats(episodes, critic):
                              progress=float(sum(r["progress_reward"] for r in tr)), capture=int(sum(r["first_capture_reward"] for r in tr)),
                              success=int(sum(r["success_reward"] for r in tr)))
     return result
+
+
+def command_motion(d, action):
+    from pose_while_inserting.ppo_env import Task
+    from pose_while_inserting.sequence_capture import ACTION_M, ACTION_RAD
+    from scipy.spatial.transform import Rotation
+
+    c = Task()
+    tcp = d["tf"]
+    lever = (tcp[:, :3, :3] @ d["pose"][:, :3, None]).squeeze(-1)
+    plug_rot = Rotation.from_matrix(tcp[:, :3, :3]) * Rotation.from_quat(d["pose"][:, [4, 5, 6, 3]])
+    rv = plug_rot.as_rotvec()
+    err = np.column_stack(((tcp[:, :3, 3] + lever) * 1000, np.rad2deg(rv)))
+    dr = Rotation.from_rotvec(action[:, 3:] * ACTION_RAD) * Rotation.from_rotvec(
+        d["ref"][:, 3:] * c.carry_rad
+    )
+    dp = action[:, :3] * ACTION_M + d["ref"][:, :3] * c.carry_m + dr.apply(lever) - lever
+    return err, np.column_stack((dp * 1000, dr.as_rotvec(degrees=True)))
+
+
+
+def exploration_stats(episodes):
+    """Moments and directions over just the newly collected, action-before states."""
+    records = [t for e in episodes for t in e.transitions[e.update_start:]]
+    obs = {name: np.concatenate([e.d[key][e.update_start:len(e.transitions)] for e in episodes])
+           for name, key in (("tf","label_T_F_TCP"), ("pose","label_pose"), ("ref","reference_error"))}
+    out = {}
+    for label, action in (("mean", np.tanh(np.stack([t["old_mean"] for t in records]))),
+                          ("sample", np.stack([t["action"] for t in records]))):
+        err, move = command_motion(obs, action)
+        out[label] = {}
+        for k, cols in (("xy", slice(0,2)), ("rotation", slice(3,6))):
+            projection = np.sum(err[:,cols]*move[:,cols], axis=1)
+            out[label][k+"_inward_fraction"] = float(np.mean(projection < 0))
+        bins = {}
+        for i,k in enumerate(("x","y","z","rx","ry","rz")):
+            for sign in (-1, 1):
+                take = err[:,i]*sign > 1e-6
+                if take.any():
+                    bins[k+str(sign)] = [int(take.sum()), float(action[take,i].mean()), float(move[take,i].mean())]
+        out[label]["sign_bins"] = bins
+    fields = ("progress_reward","first_capture_reward","success_reward",*POSE_FIELDS,"reward")
+    out["reward_moments"] = {}
+    for k in fields:
+        values = np.array([t.get(k, 0.) for t in records])
+        out["reward_moments"][k] = [float(values.mean()), float(values.var())]
+    return out

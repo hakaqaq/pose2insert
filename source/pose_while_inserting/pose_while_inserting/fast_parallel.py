@@ -16,7 +16,7 @@ import numpy as np
 import torch
 
 from . import joint_ppo as p
-from .bridge_00015 import bridge_group, bridge_update_stats
+from .bridge_00015 import bridge_group, bridge_update_stats, exploration_stats
 from .parallel_scene import ModelRequests, dispatch_models, greenlets
 from .parallel_train import SOURCE, optimizer_step, plain, eval_geometry
 
@@ -70,6 +70,11 @@ def run_batches(
         weights_only=True,
     )
     models[2].set_observation_profile(saved.get("actor_observation_profile", "legacy"))
+    if saved.get("reward_config", {}).get("profile", "sdf-progress") != slots[0].reward_profile:
+        raise ValueError("Training reward profile differs from checkpoint")
+    bridge_exploration = saved.get("bridge_exploration", False)
+    if bridge_exploration:
+        cfg = replace(cfg, initial_log_std=saved["config"]["initial_log_std"])
     profile = p.reference_profile() if slots[0].reference_policy else None
     if saved.get("controller_profile") != profile:
         raise ValueError("Training controller/input profile differs from checkpoint")
@@ -480,6 +485,11 @@ def run_batches(
                 for group, stats in groups.items():
                     rr = [r for r in resets[reset_start:] if r["reset_source"] == group]
                     ended = [r for r in ends if r["difficulty"] == group]
+                    subset = [e for e in segments if e.difficulty == group and len(e.transitions) > e.update_start]
+                    if bridge_exploration and subset:
+                        stats.update(exploration_stats(subset))
+                        stats["success_per_1000_actions"] = 1000 * stats["success"] / stats["actions"]
+                        stats["safety_ends"] = sum(r["reason"] not in ("success", "horizon") for r in ended)
                     stats.update(reset_started=attempts_started[iteration,group], resolved=len(rr),
                                  handoffs=sum(r["status"]=="handoff" for r in rr), ended=len(ended),
                                  ongoing=sum(pending[i][1].difficulty==group for i in ready))
@@ -551,14 +561,17 @@ def run_batches(
                         "min_axial_abs_mm","xy_at_min_axial_mm","angle_at_min_axial_deg")},
                 ), flush=True)
             scheduled = not progress and local_round > 7 and (local_round - 7) % 20 == 0
+            if bridge_exploration and local_round == 5:
+                scheduled = True
             if training and (scheduled or iteration + 1 == rounds or stop_requested or probe_check):
                 tmp = destination.with_suffix(".tmp")
                 torch.save(
                     dict(
                         log_force_only=slots[0].log_force_only, source=source, execution_mode=slots[0].execution_mode,
+                        bridge_exploration=bridge_exploration,
                         actor_observation_profile=models[2].observation_profile,
                         controller_profile=profile, success_terminal=slots[0].success_terminal, privileged_actor=privileged, reset_distribution=slots[0].reset_distribution, target_kl=target_kl,
-                        reward_config=dict(version=slots[0].reward.experiment, dense_weight=slots[0].reward.dense_weight,
+                        reward_config=dict(profile=slots[0].reward_profile, version=slots[0].reward.experiment, dense_weight=slots[0].reward.dense_weight,
                                            capture=1., success=1., progress_difference=progress),
                         experiment=p.CACHE.name,
                         num_envs=n,

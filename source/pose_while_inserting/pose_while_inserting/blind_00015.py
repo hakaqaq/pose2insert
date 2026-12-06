@@ -5,6 +5,7 @@ import numpy as np
 import trimesh
 from matplotlib.path import Path as Polygon
 
+from .bridge_00015 import POSE_FIELDS, assembly_cost, pose_progress
 from .reward_00015 import AssemblyReward
 from .automate_points import _mesh
 
@@ -150,4 +151,30 @@ class ProgressReward(ScaledHybridReward):
         parts.update(previous_score=self.previous_score, progress_reward=delta,
                      total_reward=delta + parts["first_capture_reward"] + parts["success_reward"])
         self.previous_score = score
+        return parts
+
+
+class PoseProgressReward(ProgressReward):
+    """Add the change of componentwise Huber assembly cost on a valid physical edge."""
+    extra_fields = (*ProgressReward.extra_fields, *POSE_FIELDS, "pose_progress_blocked")
+
+    def reset(self):
+        super().reset()
+        self.previous_cost = None
+        self.previous_high = False
+
+    def initialize_score(self, pose):
+        score = super().initialize_score(pose)  # also rejects a high-penetration handoff
+        self.previous_cost = assembly_cost(self.inv_goal @ pose)
+        return score
+
+    def step(self, pose, *args):
+        parts = super().step(pose, *args)
+        current = assembly_cost(self.inv_goal @ pose)
+        high = parts["penetration_m"] > self.cfg.interpen_thresh_m
+        bonus = pose_progress(self.previous_cost, current, self.previous_high or high)
+        parts.update(zip(POSE_FIELDS, map(float, bonus)))
+        parts["pose_progress_blocked"] = self.previous_high or high
+        parts["total_reward"] += float(bonus.sum())
+        self.previous_cost, self.previous_high = current, high
         return parts

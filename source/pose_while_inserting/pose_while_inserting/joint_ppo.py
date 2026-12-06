@@ -1297,6 +1297,10 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
     weights = torch.load(checkpoint if evaluation else CACHE / "joint.pt", map_location=dev, weights_only=True)
     models[2].set_observation_profile(weights.get("actor_observation_profile", "legacy"))
     if evaluation:
+        if weights.get("reward_config", {}).get("profile", "sdf-progress") != env.reward_profile:
+            raise ValueError("Evaluation reward profile differs from checkpoint")
+        if weights.get("bridge_exploration"):
+            c = replace(c, initial_log_std=weights["config"]["initial_log_std"])
         override = len(evaluation) > 5 and evaluation[5]
         if weights.get("success_terminal", False) != env.success_terminal and not (
                 override and env.success_terminal and not weights.get("success_terminal", False)):
@@ -1351,7 +1355,7 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
             print("EVAL_RESULT", seed, row["steps"], row["reason"], row["first_success_step"], flush=True)
         if evaluation:
             row.update(success_terminal=env.success_terminal, source_success_terminal=weights.get("success_terminal", False),
-                       actor_observation_profile=actor.observation_profile, control=env.oracle_control or "actor")
+                       actor_observation_profile=actor.observation_profile, reward_profile=env.reward_profile, control=env.oracle_control or "actor")
             if e.reason == "success" and env.success_terminal:
                 last = e.transitions[-1]
                 assert last["terminated"] and not last["truncated"] and last["next_value"] == 0

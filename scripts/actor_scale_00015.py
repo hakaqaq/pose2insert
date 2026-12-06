@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+
 ROOT = Path.home() / ".cache/pose_while_inserting/joint-ppo"
 BASE = ROOT / "oracle-bridge-pgs-v1"
 OUT = ROOT / "actor-scale-diagnostic-v1"
@@ -194,25 +195,8 @@ def audits():
     write("archived_response.csv", responses)
 
 
-def motion(d, action):
-    from pose_while_inserting.ppo_env import Task
-    from pose_while_inserting.sequence_capture import ACTION_M, ACTION_RAD
-    from scipy.spatial.transform import Rotation
-
-    c = Task()
-    tcp = d["tf"]
-    lever = (tcp[:, :3, :3] @ d["pose"][:, :3, None]).squeeze(-1)
-    plug_rot = Rotation.from_matrix(tcp[:, :3, :3]) * Rotation.from_quat(d["pose"][:, [4, 5, 6, 3]])
-    rv = plug_rot.as_rotvec()
-    err = np.column_stack(((tcp[:, :3, 3] + lever) * 1000, np.rad2deg(rv)))
-    dr = Rotation.from_rotvec(action[:, 3:] * ACTION_RAD) * Rotation.from_rotvec(
-        d["ref"][:, 3:] * c.carry_rad
-    )
-    dp = action[:, :3] * ACTION_M + d["ref"][:, :3] * c.carry_m + dr.apply(lever) - lever
-    return err, np.column_stack((dp * 1000, dr.as_rotvec(degrees=True)))
-
-
 def direction_rows(tag, profile, d, action):
+    from pose_while_inserting.bridge_00015 import command_motion as motion
     err, change = motion(d, action)
     rows = []
     for j, axis in enumerate(AXES):
@@ -235,6 +219,7 @@ def direction_rows(tag, profile, d, action):
 
 
 def fit():
+    from pose_while_inserting.bridge_00015 import command_motion as motion
     weights = checkpoint()
     assert not weights["joint_optimizer"]["state"] and not weights["value_optimizer"]["state"]
     plan = split()
@@ -317,6 +302,7 @@ def fit():
 
 
 def summarize_physics():
+    from pose_while_inserting.bridge_00015 import command_motion as motion
     from isaaclab.utils.math import quat_box_plus
     from pose_while_inserting.bridge_00015 import bridge_group
     from pose_while_inserting.joint_ppo import alignment_command

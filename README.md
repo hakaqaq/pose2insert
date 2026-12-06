@@ -1984,3 +1984,43 @@ python scripts/actor_scale_00015.py results
 精密尺度纯 PPO 确定性评估从 2/8 降至 0/8。训练前复现 36086（24 动作）和 36090（32 动作）成功。训练前后 36081 均未交接。训练后 7 个合法回合全部在第 255 动作到时限；平均末态横向 0.447 mm、姿态 0.489°，而成功容差分别为 0.15 mm、0.25°。训练后旋转组 36085、36087 的首十步目标旋转分量全部朝误差增大方向，末态分别达 0.698° 和 0.627°。首十步按回合平均的 Z 命令由 −0.01248 减至 −0.00136。确定性前后评估耗时 317.15 s、393.15 s。初始与最终纯 PPO 权重分别为 `oracle-bridge-scaled-v1/round_00.pt` 和 `round_05.pt`。
 
 放大误差对教师动作拟合有实际作用，尤其是部分旋转状态，但固定预算下两组监督 Actor 都未可靠复现横向闭环纠偏。PPO 的少量额外采样成功也没有保留为可靠的确定性行为。稀少的成功经验和接近零的价值解释方差支持继续区分探索覆盖与信用分配；本次没有分别操纵两者，也没有排除自主轨迹上的纠偏拟合误差。
+
+## Bridge 纯 PPO 的探索和装配位姿进展
+
+A（`oracle-bridge-explore-v1`）与 B（`oracle-bridge-pose-progress-v1`）均从 `oracle-bridge-scaled-v1/round_00.pt` 初始化。同一份 precision Actor 均值网络、Critic、冻结 Encoder/Decoder、空 Adam 和每槽随机状态，仅把可学习的六维初始标准差从 0.05 改为 0.15。A 使用历史差分 SDF+SAPU 及两个一次性事件。B 增加三项真实装配误差进展。在 CAD 目标系计算 Plug 原点的绝对轴向误差、横向范数和整体旋转测地角，分别除以 0.20 mm、0.15 mm 和 0.25°，各取单位转折点的 Huber 代价。每项发放 `0.1 × (动作前代价 − 动作后代价)`。动作前或后任一端的 1000 点 SAPU 穿透超过 1 mm 时，三项均为零，同时记住实际动作后状态。零基线、跨回合补发均会破坏这项记账。实际首次交接初始化每槽缓存，跨 rollout 延续；成功步结算到实际终止子步。`--reward-profile` 在训练及评估时与权重的配置核对，历史权重缺省 `sdf-progress`。物理控制、成功终止、约束以及 Actor/Critic 的观测保持原定义。
+
+**离线验收。** 9,546 个真实动作来自既有 bridge 与 near-goal 归档。三个额外单步分量的均值 / 标准差依次为 −0.00572 / 0.01486、−0.000224 / 0.00543、−0.000092 / 0.00810。归档无超过 1 mm 的端点；进入、持续、退出和随后恢复计奖的边界用构造的边序列核对。已有 CAD 对称扰动的正确排序（轴向 / 横向 / 旋转）从 165/165、146/146、89/135 变为 165/165、146/146、135/135；旋转向内减向外的分差中位数从 0.000834 增至 0.02463。局部几何扰动未进入训练。下表为合法交接回合平均的真实折扣回报，γ=0.99；原始逐 seed 回报保存在 B 的 `offline_returns.csv`。
+
+| 归档任务 | 策略 | 实际交接 | 原奖励 | 加入位姿进展 |
+|---|---|---:|---:|---:|
+| bridge | 真值纠偏 | 7 | 0.9924 | 1.2332 |
+| bridge | 固定下探 | 7 | 0.0419 | −0.9726 |
+| near-goal | 真值纠偏 | 5 | 0.7596 | 1.5838 |
+| near-goal | 零动作 | 5 | 0.0005 | −0.0137 |
+| near-goal | 固定下探 | 5 | −0.0094 | −0.4864 |
+| near-goal | 退离 | 5 | −0.1437 | −3.1208 |
+
+两个分支分别训练 10 轮，每轮约 4096 个动作、64 槽、单 epoch，第 5、10 轮保留可恢复权重。复现使用训练机 pose2insert 环境和现有官方资产缓存。为避免覆盖历史数据，初始化只允许写入尚无权重的分支目录。
+
+```bash
+root="$HOME/.cache/pose_while_inserting/joint-ppo"
+args=(--headless --enable_cameras "--kit_args=--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official" --execution-mode bounded-reference --progress-reward --privileged-actor --success-terminal)
+seeds=(36081 36086 36082 36083 36085 36087 36084 36090)
+python scripts/bridge_exploration.py init
+python scripts/bridge_exploration.py offline
+for branch in explore pose-progress; do
+  o="$root/oracle-bridge-${branch}-v1"
+  profile=sdf-progress
+  if [[ $branch == pose-progress ]]; then profile=pose-progress; fi
+  python scripts/run_00015.py "${args[@]}" --reward-profile "$profile" --reset-distribution bridge --joint-ppo near-hole-parallel-train --train-dir "$o" --resume --num-envs 64 --rollouts 10 --rollout-actions 4096 --online-batch 8 --fragment-batch 4
+done
+for round in 05 10; do
+  for branch in explore pose-progress; do
+    o="$root/oracle-bridge-${branch}-v1"
+    profile=sdf-progress
+    if [[ $branch == pose-progress ]]; then profile=pose-progress; fi
+    python scripts/run_00015.py "${args[@]}" --reward-profile "$profile" --reset-distribution bridge --joint-ppo near-hole-parallel-evaluate --checkpoint "$o/round_$round.pt" --eval-seeds "${seeds[@]}" --result-dir "$o/eval$round"
+  done
+done
+python scripts/bridge_exploration.py results
+```
