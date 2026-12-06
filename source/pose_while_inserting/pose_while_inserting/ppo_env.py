@@ -45,6 +45,8 @@ class Task:
     normal_limit_N: float = 6.
     grip_limit_m: float = 0.0006
     grip_limit_rad: float = math.radians(2)
+    carry_m: float = 0.00010
+    carry_rad: float = math.radians(0.10)
     leak_m: float = 0.0015
     leak_rad: float = math.radians(1.0)
     sdf_reward_scale: float = 10.0
@@ -85,6 +87,7 @@ class AssemblyEnv:
         self.execution_mode = execution_mode
         self.execution_probe = None
         self.effort_trace = None
+        self.trace_rim_load = False
         self.kinematic_snapshot = None
         self.zero_hold_factor = None
         self.progress_reward = progress_reward
@@ -669,8 +672,17 @@ class AssemblyEnv:
                     row.update({f"{key}_{side}": value for key, value in state.items()})
 
 
+    def carried_reference(self, p, q):
+        def clip_norm(v, limit):
+            return v * (limit / v.norm(dim=-1, keepdim=True).clamp_min(1e-12)).clamp(max=1.)
+        dp = clip_norm(self.desired[0] - p, self.cfg.carry_m)
+        dr = clip_norm(quat_box_minus(self.desired[1], q), self.cfg.carry_rad)
+        return p + dp, quat_box_plus(q, dr)
+
     def target_base(self):
         # Preserve the physical reset prelude. Only policy execution changes.
+        if self.execution_mode == 'bounded-reference' and not self.in_prelude:
+            return self.carried_reference(*self.measured())
         return self.desired if self.execution_mode == "leaky" or self.in_prelude else self.measured()
 
     def step(self, action, *, image=True, slip_probe=False, substeps=STRIDE):
@@ -685,7 +697,9 @@ class AssemblyEnv:
 
         if self.zero_hold_factor == 'fixed-target':
             self.desired = self.handoff_target
-        elif self.execution_mode == "nominal" and not self.in_prelude:
+        elif self.execution_mode in ("nominal", "bounded-reference") and not self.in_prelude:
+            if self.execution_mode == "bounded-reference":
+                p, q = self.carried_reference(p, q)
             self.desired = (p + ACTION_M * a[:, :3], quat_box_plus(q, ACTION_RAD * a[:, 3:]))
         else:
             dp = self.desired[0] + ACTION_M * a[:, :3] - p
@@ -737,6 +751,8 @@ class AssemblyEnv:
                     .norm()
                     .item()
                 )
+                if self.trace_rim_load:
+                    self.effort_trace[-1]['rim_forces_N'] = [net, loads[0], *self.contacts()[0]]
                 peak = max(peak, loads[0])
                 net_peak = max(net_peak, net)
                 other_peak = max(other_peak, max(loads[1:]))

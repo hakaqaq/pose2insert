@@ -35,6 +35,29 @@ def motion_summary(data):
             result['rim_loads'][phase] = dict(actions=int(mask.sum()),
                                               peak_net_normal_N=data['forces'][mask, :2].max(axis=0).tolist(),
                                               first_last_normal_N=data['endpoint_normal_N'][mask][[0, -1]].tolist())
+    if 'execution_mode' in data:
+        result['execution_mode'] = str(data['execution_mode'])
+        result['success_action'] = int(data['success_action'])
+        for label, count in (('first64', 64), ('full', len(data['actions']))):
+            if count <= len(data['actions']):
+                stop = np.searchsorted(data['action_index'], count, side='right')
+                tail = np.searchsorted(data['action_index'], max(1, count-15))
+                spans[label] = (0, stop)
+                spans[label + '_last16'] = (tail, stop)
+        if 'rim_forces_N' in data:
+            result['trigger_tick'] = int(data['trigger_tick'])
+            for phase, stats in result['rim_loads'].items():
+                ticks = np.flatnonzero(tick_phases == phase)
+                stats['physical_ticks'] = data['tick'][ticks[[0,-1]]].tolist()
+                loads = data['rim_forces_N'][ticks]
+                stats['finger_min_N'] = loads[:, 2:].min(0).tolist()
+                if phase in ('clear', 'withdraw'):
+                    # Report both the starting load and sustained clearance after the actual command.
+                    stats['pre_command_normal_N'] = (float(data['rim_forces_N'][ticks[0]-1, 1]) if ticks[0]
+                        else json.loads(str(data['initial_contact']))['socket_normal_load_N'])
+                    clear_windows = np.flatnonzero(np.convolve((loads[:, 1] < 1e-4).astype(int),
+                                                               np.ones(5, dtype=int), mode='valid') == 5)
+                    stats['steps_to_five_clear_ticks'] = int(clear_windows[0]+5) if clear_windows.size else None
     for name in ('tcp', 'plug'):
         states = np.vstack((data[f'initial_{name}_F'], data[f'{name}_after_F'])).astype(float)
         result[name] = {}
@@ -131,5 +154,5 @@ if __name__ == '__main__':
     parser.add_argument('traces', type=Path, nargs='+')
     for path in parser.parse_args().traces:
         with np.load(path) as data:
-            report = summary(data) if 'q_before' in data else motion_summary(data)
+            report = summary(data) if 'q_before' in data and 'execution_mode' not in data else motion_summary(data)
             print(path.name, json.dumps(report, ensure_ascii=False, indent=2))

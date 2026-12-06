@@ -219,7 +219,7 @@ def kinematic_config(env):
 
 
 @torch.no_grad()
-def hold_or_motion_probe(env, factor, motion, solver_probe=None):
+def hold_or_motion_probe(env, factor, motion, solver_probe=None, reference_check=False):
     """Independent physical trials; only the rim test starts from the validated loaded rim."""
     from .ppo_env import CACHE
 
@@ -260,11 +260,17 @@ def hold_or_motion_probe(env, factor, motion, solver_probe=None):
     initial_tcp = vec(env.measured())
     env.effort_trace = []
     actions, forces, reasons, phases, end_loads = [], [], [], [], []
-    phase = 'rim_hold'
+    weak_rim = rim and reference_check
+    env.trace_rim_load = weak_rim
+    trigger_normal_N, required_ticks = 0.03, 5
+    contact_ticks = 0
+    trigger_tick = -1
+    phase = 'clear' if weak_rim else 'rim_hold'
     phase_steps = 0
     trigger = {}
     trigger_z = None
-    for i in range(240 if rim else 64):
+    action_budget = (env.cfg.horizon - 1) if reference_check else (240 if rim else 64)
+    for i in range(action_budget):
         action = np.zeros(6, dtype=np.float32)
         if rim:
             action[2] = {'rim_hold': 0., 'clear': retreat, 'approach': approach,
@@ -288,11 +294,16 @@ def hold_or_motion_probe(env, factor, motion, solver_probe=None):
         if rim:
             phase_steps += 1
             z = snap['plug_pos_F_mm'][2]
+            if weak_rim and phase == 'approach':
+                for row in env.effort_trace[-info['substeps']:]:
+                    contact_ticks = contact_ticks + 1 if row['rim_forces_N'][1] >= trigger_normal_N else 0
+                    if contact_ticks == required_ticks and trigger_tick < 0:
+                        trigger_tick = row['tick']
             if phase == 'rim_hold' and phase_steps == 8:
                 phase = 'clear'
             elif phase == 'clear' and z >= start['plug_pos_F_mm'][2] + .08 and info['lip_N'] < 1e-4:
                 phase = 'approach'
-            elif phase == 'approach' and info['lip_N'] >= .5:
+            elif phase == 'approach' and (trigger_tick >= 0 if weak_rim else info['lip_N'] >= .5):
                 trigger, trigger_z = snap, z
                 phase = 'withdraw'
             elif phase == 'withdraw' and z >= trigger_z + .08 and info['lip_N'] < 1e-4:
@@ -303,6 +314,7 @@ def hold_or_motion_probe(env, factor, motion, solver_probe=None):
                 phase_steps = 0
     rows, env.effort_trace = env.effort_trace, None
     env.kinematic_snapshot = None
+    env.trace_rim_load = False
     path = CACHE / 'oracle-easy-v1/zero-hold'
     path.mkdir(parents=True, exist_ok=True)
     dest = path / (f'{seed}.npz' if factor == 'baseline' else f'{seed}-{factor}.npz')
@@ -328,6 +340,14 @@ def hold_or_motion_probe(env, factor, motion, solver_probe=None):
             path.mkdir(exist_ok=True)
         extra['kinematic_config'] = json.dumps(config)
         dest = path / f'{seed}-{solver_probe}-{motion}.npz'
+    if reference_check:
+        path = CACHE / 'oracle-easy-v1/reference-memory-v1'
+        path.mkdir(parents=True, exist_ok=True)
+        dest = path / f'{seed}-{env.execution_mode}-{motion}.npz'
+        extra.update(execution_mode=env.execution_mode, carry_m=env.cfg.carry_m, carry_rad=env.cfg.carry_rad,
+                     trigger_tick=trigger_tick)
+        if weak_rim:
+            extra.update(trigger_normal_N=trigger_normal_N, required_contact_ticks=required_ticks)
     np.savez_compressed(dest, **extra, phases=phases, endpoint_normal_N=end_loads,
         initial_contact=json.dumps(start), trigger_contact=json.dumps(trigger), **{k: np.stack([r[k] for r in rows]) for k in rows[0]},
         factor=factor, actions=actions, forces=forces, reasons=reasons, initial_tcp_F=initial_tcp,

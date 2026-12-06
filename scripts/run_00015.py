@@ -23,6 +23,7 @@ def main():
                         help='Use the TGS per-iteration external force setting for a signed Z diagnostic')
     parser.add_argument('--unified-com', action='store_true',
                         help='Use the COM-referenced Jacobian during reset IK and execution diagnostics')
+    parser.add_argument('--reference-memory-check', action='store_true', help='Paired PGS reference hold, pulse and weak-contact diagnostic')
     parser.add_argument('--solver-probe', choices=('tgs-32-1', 'pgs-32-16'))
     parser.add_argument('--payload-probe', choices=('pos-z','neg-z','pos-x','neg-x','pos-y','neg-y','pos-ry','neg-ry','zero','rim'),
                         help='Nonzero Nominal action test with measured Plug load compensation')
@@ -31,8 +32,8 @@ def main():
     parser.add_argument('--execution-trace', action='store_true', help='Evaluate only the selected execution mode with substep metrics')
     parser.add_argument('--resume', action='store_true', help='Continue completed rounds from this experiment checkpoint')
     parser.add_argument('--progress-reward', action='store_true', help='Use signed changes in weighted SAPU score')
-    parser.add_argument('--execution-mode', choices=('nominal','leaky'), default='nominal',
-                        help='Policy target relative to measured TCP (nominal) or accumulated target (leaky)')
+    parser.add_argument('--execution-mode', choices=('nominal','leaky','bounded-reference'), default='nominal',
+                        help='Select Nominal, historical Leaky, or the bounded-reference diagnostic candidate')
     parser.add_argument('--execution-comparison', action='store_true',
                         help='Frozen paired physical diagnosis; requires an explicit progress evaluation')
     parser.add_argument('--checkpoint', help='Evaluate this physical policy checkpoint')
@@ -57,6 +58,14 @@ def main():
                         help='Run FR3 unloaded checks; --steps is the length of each of five phases.')
     AppLauncher.add_app_launcher_args(parser)
     args = parser.parse_args()
+    if args.execution_mode == 'bounded-reference' and not args.reference_memory_check:
+        parser.error('bounded-reference is an execution diagnostic candidate')
+    if args.reference_memory_check and not (
+        args.joint_ppo == 'payload-motion-check' and args.unified_com and args.solver_probe == 'pgs-32-16'
+        and args.payload_probe in ('pos-z', 'neg-z', 'zero', 'rim') and args.execution_mode != 'leaky'
+        and args.num_envs in (None, 1)
+    ):
+        parser.error('Reference check requires single-env unified COM PGS 32/16 with zero, signed Z, or rim')
     if args.probe_external_forces_every_iteration and args.payload_probe not in ('pos-z', 'neg-z'):
         parser.error('--probe-external-forces-every-iteration requires a signed Z payload probe')
     if args.unified_com and not (args.fr3 or (args.payload_probe and args.solver_probe)):
@@ -128,7 +137,7 @@ def main():
     try:
         if args.fr3 or args.xense or args.grasp or args.insert or args.touch or observe:
             from pose_while_inserting.fr3 import run_scene
-            stop_reason = run_scene(app, args.steps, args.device, zero_hold_factor=args.zero_hold_factor, payload_probe=args.payload_probe, solver_probe=args.solver_probe, unified_com=args.unified_com, probe_external_forces=args.probe_external_forces_every_iteration, xense=args.xense, grasp=args.grasp, insert=args.insert, touch=args.touch, observe=observe, sequences=args.sequences, joint_ppo=args.joint_ppo, num_envs=args.num_envs, progress_reward=args.progress_reward or args.joint_ppo=="near-hole-progress-check", evaluation=evaluation, execution_mode=args.execution_mode, reset_distribution=args.reset_distribution, log_force_only=args.log_force_only, training_paths=(args.train_dir,args.warm_start or args.fork_from,bool(args.fork_from),args.privileged_actor,args.oracle_batch) if args.train_dir else None, execution_comparison="trace" if args.execution_trace else args.execution_comparison, rollout_budget=(args.rollouts,args.rollout_actions,args.online_batch,args.fragment_batch,args.resume), rgb=bool(args.joint_ppo) or args.sequences or args.reset_frames or args.observe_rgb or bool(args.mask_clip), mask_clip=args.mask_clip, reset_frames=args.reset_frames)
+            stop_reason = run_scene(app, args.steps, args.device, zero_hold_factor=args.zero_hold_factor, payload_probe=args.payload_probe, reference_memory_check=args.reference_memory_check, solver_probe=args.solver_probe, unified_com=args.unified_com, probe_external_forces=args.probe_external_forces_every_iteration, xense=args.xense, grasp=args.grasp, insert=args.insert, touch=args.touch, observe=observe, sequences=args.sequences, joint_ppo=args.joint_ppo, num_envs=args.num_envs, progress_reward=args.progress_reward or args.joint_ppo=="near-hole-progress-check", evaluation=evaluation, execution_mode=args.execution_mode, reset_distribution=args.reset_distribution, log_force_only=args.log_force_only, training_paths=(args.train_dir,args.warm_start or args.fork_from,bool(args.fork_from),args.privileged_actor,args.oracle_batch) if args.train_dir else None, execution_comparison="trace" if args.execution_trace else args.execution_comparison, rollout_budget=(args.rollouts,args.rollout_actions,args.online_batch,args.fragment_batch,args.resume), rgb=bool(args.joint_ppo) or args.sequences or args.reset_frames or args.observe_rgb or bool(args.mask_clip), mask_clip=args.mask_clip, reset_frames=args.reset_frames)
         else:
             from pose_while_inserting.automate_00015 import run_scene
             run_scene(app, args.steps, args.device)

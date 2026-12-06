@@ -164,14 +164,15 @@ def exercise(app, sim_ctx, robot, socket, plug, steps, unified_com=False):
     print("FR3_OK", flush=True)
 
 
-def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, touch=False, observe=False, rgb=False, mask_clip=None, reset_frames=False, sequences=False, joint_ppo=None, num_envs=None, rollout_budget=None, evaluation=None, progress_reward=False, execution_mode='nominal', execution_comparison=False, training_paths=None, log_force_only=False, reset_distribution='original', zero_hold_factor='baseline', payload_probe=None, probe_external_forces=False, solver_probe=None, unified_com=False):
+def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, touch=False, observe=False, rgb=False, mask_clip=None, reset_frames=False, sequences=False, joint_ppo=None, num_envs=None, rollout_budget=None, evaluation=None, progress_reward=False, execution_mode='nominal', execution_comparison=False, training_paths=None, log_force_only=False, reset_distribution='original', zero_hold_factor='baseline', payload_probe=None, probe_external_forces=False, solver_probe=None, unified_com=False, reference_memory_check=False):
     zero_hold = joint_ppo == "near-hole-zero-hold"
     if zero_hold or payload_probe:
         rim = payload_probe == "rim"
         joint_ppo = "hybrid-parallel-evaluate" if rim else "near-hole-parallel-evaluate"
         progress_reward, reset_distribution = True, "original" if rim else "success_neighborhood"
-        if execution_mode != "nominal" or log_force_only:
-            raise ValueError("Execution probe requires Nominal with the original physical protections")
+        allowed_modes = ('nominal', 'bounded-reference') if reference_memory_check else ('nominal',)
+        if execution_mode not in allowed_modes or log_force_only:
+            raise ValueError("Invalid execution probe mode or disabled physical protection")
     insert = insert or touch or sequences or bool(joint_ppo)
     grasp = grasp or insert or observe
     cfg = (SceneConfig(disable_plug_gravity=False, dt=1/240, contact_offset=0.00025)
@@ -262,7 +263,7 @@ def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, tou
                 if zero_hold or payload_probe:
                     from .execution_check import hold_or_motion_probe
                     env.fast_reset = not rim
-                    hold_or_motion_probe(env, 'payload' if payload_probe else zero_hold_factor, payload_probe, solver_probe)
+                    hold_or_motion_probe(env, 'payload' if payload_probe else zero_hold_factor, payload_probe, solver_probe, reference_memory_check)
                 elif joint_ppo == "hybrid-progress-check":
                     from .progress_check import check
                     env.fast_reset = True
