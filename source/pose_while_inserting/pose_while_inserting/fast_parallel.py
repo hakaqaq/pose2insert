@@ -46,9 +46,11 @@ def run_batches(
     privileged = bool(training_paths and len(training_paths)>3 and training_paths[3])
     fork = bool(training_paths and training_paths[2])
     previous_rounds = 0 if progress else 5
+    bridge_budget_50 = bool(training_paths and len(training_paths) > 5 and training_paths[5])
     if progress:
-        if n != 64 or not training or rounds > 20:
-            raise ValueError("Progress experiment requires 64 slots and at most 20 rounds")
+        round_limit = 50 if bridge_budget_50 else 20
+        if n != 64 or not training or rounds > round_limit:
+            raise ValueError(f"Progress experiment requires 64 slots and at most {round_limit} rounds")
         if not json.loads((p.JOINT_CACHE / slots[0].reward.experiment / "reward-check.json").read_text())["passed"]:
             raise ValueError("Progress reward has not passed the physical ranking check")
     archive_only = bool(training_paths and len(training_paths)>4 and training_paths[4])
@@ -82,6 +84,14 @@ def run_batches(
         raise ValueError("Training and checkpoint success termination differ")
     completed = saved["added_round"] if resume_saved else 0
     old_actions = saved.get("cumulative_actions", 0) if resume_saved else 0
+    if bridge_budget_50:
+        if not (resume_saved and bridge_exploration and saved["experiment"] == "oracle-bridge-pose-progress-v1"
+                and 10 <= completed <= rounds == 50 and models[2].observation_profile == "precision"
+                and saved["execution"] == dict(online=online, fragments=fragments)):
+            raise ValueError("Expected the branch B round 10 or a subsequent continuation checkpoint")
+        last = saved["summaries"][-1]
+        print("PHYSICS_RESTART", dict(after_round=completed, continuing=last["continuing_episodes"],
+              prelude=last["in_prelude"], new_world=True, seed_slots=len(saved["next_seeds"])), flush=True)
     if resume_saved:
         if training_paths:
             source = saved["source"]
@@ -561,7 +571,7 @@ def run_batches(
                         "min_axial_abs_mm","xy_at_min_axial_mm","angle_at_min_axial_deg")},
                 ), flush=True)
             scheduled = not progress and local_round > 7 and (local_round - 7) % 20 == 0
-            if bridge_exploration and local_round == 5:
+            if (bridge_exploration and local_round == 5) or (bridge_budget_50 and local_round in (20, 30, 40, 50)):
                 scheduled = True
             if training and (scheduled or iteration + 1 == rounds or stop_requested or probe_check):
                 tmp = destination.with_suffix(".tmp")

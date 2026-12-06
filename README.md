@@ -2066,3 +2066,21 @@ python scripts/bridge_exploration.py results
 所有评估都保留 36081 的 reset 拒绝。第 10 轮两组均有 5 个合法回合达到时限。B 在横向组 36082、36083 的初始 Plug X 偏差分别为 +0.071、−0.169 mm，首十步平均归一化 X 动作分别为 +0.001482、+0.001487，二维横向增量向内的比例均为零；两个旋转组首十步的旋转纠偏比例也均为零。B 的固定评估逐步复算三项奖励，最大分量差 0.0000385。两份最终权重只恢复起点已有的两个成功 seed，未显示跨误差方向的可靠纠偏，因此未触发侧壁迁移评估。未追加训练。A、B 缓存各自的 `round_05.pt`、`round_10.pt`、`round_results.csv`、`group_results.csv`、`fixed_results.csv` 保存权重和比较细目。`updates.csv` 的 `bridge_groups` 保留按误差正负分组的输出以及各奖励分项矩；`fixed_results.csv` 包含逐 seed 初末误差与保护原因。
 
 等五轮预算的探索成功密度（每千动作）为历史 0.243、A 0.194、B 0.048。扩大方差没有增加这次匹配预算下的成功覆盖。新增奖励明确改善了离线旋转方向排序和对新回报目标的部分价值预测，真实确定性成功覆盖没有扩大。有限 seed 和一条训练随机流无法把剩余差距唯一归因于探索、价值估计或时序信用分配。
+
+### B 分支累计 50 轮预算对照
+
+`--bridge-budget-50` 仅用于恢复 `oracle-bridge-pose-progress-v1`。从第 10 轮的 41,382 个实际动作继续，`--rollouts 50` 表示累计轮数，新增 40 轮。在第 20、30、40、50 轮写入完整 checkpoint 后更新 `joint.pt`。重启时恢复四个网络、两套 Adam、探索标准差、随机流、每槽 seed 游标和累计统计。上次退出时仍在运行的物理回合从下一 seed 重新开始；同一进程内继续跨 rollout 保留现场。每轮照常检查全批行为概率和终止／截断的 bootstrap。
+
+```bash
+b="$HOME/.cache/pose_while_inserting/joint-ppo/oracle-bridge-pose-progress-v1"
+base=(--headless --enable_cameras "--kit_args=--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+      --execution-mode bounded-reference --progress-reward --reward-profile pose-progress
+      --privileged-actor --success-terminal --reset-distribution bridge)
+python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-train --train-dir "$b" --resume --bridge-budget-50 --num-envs 64 --rollouts 50 --rollout-actions 4096 --online-batch 8 --fragment-batch 4
+for k in 20 50; do
+  python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-evaluate --checkpoint "$b/round_$k.pt" --eval-seeds 36081 36086 36082 36083 36085 36087 36084 36090 --result-dir "$b/eval$k"
+done
+python scripts/bridge_exploration.py budget50-results
+```
+
+第 0、5、10 轮复用归档轨迹。第 0 轮与 precision 初始策略的确定性动作相同，折扣回报在原轨迹上统一按 B 奖励重算，首次动作折扣为 1。交接失败计入八次尝试；回报和误差均值只对实际交接的回合计算。若第 50 轮在原先失败的纠偏 seed 上表现出可重复的精密成功和随误差方向改变的纠偏动作，再评估预留的同分布 seed。成功邻域、横向、旋转、联合各两例，依次为 `120002 120007 120006 120011 120005 120008 120001 120003`，结果目录为 `eval50_new`。

@@ -9,6 +9,7 @@ def main():
     parser.add_argument('--steps', type=int, default=120, help='Total physics steps; reset halfway (minimum 2).')
     parser.add_argument('--num-envs', type=int, default=None, help='Physical clones for fast-reset bench or parallel training')
     parser.add_argument('--rollout-actions', type=int, help='Global action target per PPO batch')
+    parser.add_argument('--bridge-budget-50', action='store_true', help='Resume the bridge pose-progress experiment to cumulative round 50')
     parser.add_argument('--rollouts', type=int, help='Number of batches in a bounded training run')
     parser.add_argument('--online-batch', type=int, default=8)
     parser.add_argument('--fragment-batch', type=int, default=4)
@@ -115,6 +116,13 @@ def main():
         if len(set(args.eval_seeds)) != len(args.eval_seeds):
             parser.error('Evaluation reset seeds must be distinct')
         evaluation = (args.checkpoint, args.eval_seeds, args.result_dir, args.pose_reference, args.pose_ablation)
+    if args.bridge_budget_50 and not (
+        args.joint_ppo == 'near-hole-parallel-train' and args.resume and args.train_dir
+        and args.reset_distribution == 'bridge' and args.reward_profile == 'pose-progress'
+        and args.execution_mode == 'bounded-reference' and args.rollouts == 50
+        and (args.num_envs, args.rollout_actions, args.online_batch, args.fragment_batch) == (64, 4096, 8, 4)
+    ):
+        parser.error('--bridge-budget-50 requires the original B configuration and --resume --rollouts 50')
     if args.oracle_batch and not (args.privileged_actor and args.fork_from and args.rollouts == 1
                                   and args.num_envs == 64 and args.rollout_actions == 4096 and args.train_dir):
         parser.error('--oracle-batch requires one 4096-action privileged fork with 64 slots')
@@ -149,7 +157,7 @@ def main():
     try:
         if args.fr3 or args.xense or args.grasp or args.insert or args.touch or observe:
             from pose_while_inserting.fr3 import run_scene
-            stop_reason = run_scene(app, args.steps, args.device, success_terminal=args.success_terminal, zero_hold_factor=args.zero_hold_factor, payload_probe=args.payload_probe, reference_memory_check=args.reference_memory_check, solver_probe=args.solver_probe, unified_com=args.unified_com, probe_external_forces=args.probe_external_forces_every_iteration, xense=args.xense, grasp=args.grasp, insert=args.insert, touch=args.touch, observe=observe, sequences=args.sequences, joint_ppo=args.joint_ppo, num_envs=args.num_envs, reward_profile=args.reward_profile, progress_reward=args.progress_reward or args.joint_ppo=="near-hole-progress-check", evaluation=evaluation, execution_mode=args.execution_mode, reset_distribution=args.reset_distribution, log_force_only=args.log_force_only, training_paths=(args.train_dir,args.warm_start or args.fork_from,bool(args.fork_from),args.privileged_actor,args.oracle_batch) if args.train_dir else None, execution_comparison="trace" if args.execution_trace else args.execution_comparison, rollout_budget=(args.rollouts,args.rollout_actions,args.online_batch,args.fragment_batch,args.resume), rgb=bool(args.joint_ppo) or args.sequences or args.reset_frames or args.observe_rgb or bool(args.mask_clip), mask_clip=args.mask_clip, reset_frames=args.reset_frames)
+            stop_reason = run_scene(app, args.steps, args.device, success_terminal=args.success_terminal, zero_hold_factor=args.zero_hold_factor, payload_probe=args.payload_probe, reference_memory_check=args.reference_memory_check, solver_probe=args.solver_probe, unified_com=args.unified_com, probe_external_forces=args.probe_external_forces_every_iteration, xense=args.xense, grasp=args.grasp, insert=args.insert, touch=args.touch, observe=observe, sequences=args.sequences, joint_ppo=args.joint_ppo, num_envs=args.num_envs, reward_profile=args.reward_profile, progress_reward=args.progress_reward or args.joint_ppo=="near-hole-progress-check", evaluation=evaluation, execution_mode=args.execution_mode, reset_distribution=args.reset_distribution, log_force_only=args.log_force_only, training_paths=(args.train_dir,args.warm_start or args.fork_from,bool(args.fork_from),args.privileged_actor,args.oracle_batch,args.bridge_budget_50) if args.train_dir else None, execution_comparison="trace" if args.execution_trace else args.execution_comparison, rollout_budget=(args.rollouts,args.rollout_actions,args.online_batch,args.fragment_batch,args.resume), rgb=bool(args.joint_ppo) or args.sequences or args.reset_frames or args.observe_rgb or bool(args.mask_clip), mask_clip=args.mask_clip, reset_frames=args.reset_frames)
         else:
             from pose_while_inserting.automate_00015 import run_scene
             run_scene(app, args.steps, args.device)

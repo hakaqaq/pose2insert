@@ -142,7 +142,7 @@ def offline():
         raise SystemExit(2)
 
 
-def evaluation_rows(folder, task):
+def evaluation_rows(folder, task, *, compare_pose_progress=False):
     from oracle_00015 import assembly
     from pose_while_inserting.bridge_00015 import (
         POSE_FIELDS,
@@ -201,26 +201,39 @@ def evaluation_rows(folder, task):
                 np.testing.assert_allclose(actual, expected, rtol=0, atol=0.001)
                 total = total + actual.sum(axis=1)
             np.testing.assert_allclose(total, ar["reward"], rtol=0, atol=1e-8)
+            if compare_pose_progress:
+                if r.get("reward_profile") != "pose-progress":
+                    total = total + expected.sum(axis=1)
+                row["discounted_return_B"] = float((0.99 ** np.arange(len(actions))) @ total)
     if len(rows) != 8 or len({r["seed"] for r in rows}) != 8:
         raise ValueError(f"Incomplete evaluation in {folder}")
     return rows
 
 
-def results():
+def results(*, budget50=False):
     import ast
 
     from pose_while_inserting.bridge_00015 import BRIDGE_GROUPS
 
-    for dest in (A, B):
+    for dest in ((B,) if budget50 else (A, B)):
         episodes = []
-        for tag in ("eval05", "eval10", "transfer"):
-            if (dest / tag / "evaluation.csv").exists():
-                episodes.extend(
-                    dict(tag=tag, **r)
-                    for r in evaluation_rows(dest / tag, "near-goal" if tag == "transfer" else "bridge")
-                )
+        if budget50:
+            folders = [("eval00", SOURCE.parent / "before")]
+            folders.extend((f"eval{k:02d}", dest / f"eval{k:02d}") for k in (5, 10, 20, 50))
+            if (dest / "eval50_new/evaluation.csv").exists():
+                folders.append(("eval50_new", dest / "eval50_new"))
+            for tag, folder in folders:
+                episodes.extend(dict(tag=tag, **r) for r in evaluation_rows(folder, "bridge", compare_pose_progress=True))
+        else:
+            for tag in ("eval05", "eval10", "transfer"):
+                if (dest / tag / "evaluation.csv").exists():
+                    episodes.extend(
+                        dict(tag=tag, **r)
+                        for r in evaluation_rows(dest / tag, "near-goal" if tag == "transfer" else "bridge")
+                    )
+        prefix = "budget50_" if budget50 else ""
         if episodes:
-            write(dest / "fixed_results.csv", episodes)
+            write(dest / (prefix + "fixed_results.csv"), episodes)
         grouped = []
         rounds = []
         for r in csv.DictReader((dest / "updates.csv").open()):
@@ -296,21 +309,21 @@ def results():
                         },
                     )
                 )
-        write(dest / "group_results.csv", grouped)
-        write(dest / "round_results.csv", rounds)
+        write(dest / (prefix + "group_results.csv"), grouped)
+        write(dest / (prefix + "round_results.csv"), rounds)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("init", "offline", "results"))
+    parser.add_argument("stage", choices=("init", "offline", "results", "budget50-results"))
     args = parser.parse_args()
-    if args.stage == "results":
+    if args.stage in ("results", "budget50-results"):
         from isaaclab.app import AppLauncher
 
         app = AppLauncher(
             headless=True, kit_args=f"--/persistent/isaac/asset_root/cloud={ROOT.parent / 'official'}"
         ).app
-        results()
+        results(budget50=args.stage == "budget50-results")
         app.close()
     else:
         {"init": initialize, "offline": offline}[args.stage]()
