@@ -19,7 +19,7 @@ def main():
     parser.add_argument('--privileged-actor', action='store_true', help='Use live simulator in-hand pose and frozen causal RGB encoder for Actor PPO/evaluation')
     parser.add_argument('--warm-start', help='Initialize all four networks from an explicit progress checkpoint')
     parser.add_argument('--fork-from', help='New training experiment: inherit weights, both Adam states and RNG streams')
-    parser.add_argument('--reset-distribution', choices=('original', 'mixed', 'near_goal', 'success_neighborhood'), default='original')
+    parser.add_argument('--reset-distribution', choices=('original', 'mixed', 'near_goal', 'bridge', 'success_neighborhood'), default='original')
     parser.add_argument('--log-force-only', action='store_true', help='Policy steps log plug/socket force crossings and retain other termination conditions')
     parser.add_argument('--train-dir', help='Independent progress PPO experiment directory')
     parser.add_argument('--probe-external-forces-every-iteration', action='store_true',
@@ -62,7 +62,7 @@ def main():
     AppLauncher.add_app_launcher_args(parser)
     args = parser.parse_args()
     reference_policy = (args.execution_mode == 'bounded-reference' and args.privileged_actor
-                        and args.reset_distribution in ('near_goal', 'success_neighborhood'))
+                        and args.reset_distribution in ('bridge', 'near_goal', 'success_neighborhood'))
     if args.success_terminal and not reference_policy:
         parser.error('Success termination requires the bounded-reference privileged policy')
     if (args.evaluate_continuing_policy or args.oracle_control) and not (args.success_terminal and args.checkpoint):
@@ -101,7 +101,7 @@ def main():
     if args.reset_distribution == 'success_neighborhood':
         if not args.privileged_actor or not (args.checkpoint or args.resume):
             parser.error('Success neighborhood requires privileged evaluation or resume from its initialized checkpoint')
-    elif args.reset_distribution != 'original' and not (args.success_terminal and args.reset_distribution == 'near_goal'):
+    elif args.reset_distribution != 'original' and not (args.success_terminal and args.reset_distribution in ('near_goal','bridge')):
         expected = 'near-hole-parallel-train' if args.reset_distribution == 'mixed' else 'near-hole-parallel-evaluate'
         if args.joint_ppo != expected or not args.progress_reward or args.log_force_only or args.execution_mode != 'nominal':
             parser.error('Mixed training and near-goal evaluation require Nominal progress PPO with force termination')
@@ -116,7 +116,7 @@ def main():
                                   and args.num_envs == 64 and args.rollout_actions == 4096 and args.train_dir):
         parser.error('--oracle-batch requires one 4096-action privileged fork with 64 slots')
     if args.privileged_actor:
-        train = args.joint_ppo == 'near-hole-parallel-train' and args.train_dir and (args.fork_from or args.resume) and (args.reset_distribution in ('mixed', 'success_neighborhood') or (args.success_terminal and args.reset_distribution == 'near_goal'))
+        train = args.joint_ppo == 'near-hole-parallel-train' and args.train_dir and (args.fork_from or args.resume) and (args.reset_distribution in ('mixed', 'success_neighborhood') or (args.success_terminal and args.reset_distribution in ('near_goal','bridge')))
         if not (train or evaluation) or not args.progress_reward or (args.execution_mode != 'nominal' and not reference_policy) or args.log_force_only or args.pose_ablation or args.pose_reference or args.execution_trace or args.execution_comparison:
             parser.error('--privileged-actor requires a mixed training fork/resume or explicit Nominal progress evaluation')
         if evaluation:

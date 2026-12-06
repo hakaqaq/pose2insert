@@ -16,6 +16,7 @@ import numpy as np
 import torch
 
 from . import joint_ppo as p
+from .bridge_00015 import bridge_group, bridge_update_stats
 from .parallel_scene import ModelRequests, dispatch_models, greenlets
 from .parallel_train import SOURCE, optimizer_step, plain, eval_geometry
 
@@ -246,6 +247,8 @@ def run_batches(
         attempts = 0
         while True:
             attempts_started[iteration] += 1
+            if env.reset_distribution == "bridge":
+                attempts_started[iteration,bridge_group(seed)] += 1
             next_seeds[i] = cfg.seed + seq + n
             ep = p.collect(
                 env,
@@ -471,6 +474,15 @@ def run_batches(
                 total_reward=sum(t["reward"] for t in transitions),
                 success_terminal=slots[0].success_terminal, privileged_actor=privileged, online_pose_valid=None if privileged else valid_pose, online_pose_D_mm=err_sum / valid_pose if valid_pose else None,
             )
+            if slots[0].reset_distribution == "bridge":
+                groups = bridge_update_stats(segments, models[3])
+                for group, stats in groups.items():
+                    rr = [r for r in resets[reset_start:] if r["reset_source"] == group]
+                    ended = [r for r in ends if r["difficulty"] == group]
+                    stats.update(reset_started=attempts_started[iteration,group], resolved=len(rr),
+                                 handoffs=sum(r["status"]=="handoff" for r in rr), ended=len(ended),
+                                 ongoing=sum(pending[i][1].difficulty==group for i in ready))
+                summary["bridge_groups"] = groups
             if profile:
                 active = [slots[i] for i in ready]
                 for component in range(2):

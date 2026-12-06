@@ -26,6 +26,7 @@ from isaaclab.utils.math import (
     subtract_frame_transforms,
 )
 
+from .bridge_00015 import bridge_group, bridge_target
 from .fr3 import ARM, reset_robot, tcp_jacobian_w
 from .grasp_00015 import GRIP_Z, PAD_SIZE, demonstrate
 from .sdf_00015 import FixtureSDF
@@ -183,11 +184,13 @@ class AssemblyEnv:
                                 first_force_tick=None, force_returned=False, force_axial_mm=None,
                                 after_force_deepest_mm=None, after_force_net_mm=None,
                                 max_grip_mm=0., max_inhand_deg=0.)
-        self.easy_reset = self.reset_distribution == 'success_neighborhood'
+        self.easy_reset = self.reset_distribution in ('success_neighborhood', 'bridge')
         self.success_diagnostics = {}
         self.goal_reset = self.easy_reset or self.reset_distribution == 'near_goal' or (
             self.reset_distribution == 'mixed' and np.random.default_rng([seed, 32971]).random() < .8)
         self.reset_source = ('success_neighborhood' if self.easy_reset else 'near_goal') if self.goal_reset else 'original_near_hole'
+        if self.reset_distribution == "bridge":
+            self.reset_source = bridge_group(seed)
         self.reset_seed = seed
         self.reset_tick = self.ctx.current_time_step_index
         self.reset_clock = perf_counter()
@@ -297,14 +300,7 @@ class AssemblyEnv:
     def prepare_near_hole(self, rng):
         cfg = self.cfg
         if self.easy_reset:
-            target = self.reward.goal.copy()
-            h = rng.uniform(.00035, .00055)
-            phi = rng.uniform(-math.pi, math.pi)
-            xy = .00006 * math.sqrt(rng.random()) * np.array([math.cos(phi), math.sin(phi)])
-            axis = rng.normal(size=3)
-            rv = axis / np.linalg.norm(axis) * rng.uniform(0., math.radians(.06))
-            target[:3, 3] += np.r_[xy, h]
-            target[:3, :3] = Rotation.from_rotvec(rv).as_matrix() @ target[:3, :3]
+            target, h, xy, rv = bridge_target(rng, self.reward.goal, self.reset_source)
             self.near_sample = dict(sample_h_mm=1000*h, sample_xy_mm=(1000*xy).tolist(),
                                     sample_rotvec_rad=rv.tolist())
             if self.fixture_clearance(target) < -.00005:
@@ -503,8 +499,19 @@ class AssemblyEnv:
             )
         if self.easy_reset:
             h = pose[2, 3] - self.reward.goal[2, 3]
-            if not (.00030 <= h <= .00060 and np.linalg.norm(offset) <= .00008
-                    and np.linalg.norm(rot) <= math.radians(.10)
+            xy, angle = np.linalg.norm(offset), np.linalg.norm(rot)
+            if self.reset_distribution == "bridge":
+                if xy >= .00015:
+                    actual = "combined" if angle >= math.radians(.25) else "lateral"
+                else:
+                    actual = "rotation" if angle >= math.radians(.25) else "success_neighborhood"
+                snap.update(requested_group=self.reset_source, actual_group=actual)
+                if actual != self.reset_source:
+                    raise RimResetFailure(f"bridge category mismatch: wanted {self.reset_source}, measured {actual}")
+            bounds = (.00030 <= h <= .00060 and xy <= .00008 and angle <= math.radians(.10)
+                      if self.reset_source == "success_neighborhood" else
+                      .00030 <= h <= .00070 and xy <= .00029 and angle <= math.radians(.46))
+            if not (bounds
                     and snap["socket_resultant_N"] <= self.cfg.net_limit_N
                     and snap["socket_normal_load_N"] <= self.cfg.normal_limit_N
                     and self.fixture_clearance(pose) >= -.00005):

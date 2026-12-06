@@ -1812,3 +1812,38 @@ python scripts/run_00015.py "${args[@]}" --reset-distribution near_goal --joint-
 python scripts/run_00015.py "${args[@]}" "${ev[@]}" --checkpoint "$o/round_05.pt" --result-dir "$o/after"
 python scripts/oracle_00015.py terminal-results
 ```
+
+### 真值 pose 的中间纠偏课程（oracle-bridge-pgs-v1）
+
+本实验使用 success-terminal、PGS 32/16、COM→TCP Jacobian、原 OSC/负载补偿和 bounded-reference。Actor 及其可学习 log-std 与冻结的 Encoder、Decoder 均继承 `oracle-easy-pgs-v1/round_05.pt`，Critic 随机初始化，两套 Adam 从空状态开始。Actor 和 Critic 学习率分别为 3e-5 和 3e-4；行为采样、网络输入归一化和差分 SDF+SAPU 及两个首次事件均沿用前一基准。
+
+**真实状态上的 CAD 方向性。** 在旧 near_goal 的 align、before、after 各五条合法轨迹上，分别取包含两端的 11 个等间隔帧。按该帧的真实装配误差，仅改变一个方向：轴向和横向各取 ±0.020 mm，旋转沿整体误差轴在 F 系左乘 ±0.030°、固定 Plug 原点。某维误差小于该维扰动时跳过该项。两侧从同一归档的动作前 SAPU 得分分叉；末帧取最后一次结算的几何分。下表为 0.01 倍 SAPU 后得分，括号为 P10 / P50 / P90。此分析不生成物理 transition。
+
+| 方向 | 纠偏优于反向 | 朝目标的增量 | 背离目标的增量 | 纠偏减反向 |
+|---|---:|---|---|---|
+| 轴向 | 165/165 | 0.00080 / 0.00099 / 0.00309 | −0.00332 / −0.00100 / −0.00080 | 0.00160 / 0.00199 / 0.00671 |
+| 横向 | 146/146 | 0.00174 / 0.00299 / 0.00742 | −0.01993 / −0.00605 / −0.00185 | 0.00364 / 0.00977 / 0.02718 |
+| 旋转 | 89/135 | −0.00169 / 0.00041 / 0.00185 | −0.00211 / −0.00048 / 0.00162 | −0.00336 / 0.00083 / 0.00405 |
+
+反事实位姿的最深采样穿透 0.0456 mm，全部走低穿透分支。SAPU 权重使横向配对差的中位数从原始几何的 0.00543 变为 0.00977，三个方向的配对排序均未翻转。旋转方向 46/135 次反向更高；这些状态中的误差通常同时包含平移与旋转。相邻帧相关，统计按探针计数。
+
+**固定分布。** 每次 reset 用独立于抓持的随机流按 20/30/30/20% 抽取成功邻域、横向、旋转、联合四类。原成功邻域使用原采样及原交接界限。另三类的采样轴向剩余距离 0.35–0.65 mm；横向需纠偏时半径 0.19–0.23 mm，其余在 0.06 mm 圆盘内；旋转需纠偏时整体角 0.30–0.38°，其余 0–0.06°。横向方位和旋转轴对称。固定随机 CAD 预筛每类 128 个组合，其最小顶点净空依次为 0.411、0.243、0.324、0.146 mm。每个实际样本再做原 CAD 检查和物理稳定。新三类实际交接范围为轴向 0.30–0.70 mm、横向不超过 0.29 mm、旋转不超过 0.46°；用实际 XY 范数 0.15 mm 和测地角 0.25° 划分类别，拒绝实际类别与请求类别不符的 reset。保留双指接触与原保护条件，已捕获初态消耗 Capture。新分布无主动侧壁预压。
+
+验证 seed 在物理运行前按类别固定为成功邻域 36081、36086；横向 36082、36083；旋转 36085、36087；联合 36084、36090。选取规则为从 36081 起依序取各分组流的前两个编号，未查询其物理结果。侧壁迁移沿用 33081–33088。
+
+在项目根目录激活 pose2insert 后运行；固定方向对照为归一化 Z=−0.10。
+```bash
+o="$HOME/.cache/pose_while_inserting/joint-ppo/oracle-bridge-pgs-v1"
+args=(--headless --enable_cameras "--kit_args=--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official" --execution-mode bounded-reference --progress-reward --privileged-actor --success-terminal)
+ev=(--joint-ppo near-hole-parallel-evaluate --reset-distribution bridge --eval-seeds 36081 36086 36082 36083 36085 36087 36084 36090)
+python scripts/oracle_00015.py bridge-geometry
+python scripts/oracle_00015.py init-bridge
+for mode in align axial; do
+  python scripts/run_00015.py "${args[@]}" "${ev[@]}" --checkpoint "$o/round_00.pt" --oracle-control "$mode" --result-dir "$o/$mode"
+done
+python scripts/run_00015.py "${args[@]}" "${ev[@]}" --checkpoint "$o/round_00.pt" --result-dir "$o/before"
+python scripts/run_00015.py "${args[@]}" --joint-ppo near-hole-parallel-train --reset-distribution bridge --train-dir "$o" --resume --num-envs 64 --rollouts 5 --rollout-actions 4096 --online-batch 8 --fragment-batch 4
+python scripts/run_00015.py "${args[@]}" "${ev[@]}" --checkpoint "$o/round_05.pt" --result-dir "$o/after"
+python scripts/run_00015.py "${args[@]}" --joint-ppo near-hole-parallel-evaluate --reset-distribution near_goal --eval-seeds {33081..33088} --checkpoint "$o/round_05.pt" --result-dir "$o/transfer"
+python scripts/oracle_00015.py bridge-results
+```

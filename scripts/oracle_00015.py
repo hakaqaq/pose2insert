@@ -576,13 +576,79 @@ def compare_evaluations():
     csvout("physical.csv", summary)
 
 
-def terminal_results():
+def bridge_geometry():
+    """CAD-only symmetric score probes and clearance check for the proposed bridge envelope."""
+    from scipy.spatial.transform import Rotation
+    from pose_while_inserting.candidate_00015 import cad_triangles
+    from pose_while_inserting.blind_00015 import ProgressReward
+    from pose_while_inserting.ppo_env import Task
+    from pose_while_inserting.bridge_00015 import bridge_target, BRIDGE_GROUPS
+
+    out = ROOT / "oracle-bridge-pgs-v1"
+    out.mkdir(exist_ok=True)
+    plug = cad_triangles("plug")
+    reward = ProgressReward(plug, cad_triangles("socket"), "cuda:0", Task())
+    rng = np.random.default_rng(36000)
+    with (out / "cad_clearance.csv").open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["group","sample","clearance_mm"])
+        for group in BRIDGE_GROUPS:
+            for index in range(128):
+                target, _, _, _ = bridge_target(rng, reward.goal, group)
+                pts = plug[0] @ target[:3,:3].T + target[:3,3]
+                writer.writerow([group,index,1000*reward.fixture_nodes(pts).min()])
+    rows = []
+    for group in ("align", "before", "after"):
+        base = ROOT / "oracle-near-goal-pgs-v1" / group
+        for meta in csv.DictReader((base / "evaluation.csv").open()):
+            if meta["handoff"] != "True":
+                continue
+            with np.load(base / f"eval_{meta['seed']}.npz") as a:
+                poses = assembly(a["label_T_F_TCP"], a["label_pose"])
+                # At frame t the archive contains S_t in the next action's previous_score.
+                scores = np.r_[a["previous_score"], a["dense_reward_weighted"][-1]]
+                for t in np.unique(np.linspace(0, len(poses)-1, 11).round().astype(int)):
+                    pose = poses[t]
+                    pos = pose[:3,3] - reward.goal[:3,3]
+                    rv = Rotation.from_matrix(pose[:3,:3] @ reward.goal[:3,:3].T).as_rotvec()
+                    for axis, error, step in (("axial",pos[2:],.00002), ("xy",pos[:2],.00002),
+                                              ("rotation",rv,np.deg2rad(.03))):
+                        if np.linalg.norm(error) < step:
+                            continue
+                        direction = error / np.linalg.norm(error)
+                        record = dict(group=group,seed=meta["seed"],frame=t,axis=axis,initial_score=scores[t],
+                                      z_mm=1000*pos[2],xy_mm=1000*np.linalg.norm(pos[:2]),deg=np.rad2deg(np.linalg.norm(rv)))
+                        for sign,label in ((-1,"toward"),(1,"away")):
+                            target = pose.copy()
+                            delta = sign*step*direction
+                            if axis == "rotation":
+                                target[:3,:3] = Rotation.from_rotvec(delta).as_matrix() @ pose[:3,:3]
+                            elif axis == "xy":
+                                target[:2,3] += delta
+                            else:
+                                target[2,3] += delta[0]
+                            reward.prev_sapu_dense_reward = scores[t] / reward.dense_weight
+                            parts = reward.apply_sapu(reward.geometry(target))
+                            record.update({label+"_delta":reward.dense_weight*parts["dense_reward"]-scores[t],
+                                           label+"_raw":reward.dense_weight*parts["sdf_reward"],
+                                           label+"_pen_mm":1000*parts["penetration_m"],label+"_branch":parts["sapu_branch"]})
+                        rows.append(record)
+    with (out / "local_scores.csv").open("w",newline="") as stream:
+        writer = csv.DictWriter(stream,fieldnames=rows[0])
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def terminal_results(bridge=False):
     """Recount archived physical episodes without inferring events from sampled frames."""
     from scipy.spatial.transform import Rotation
-    out = ROOT / "oracle-near-goal-pgs-v1"
+    out = ROOT / ("oracle-bridge-pgs-v1" if bridge else "oracle-near-goal-pgs-v1")
     episodes = []
-    for tag, directory in [("old_continuing", ROOT / "oracle-easy-pgs-v1/after"),
-                           *((name, out / name) for name in ("easy_hold","align","zero","axial","retreat","before","after"))]:
+    tags = ("align","axial","before","after","transfer") if bridge else ("easy_hold","align","zero","axial","retreat","before","after")
+    directories = [(tag, out/tag) for tag in tags]
+    if not bridge:
+        directories.insert(0, ("old_continuing", ROOT / "oracle-easy-pgs-v1/after"))
+    for tag, directory in directories:
         source = directory / "evaluation.csv"
         if not source.exists():
             continue
@@ -591,6 +657,9 @@ def terminal_results():
                 seed = int(row["seed"])
                 entry = dict(group=tag, seed=seed, handoff=row["handoff"], reason=row["reason"],
                              reset_error=row["reset_error"], actions=int(row["steps"]))
+                if bridge:
+                    from pose_while_inserting.bridge_00015 import bridge_group
+                    entry["category"] = ("near_goal" if tag=="transfer" else bridge_group(seed)) if row["handoff"] != "True" else row["difficulty"]
                 episodes.append(entry)
                 if row["handoff"] != "True":
                     continue
@@ -629,14 +698,14 @@ def terminal_results():
         w.writerows(episodes)
 
 
-def initialize_easy(reference_policy=False, specialist=False):
+def initialize_easy(reference_policy=False, specialist=False, bridge=False):
     from dataclasses import asdict, replace
     import torch
     from pose_while_inserting import joint_ppo as p
 
     dest = ROOT / ("oracle-easy-pgs-v1" if reference_policy else "oracle-easy-v1")
     if specialist:
-        dest = ROOT / "oracle-near-goal-pgs-v1"
+        dest = ROOT / ("oracle-bridge-pgs-v1" if bridge else "oracle-near-goal-pgs-v1")
     dest.mkdir(exist_ok=True)
     initial, latest = dest / "round_00.pt", dest / "joint.pt"
     if initial.exists() or latest.exists():
@@ -666,7 +735,7 @@ def initialize_easy(reference_policy=False, specialist=False):
         torch.nn.init.zeros_(actor.head[-1].bias)
     joint, value = p.optimizers((enc, dec, actor, critic), cfg)
     ckpt = dict(source=str(source), experiment=dest.name, round=0, added_round=0, cumulative_actions=0,
-                success_terminal=specialist, reset_distribution="near_goal" if specialist else "success_neighborhood", execution_mode="bounded-reference" if reference_policy else "nominal",
+                success_terminal=specialist, reset_distribution="bridge" if bridge else "near_goal" if specialist else "success_neighborhood", execution_mode="bounded-reference" if reference_policy else "nominal",
                 controller_profile=p.reference_profile() if reference_policy else None, log_force_only=False,
                 privileged_actor=True, num_envs=64, target_kl=.01, config=asdict(cfg),
                 reward_config=src["reward_config"], next_seeds={},
@@ -686,10 +755,10 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("reward", "update", "compare", "init-easy", "init-easy-pgs", "init-near-goal-pgs", "terminal-results"))
+    parser.add_argument("stage", choices=("bridge-geometry", "init-bridge", "bridge-results", "reward", "update", "compare", "init-easy", "init-easy-pgs", "init-near-goal-pgs", "terminal-results"))
     args = parser.parse_args()
-    if args.stage == "terminal-results":
-        terminal_results()
+    if args.stage in ("terminal-results","bridge-results"):
+        terminal_results(args.stage == "bridge-results")
         raise SystemExit
     if args.stage == "compare":
         compare_evaluations()
@@ -700,8 +769,10 @@ if __name__ == "__main__":
     app = AppLauncher(headless=True, kit_args=f"--/persistent/isaac/asset_root/cloud={assets}").app
     try:
         OUT.mkdir(exist_ok=True)
-        if args.stage in ("init-easy", "init-easy-pgs", "init-near-goal-pgs"):
-            initialize_easy(args.stage != "init-easy", args.stage == "init-near-goal-pgs")
+        if args.stage == "bridge-geometry":
+            bridge_geometry()
+        elif args.stage in ("init-bridge", "init-easy", "init-easy-pgs", "init-near-goal-pgs"):
+            initialize_easy(args.stage != "init-easy", args.stage in ("init-bridge","init-near-goal-pgs"), args.stage == "init-bridge")
         elif args.stage == "reward":
             reward_check()
         else:
