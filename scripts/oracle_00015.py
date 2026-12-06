@@ -576,17 +576,17 @@ def compare_evaluations():
     csvout("physical.csv", summary)
 
 
-def initialize_easy():
+def initialize_easy(reference_policy=False):
     from dataclasses import asdict, replace
     import torch
     from pose_while_inserting import joint_ppo as p
 
-    dest = ROOT / "oracle-easy-v1"
+    dest = ROOT / ("oracle-easy-pgs-v1" if reference_policy else "oracle-easy-v1")
     dest.mkdir(exist_ok=True)
     initial, latest = dest / "round_00.pt", dest / "joint.pt"
     if initial.exists() or latest.exists():
         raise FileExistsError(f"Initial checkpoint already exists in {dest}")
-    source = ROOT / "nominal-progress-v1/round_05.pt"
+    source = ROOT / ("oracle-easy-v1/round_00.pt" if reference_policy else "nominal-progress-v1/round_05.pt")
     cfg = p.easy_config(replace(p.Config(), seed=80001, rounds=5, batch=4096))
     torch.manual_seed(cfg.seed)
     dev = "cuda:0"
@@ -595,12 +595,19 @@ def initialize_easy():
     for key, module in (("encoder", enc), ("decoder", dec)):
         module.load_state_dict(src[key])
         module.requires_grad_(False).eval()
-    actor, critic = p.Actor(cfg).to(dev), p.Critic(cfg).to(dev)
-    torch.nn.init.orthogonal_(actor.head[-1].weight, gain=.01)
-    torch.nn.init.zeros_(actor.head[-1].bias)
+    actor, critic = p.Actor(cfg, reference_policy).to(dev), p.Critic(cfg, reference_policy).to(dev)
+    if reference_policy:
+        for key, module, first in (("actor", actor, "head.0.weight"), ("critic", critic, "state.0.weight")):
+            weights = dict(src[key])
+            weights[first] = torch.nn.functional.pad(weights[first], (0, 6))
+            module.load_state_dict(weights)
+    else:
+        torch.nn.init.orthogonal_(actor.head[-1].weight, gain=.01)
+        torch.nn.init.zeros_(actor.head[-1].bias)
     joint, value = p.optimizers((enc, dec, actor, critic), cfg)
     ckpt = dict(source=str(source), experiment=dest.name, round=0, added_round=0, cumulative_actions=0,
-                reset_distribution="success_neighborhood", execution_mode="nominal", log_force_only=False,
+                reset_distribution="success_neighborhood", execution_mode="bounded-reference" if reference_policy else "nominal",
+                controller_profile=p.reference_profile() if reference_policy else None, log_force_only=False,
                 privileged_actor=True, num_envs=64, target_kl=.01, config=asdict(cfg),
                 reward_config=src["reward_config"], next_seeds={},
                 action_rng=[torch.Generator(device=dev).manual_seed(cfg.seed+i).get_state() for i in range(64)],
@@ -619,7 +626,7 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("reward", "update", "compare", "init-easy"))
+    parser.add_argument("stage", choices=("reward", "update", "compare", "init-easy", "init-easy-pgs"))
     args = parser.parse_args()
     if args.stage == "compare":
         compare_evaluations()
@@ -630,8 +637,8 @@ if __name__ == "__main__":
     app = AppLauncher(headless=True, kit_args=f"--/persistent/isaac/asset_root/cloud={assets}").app
     try:
         OUT.mkdir(exist_ok=True)
-        if args.stage == "init-easy":
-            initialize_easy()
+        if args.stage in ("init-easy", "init-easy-pgs"):
+            initialize_easy(args.stage == "init-easy-pgs")
         elif args.stage == "reward":
             reward_check()
         else:

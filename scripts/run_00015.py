@@ -58,8 +58,10 @@ def main():
                         help='Run FR3 unloaded checks; --steps is the length of each of five phases.')
     AppLauncher.add_app_launcher_args(parser)
     args = parser.parse_args()
-    if args.execution_mode == 'bounded-reference' and not args.reference_memory_check:
-        parser.error('bounded-reference is an execution diagnostic candidate')
+    reference_policy = (args.execution_mode == 'bounded-reference' and args.privileged_actor
+                        and args.reset_distribution == 'success_neighborhood')
+    if args.execution_mode == 'bounded-reference' and not (args.reference_memory_check or reference_policy):
+        parser.error('Use bounded-reference with the reference probe or privileged success neighborhood')
     if args.reference_memory_check and not (
         args.joint_ppo == 'payload-motion-check' and args.unified_com and args.solver_probe == 'pgs-32-16'
         and args.payload_probe in ('pos-z', 'neg-z', 'zero', 'rim') and args.execution_mode != 'leaky'
@@ -108,7 +110,7 @@ def main():
         parser.error('--oracle-batch requires one 4096-action privileged fork with 64 slots')
     if args.privileged_actor:
         train = args.joint_ppo == 'near-hole-parallel-train' and args.train_dir and (args.fork_from or args.resume) and args.reset_distribution in ('mixed', 'success_neighborhood')
-        if not (train or evaluation) or not args.progress_reward or args.execution_mode != 'nominal' or args.log_force_only or args.pose_ablation or args.pose_reference or args.execution_trace or args.execution_comparison:
+        if not (train or evaluation) or not args.progress_reward or (args.execution_mode != 'nominal' and not reference_policy) or args.log_force_only or args.pose_ablation or args.pose_reference or args.execution_trace or args.execution_comparison:
             parser.error('--privileged-actor requires a mixed training fork/resume or explicit Nominal progress evaluation')
         if evaluation:
             evaluation = (*evaluation[:4], 'privileged_actor')

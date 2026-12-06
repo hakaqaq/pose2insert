@@ -141,6 +141,8 @@ def run_clones(app, sim, scene, robot, socket, plug, faces, mode, rollout_budget
                 near_hole=True,
                 reset_distribution=reset_distribution, log_force_only=log_force_only, progress_reward=progress_reward, execution_mode=execution_mode,
             )
+            if execution_mode == "bounded-reference":
+                env.enable_reference_policy()
             root = scene.env_prim_paths[i] + "/"
             paths = (
                 arm.root_physx_view.prim_paths[0],

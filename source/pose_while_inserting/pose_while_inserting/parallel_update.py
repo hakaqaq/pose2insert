@@ -142,7 +142,7 @@ def critic_backward(group, critic, policy_models, audit, timing):
         dev = group[0][0].d["low"].device
         inputs = [
             torch.cat([p.as_tensor(e.d[k][s:t], dev) for e, s, t in group])
-            for k in ("low", "arm_dq", "label_pose", "label_sdf_m")
+            for k in ("low", *p.critic_fields(group[0][0].d))
         ]
         targets = p.as_tensor([r["ret"] for e, s, t in group for r in e.transitions[s:t]], dev)
         loss = (critic(*inputs) - targets).square().mean()

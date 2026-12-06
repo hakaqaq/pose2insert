@@ -197,7 +197,8 @@ def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, tou
         if sim_cfg.physx.solver_type != 1 or payload_probe not in ('pos-z', 'neg-z'):
             raise ValueError("Per-iteration forces comparison requires TGS and a signed Z probe")
         sim_cfg.physx.enable_external_forces_every_iteration = True
-    if solver_probe == "pgs-32-16":
+    reference_policy = execution_mode == "bounded-reference" and not reference_memory_check
+    if solver_probe == "pgs-32-16" or reference_policy:
         sim_cfg.physx.solver_type = 0
     sim_ctx = sim.SimulationContext(sim_cfg)
     nenv = num_envs or {"fast-reset-bench": 4, "infra-double": 2, "infra-four": 4, "near-hole-parallel-train": 4}.get(joint_ppo, 1)
@@ -258,7 +259,9 @@ def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, tou
                             reset_distribution=reset_distribution, log_force_only=log_force_only, execution_mode=execution_mode, progress_reward=progress_reward, hybrid=joint_ppo.startswith('hybrid-'), scaled_hybrid=scaled_hybrid, near_hole=near_hole,
                             stabilized=joint_ppo not in ('check', 'slip-check'),
                             entry_reset=joint_ppo in ('train', 'evaluate', 'continue', 'continue-eval', 'reset-check', 'reward-check', 'hybrid-check', 'hybrid-train', 'hybrid-continue', 'hybrid-evaluate', 'hybrid-parallel-evaluate', 'hybrid-progress-check'))
-            env.unified_com = unified_com
+            env.unified_com = unified_com or reference_policy
+            if reference_policy:
+                env.enable_reference_policy()
             try:
                 if zero_hold or payload_probe:
                     from .execution_check import hold_or_motion_probe

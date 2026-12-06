@@ -72,6 +72,13 @@ class Task:
     evaluation_seeds: tuple = (65201, 65202, 65203, 65204)
 
 
+def reference_profile():
+    return dict(input_version="controller-carry-v1", execution_mode="bounded-reference",
+                solver="PGS", arm_iterations=[32, 16], jacobian="hand_com_to_tcp",
+                payload="sim_mass_live_world_com_after_handoff",
+                carry_m=Task.carry_m, carry_rad=Task.carry_rad)
+
+
 def vec(pq):
     return torch.cat(pq, dim=1)[0].detach().cpu().numpy().copy()
 
@@ -92,6 +99,7 @@ class AssemblyEnv:
         self.zero_hold_factor = None
         self.progress_reward = progress_reward
         self.fast_reset = False
+        self.reference_policy = False
         self.unified_com = False
         self.trace = None
         self.combine_contact_reads = True
@@ -152,6 +160,16 @@ class AssemblyEnv:
     def run(self, episode, ctx, robot, socket, plug, obs, tcp_pose, relative, drive, sample, contacts):
         # Handoff from the existing placement, closure and verified hold prelude.
         self.tcp, self.relative, self.sample, self.contacts = tcp_pose, relative, sample, contacts
+
+    def enable_reference_policy(self):
+        from pxr import PhysxSchema
+        api = PhysxSchema.PhysxArticulationAPI(self.ctx.stage.GetPrimAtPath(self.robot.cfg.prim_path))
+        iterations = [api.GetSolverPositionIterationCountAttr().Get(),
+                      api.GetSolverVelocityIterationCountAttr().Get()]
+        if (self.ctx.get_physics_context().get_solver_type() != "PGS" or iterations != [32, 16]
+                or self.execution_mode != "bounded-reference"):
+            raise ValueError(f"Unexpected bounded-reference execution settings for {self.robot.cfg.prim_path}")
+        self.reference_policy = self.unified_com = True
 
     def close(self):
         # The grasp callbacks capture this environment and live PhysX views.
@@ -259,6 +277,9 @@ class AssemblyEnv:
         if self.entry_reset:
             self.boundary['execution_mode'] = self.execution_mode
         self.start_physics_step = self.ctx.current_time_step_index
+        if self.reference_policy:
+            mass = self.plug.root_physx_view.get_masses().item()
+            self.support_force_W = -mass * self.desired[0].new_tensor([self.ctx.cfg.gravity])
         self.in_prelude = False
         if self.fast_reset:
             self.boundary["physical_reset_s"] = perf_counter()-self.reset_clock
@@ -576,6 +597,7 @@ class AssemblyEnv:
         pose = self.relative()
         F, P = _matrix(*tcp), _matrix(*pose)
         return dict(
+            **({"reference_error": self.reference_observation(*tcp)} if self.reference_policy else {}),
             sense_ms=sense,
             rgb=im["rgb"],
             valid=im["valid"],
@@ -639,7 +661,7 @@ class AssemblyEnv:
             implicit_mass = mass + J.mT @ ((dt * b + dt**2 * k)[:, None] * J)
             rhs = (tau - gravity).unsqueeze(-1) - dt * J.mT @ (k * velocity).unsqueeze(-1)
             tau = gravity + (mass @ torch.linalg.solve(implicit_mass, rhs)).squeeze(-1)
-        if self.zero_hold_factor == 'payload':
+        if self.zero_hold_factor == 'payload' or (self.reference_policy and not self.in_prelude):
             # Independent rigid-body load applied at its measured COM, expressed at TCP in B.
             force_B = (R @ self.support_force_W[:, :, None]).squeeze(-1)
             lever_B = (R @ (self.plug.data.root_com_pos_w - p)[:, :, None]).squeeze(-1)
@@ -672,11 +694,19 @@ class AssemblyEnv:
                     row.update({f"{key}_{side}": value for key, value in state.items()})
 
 
-    def carried_reference(self, p, q):
+    def carried_error(self, p, q):
         def clip_norm(v, limit):
             return v * (limit / v.norm(dim=-1, keepdim=True).clamp_min(1e-12)).clamp(max=1.)
         dp = clip_norm(self.desired[0] - p, self.cfg.carry_m)
         dr = clip_norm(quat_box_minus(self.desired[1], q), self.cfg.carry_rad)
+        return dp, dr
+
+    def reference_observation(self, p, q):
+        dp, dr = self.carried_error(p, q)
+        return vec((dp / self.cfg.carry_m, dr / self.cfg.carry_rad))
+
+    def carried_reference(self, p, q):
+        dp, dr = self.carried_error(p, q)
         return p + dp, quat_box_plus(q, dr)
 
     def target_base(self):
@@ -803,6 +833,7 @@ class AssemblyEnv:
                     if self.easy_reset:
                         self.success_diagnostics = dict(first_success_axial_mm=ax*1000,
                             first_success_xy_mm=lat*1000, first_success_deg=math.degrees(ang),
+                            first_success_net_N=net, first_success_normal_N=loads[0],
                             post_success_ticks=0, post_success_aligned_ticks=0)
                 elif self.easy_reset and self.first_precise_step is not None:
                     self.success_diagnostics['post_success_ticks'] += 1

@@ -1658,3 +1658,22 @@ python scripts/run_00015.py --joint-ppo near-hole-parallel-evaluate --progress-r
 ```
 
 验收数据在 `reward-check.json`。正式入口读取该实验的验收结果。固定种子验证保留旧第 7、27 轮轨迹，并用新公式统一重算折扣回报；最小轴向残差的横向、姿态和时刻单列。训练状态和历史实验分别保存。
+
+### PGS 有界参考的成功邻域真值策略（oracle-easy-pgs-v1）
+
+训练和确定性评估共用 PGS、FR3 32/16 及抓取 IK、快速 reset IK、OSC 的 Hand COM→TCP Jacobian。各槽在实际交接时把期望 TCP 初始化为实测 TCP，之后每个策略周期在 Fixture 系从实测位姿加上有界历史误差和本步动作。历史误差按向量范数分别限于 0.10 mm 和 0.10°，旋转先补历史误差再左乘当前动作。每个目标保持至多五个物理步。仿真 Plug 质量和实时世界系质心提供的重力及力矩补偿从策略交接开始生效。
+
+独立字段 `reference_error` 保存动作前两组三维限幅误差除以各自上限的结果。Actor 把六维量接在原 169 维输入后，Critic 把它接在原 35 维状态分支后。两者从同帧归档值进行概率重放、value 更新和边界 bootstrap。跨 rollout 的现场保留每槽独立的期望位姿。低维感知输入仍为 21 维。冻结 Encoder 提供真实触觉历史特征，策略的手内位姿取自同刻仿真真值。
+
+初始权重继承 `oracle-easy-v1/round_00.pt` 的四个网络，仅 Actor/Critic 两个扩宽的首层各追加六列零权重。两套 Adam 从空状态开始。checkpoint 的 `controller_profile` 记录策略输入和执行语义；历史版本沿用各自的网络维度。标定、感知和负载参数来源均需在实物部署时另行验证。
+
+在项目根目录激活 `pose2insert` 后执行：
+
+```bash
+o="$HOME/.cache/pose_while_inserting/joint-ppo/oracle-easy-pgs-v1"
+args=(--headless --enable_cameras "--kit_args=--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official" --execution-mode bounded-reference --progress-reward --privileged-actor --reset-distribution success_neighborhood)
+python scripts/oracle_00015.py init-easy-pgs
+python scripts/run_00015.py "${args[@]}" --joint-ppo near-hole-parallel-evaluate --checkpoint "$o/round_00.pt" --eval-seeds {35081..35088} --result-dir "$o/before"
+python scripts/run_00015.py "${args[@]}" --joint-ppo near-hole-parallel-train --train-dir "$o" --resume --num-envs 64 --rollouts 5 --rollout-actions 4096 --online-batch 8 --fragment-batch 4
+python scripts/run_00015.py "${args[@]}" --joint-ppo near-hole-parallel-evaluate --checkpoint "$o/round_05.pt" --eval-seeds {35081..35088} --result-dir "$o/after"
+```

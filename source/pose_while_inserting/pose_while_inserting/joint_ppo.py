@@ -19,7 +19,7 @@ from .candidate_00015 import CandidateRenderer
 from .contact_masks import RGBSupport
 from .first_frame_training import as_tensor, terms
 from .inhand_library import pose_errors, retrieve_top8
-from .ppo_env import CACHE as JOINT_CACHE, RimResetFailure
+from .ppo_env import CACHE as JOINT_CACHE, RimResetFailure, reference_profile
 from .reward_00015 import REWARD_FIELDS
 from .sdf_00015 import FixtureSDF
 from .sequence_capture import DIRECTORY
@@ -83,10 +83,10 @@ def norm_pose(p, scale):
 
 
 class Actor(nn.Module):
-    def __init__(self, c):
+    def __init__(self, c, reference_policy=False):
         super().__init__()
         self.cfg = c
-        self.head = mlp([169, 256, 256, 128, 6])
+        self.head = mlp([169 + (6 if reference_policy else 0), 256, 256, 128, 6])
         self.log_std = nn.Parameter(torch.full((6,), c.initial_log_std))
 
     def geometry_input(self, low, pose):
@@ -109,9 +109,10 @@ class Actor(nn.Module):
         )
         return u, goal
 
-    def forward(self, z, low, pose):
+    def forward(self, z, low, pose, reference_error=None):
         u, _ = self.geometry_input(low, pose)
-        return self.head(torch.cat((z, u), 1))
+        inputs = (z, u) if reference_error is None else (z, u, reference_error)
+        return self.head(torch.cat(inputs, 1))
 
     def dist(self, mean):
         return torch.distributions.Normal(mean, self.log_std.clamp(-5.0, 1.0).exp())
@@ -122,14 +123,14 @@ class Actor(nn.Module):
 
 
 class Critic(nn.Module):
-    def __init__(self, c):
+    def __init__(self, c, reference_policy=False):
         super().__init__()
         self.cfg = c
-        self.state = mlp([35, 256, 128], True)
+        self.state = mlp([35 + (6 if reference_policy else 0), 256, 128], True)
         self.geom = mlp([64, 128, 128], True)
         self.value = mlp([256, 256, 128, 1])
 
-    def forward(self, low, dq, gt, sdf):
+    def forward(self, low, dq, gt, sdf, reference_error=None):
         b = torch.cat(
             (
                 low[:, :7] / math.pi,
@@ -141,6 +142,8 @@ class Critic(nn.Module):
             ),
             dim=1,
         )
+        if reference_error is not None:
+            b = torch.cat((b, reference_error), dim=1)
         return self.value(
             torch.cat((self.state(b), self.geom(FixtureSDF.critic_input(sdf))), dim=1)
         ).flatten()
@@ -245,11 +248,16 @@ class Episode:
         np.savez_compressed(CACHE / f"{tag}_{self.seed}.npz", **fields, **saved_row)
 
 
+def critic_fields(d):
+    keys = ("arm_dq", "label_pose", "label_sdf_m")
+    return (*keys, "reference_error") if "reference_error" in d else keys
+
+
 def value_at(critic, d, t):
     dev = d["low"].device
     return critic(
         d["low"][t : t + 1],
-        *(as_tensor(d[k][t : t + 1], dev) for k in ("arm_dq", "label_pose", "label_sdf_m")),
+        *(as_tensor(d[k][t : t + 1], dev) for k in critic_fields(d)),
     )
 
 
@@ -384,7 +392,8 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
                 # A deterministic servo has no Gaussian action or behavior likelihood.
                 return torch.full_like(control_pose[:, :6], float("nan")), command, float("nan"), {}
             with region("actor"):
-                mean = actor(detail["memory"][:, -1], low, control_pose)
+                extra = (as_tensor(d["reference_error"][t:t+1], device),) if "reference_error" in d else ()
+                mean = actor(detail["memory"][:, -1], low, control_pose, *extra)
             if deterministic:
                 pre = mean
             elif hasattr(env, "action_rng"):
@@ -527,7 +536,8 @@ def gae(episodes, c):
             r["adv"] = (r["adv"] - mean) / max(std, 1e-8)
     if hybrid:
         return dict(event_adv_rms=float(np.sqrt(np.mean(np.square(differences)))),
-                    event_adv_max_abs=float(np.max(np.abs(differences))), raw_adv_std=float(std))
+                    event_adv_max_abs=float(np.max(np.abs(differences))), raw_adv_mean=float(mean), raw_adv_std=float(std),
+                    raw_adv_p05_p50_p95=np.percentile(raw, [5, 50, 95]).tolist())
     return {}
 
 
@@ -536,7 +546,8 @@ def module_vector(module):
 
 
 def ppo_loss(actor, z, low, pose, pre, transition, clip, distribution_stats=None):
-    mean = actor(z, low, pose)
+    extra = (transition["reference_error"],) if "reference_error" in transition else ()
+    mean = actor(z, low, pose, *extra)
     old, adv = transition["logp"], transition["adv"]
     ratio = (actor.logprob(mean, pre) - old).exp()
     if distribution_stats is not None:
@@ -564,7 +575,7 @@ def value_fit(critic, episodes):
         targets.extend(r["ret"] for r in rows)
         n = len(rows)
         dev = d["low"].device
-        values = critic(d["low"][start:start+n], *(as_tensor(d[k][start:start+n], dev) for k in ("arm_dq", "label_pose", "label_sdf_m")))
+        values = critic(d["low"][start:start+n], *(as_tensor(d[k][start:start+n], dev) for k in critic_fields(d)))
         new_values.extend(values.cpu().tolist())
     target = np.asarray(targets, dtype=np.float64)
     target_var = target.var()
@@ -647,6 +658,8 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
                 transitions = [e.transitions[t] for e,t in records]
                 batch = {k: as_tensor(np.stack([r[k] for r in transitions]), z.device)
                          for k in ('pre','adv','logp','old_mean','old_log_std')}
+                if "reference_error" in records[0][0].d:
+                    batch["reference_error"] = as_tensor(np.stack([e.d["reference_error"][t] for e,t in records]), z.device)
                 loss, ratio = ppo_loss(actor, z, low, pose, batch['pre'], batch, c.clip, stats)
                 loss.backward()
                 objective = loss.detach().item()
@@ -717,7 +730,7 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
                     dev = d["low"].device
                     v = critic(
                         d["low"][ids],
-                        *(as_tensor(d[k][ids], dev) for k in ("arm_dq", "label_pose", "label_sdf_m")),
+                        *(as_tensor(d[k][ids], dev) for k in critic_fields(d)),
                     )
                     target = as_tensor([r["ret"] for r in e.transitions[ids]], dev)
                     ((v - target).square().sum() / size).backward()
@@ -813,7 +826,7 @@ def episode_stats(e, round_id):
         difficulty=e.difficulty,
         execution_mode=e.execution_mode,
         **getattr(e, "force_stats", {}),
-        **{k: v for k, v in e.final_info.items() if k.startswith(('first_success_axial', 'first_success_xy', 'first_success_deg', 'post_success_'))},
+        **{k: v for k, v in e.final_info.items() if k.startswith(('first_success_axial', 'first_success_xy', 'first_success_deg', 'first_success_net', 'first_success_normal', 'post_success_'))},
         start_D_mm=e.start_distance * 1000,
         end_D_mm=e.end_distance * 1000,
         wall_s=e.wall_s,
@@ -1047,7 +1060,7 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
     rng = np.random.default_rng(c.seed)
     dev = env.robot.device
     pc, enc, dec = load_model(DIRECTORY, "stability_temporal_best.pt", dev)
-    actor, critic = Actor(c).to(dev), Critic(c).to(dev)
+    actor, critic = Actor(c, env.reference_policy).to(dev), Critic(c, env.reference_policy).to(dev)
     models = (enc, dec, actor, critic)
     renderer = CandidateRenderer(dev)
     with np.load(Path(__file__).with_name("data") / "inhand_00015.npz") as f:
@@ -1165,6 +1178,8 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
         return
     weights = torch.load(checkpoint if evaluation else CACHE / "joint.pt", map_location=dev, weights_only=True)
     if evaluation:
+        if weights.get("controller_profile") != (reference_profile() if env.reference_policy else None):
+            raise ValueError("Evaluation controller/input profile differs from checkpoint")
         if weights.get('privileged_actor', False) and pose_ablation != 'privileged_actor':
             raise ValueError('Privileged policy evaluation requires --privileged-actor')
         if weights.get("log_force_only", False) != env.log_force_only:

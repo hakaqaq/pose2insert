@@ -65,6 +65,9 @@ def run_batches(
         map_location=dev,
         weights_only=True,
     )
+    profile = p.reference_profile() if slots[0].reference_policy else None
+    if saved.get("controller_profile") != profile:
+        raise ValueError("Training controller/input profile differs from checkpoint")
     completed = saved["added_round"] if resume_saved else 0
     old_actions = saved.get("cumulative_actions", 0) if resume_saved else 0
     if resume_saved:
@@ -217,6 +220,10 @@ def run_batches(
             nonlocal carried
             if t == 0:
                 record(i, ep, "handoff")
+            if env.reference_policy:
+                desired = tuple(x.clone() for x in env.desired)
+                if not t:
+                    np.testing.assert_allclose(ep.d["reference_error"][0], 0., atol=2e-4)
             old = version
             gr.getcurrent().parent.switch(("boundary", ep))
             if old != version and t:
@@ -225,6 +232,9 @@ def run_batches(
                 np.testing.assert_array_equal(
                     ep.d["previous_action"][t], ep.transitions[t - 1]["action"]
                 )
+                if env.reference_policy:
+                    assert all(torch.equal(a, b) for a, b in zip(desired, env.desired))
+                    np.testing.assert_array_equal(ep.d["reference_error"][t], env.reference_observation(*env.measured()))
                 carried += 1
             return old != version
 
@@ -456,6 +466,15 @@ def run_batches(
                 total_reward=sum(t["reward"] for t in transitions),
                 privileged_actor=privileged, online_pose_valid=None if privileged else valid_pose, online_pose_D_mm=err_sum / valid_pose if valid_pose else None,
             )
+            if profile:
+                active = [slots[i] for i in ready]
+                for component in range(2):
+                    assert len({env.desired[component].data_ptr() for env in active}) == len(active)
+                ref = np.concatenate([e.d["reference_error"][e.update_start:len(e.transitions)] for e in segments])
+                norms = np.linalg.norm(ref.reshape(-1, 2, 3), axis=2)
+                summary.update(reference_mean=ref.mean(0).tolist(), reference_std=ref.std(0).tolist(),
+                               reference_p05_p50_p95=np.percentile(ref, [5, 50, 95], axis=0).tolist(),
+                               reference_at_cap=(norms >= 1.-1e-6).mean(0).tolist())
             if easy:
                 summary["behavior_mean"] = np.mean([t["old_mean"] for t in transitions], axis=0).tolist()
                 summary["behavior_std"] = np.exp(transitions[0]["old_log_std"]).tolist()
@@ -518,7 +537,7 @@ def run_batches(
                 torch.save(
                     dict(
                         log_force_only=slots[0].log_force_only, source=source, execution_mode=slots[0].execution_mode,
-                        privileged_actor=privileged, reset_distribution=slots[0].reset_distribution, target_kl=target_kl,
+                        controller_profile=profile, privileged_actor=privileged, reset_distribution=slots[0].reset_distribution, target_kl=target_kl,
                         reward_config=dict(version=slots[0].reward.experiment, dense_weight=slots[0].reward.dense_weight,
                                            capture=1., success=1., progress_difference=progress),
                         experiment=p.CACHE.name,
