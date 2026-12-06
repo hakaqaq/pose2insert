@@ -301,6 +301,31 @@ python scripts/run_00015.py "${args[@]}" --joint-ppo near-hole-parallel-evaluate
 
 在上面的零动作命令末尾分别添加 `--zero-hold-factor payload`、`--zero-hold-factor velocity-fd`、`--zero-hold-factor fixed-target` 即可复现。分支轨迹在原目录 `35082-<factor>.npz`，原轨迹 `35082.npz` 保留。
 
+**负载补偿的短程动作检查。** 保留 Nominal 每周期从实测 TCP 更新一次目标，沿用原 OSC 增益、保护和动作尺度。seed 35082 的全零轨迹中，Plug 沿 Fixture Y 移动 −0.11257 mm。由 TCP 平移、初始手内力臂随 TCP 转动、手内点相对 TCP 运动三项精确分解，分别为 −0.08300、−0.03015、+0.00058 mm。TCP 至 Plug 原点约 56.4 mm。固定交接参考仍只用作零动作对照。
+
+同一成功邻域 seed 独立 reset 四次，初态在记录精度内一致。各沿单轴执行 8 周期归一化 ±0.10（当期目标偏置 ±0.08 mm），再执行 56 周期全零。下表均为实测 Fixture 系位移，单位 mm。全程 Plug–Socket 合力为零，双侧步末夹持载荷均超过 2.56 N。
+
+| 指令 | 8 周期 TCP 指令轴位移 | Plug 指令轴位移 | 减同窗全零的 Plug 指令轴位移 | 后续 56 周期 Plug ΔY / ΔZ |
+|---|---:|---:|---:|---:|
+| +Z | −0.03452 | −0.02205 | −0.02615 | −0.09218 / −0.02216 |
+| −Z | +0.04296 | +0.03884 | +0.03474 | −0.10125 / +0.01453 |
+| +X | +0.15908 | +0.19021 | +0.18579 | −0.09299 / −0.17477 |
+| −X | −0.17709 | −0.19914 | −0.20356 | −0.09801 / +0.12021 |
+
+±Z 的目标坐标换算误差小于 0.1 µm。两段的 TCP 轴向速度按控制器 `J qdot` 积分为 +0.157 / −0.249 mm，与上表几何位移方向相反。该差异尚未定位到具体控制器或读回实现。
+
+孔沿 seed 51010 交接时 Plug–Socket 法向载荷和为 0.321 N，第一个零动作末降到零。用既有下探/退离速率 −1 / +3 mm/s 生成 Nominal 增量，先退出 0.1033 mm，再下探 222 个动作实际仅前进 0.0071 mm，到 240 动作预算未再次触及孔沿。另一次较大指令的探索记录单独存为 `51010-rim-larger-command.npz`：再接触时合力峰值 3.978 N，反向第一周期法向载荷和为零，四周期退出 0.1244 mm。原小指令未完成完整轻触循环。补偿尚未通过执行基线验收，本轮未训练 PPO。此处质量、世界系质心和 TCP 力臂来自仿真，部署需独立提供质量、CAD 或标定质心及当前手内变换。
+
+在 pose2insert 环境中从项目根目录运行，结果位于 `~/.cache/pose_while_inserting/joint-ppo/oracle-easy-v1/payload-motion/`：
+
+```bash
+for probe in pos-z neg-z pos-x neg-x rim; do
+  python scripts/run_00015.py --headless --enable_cameras \
+    "--kit_args=--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official" \
+    --execution-mode nominal --joint-ppo payload-motion-check --payload-probe "$probe" || break
+done
+```
+
 ## 当前机器与版本
 
 部署机器：`rlc123@192.168.0.106`（SSH 别名 `rlc123`）。以下命令在该机器执行。

@@ -176,11 +176,18 @@ def confirm_capture(checkpoint, directory):
 
 
 @torch.no_grad()
-def zero_action_hold(env, factor="baseline"):
-    """Seed 35082, ordinary success-neighborhood handoff, 64 zero Nominal commands."""
+def hold_or_motion_probe(env, factor, motion):
+    """Independent physical trials; only the rim test starts from the validated loaded rim."""
     from .ppo_env import CACHE
 
-    seed = 35082
+    from .sequence_capture import STRIDE, ACTION_M
+
+    rim = motion == 'rim'
+    # Same physical command magnitudes and trigger as AssemblyEnv.check().
+    dt_action = STRIDE * env.ctx.get_physics_dt()
+    approach = -.001 * dt_action / ACTION_M
+    retreat = .003 * dt_action / ACTION_M
+    seed = 51010 if rim else 35082
     if factor == 'velocity-fd':
         env.effort_trace = []  # Retrieve the physical sample immediately preceding handoff.
     env.reset(seed)
@@ -197,23 +204,61 @@ def zero_action_hold(env, factor="baseline"):
     start = env.contact_snapshot()
     initial_tcp = vec(env.measured())
     env.effort_trace = []
-    actions, forces, reasons = [], [], []
-    for _ in range(64):
+    actions, forces, reasons, phases, end_loads = [], [], [], [], []
+    phase = 'rim_hold'
+    phase_steps = 0
+    trigger = {}
+    trigger_z = None
+    for i in range(240 if rim else 64):
         action = np.zeros(6, dtype=np.float32)
+        if rim:
+            action[2] = {'rim_hold': 0., 'clear': retreat, 'approach': approach,
+                         'withdraw': retreat, 'clear_hold': 0.}[phase]
+        elif motion and i < 8:
+            phase = 'pulse'
+            action[2 if motion.endswith('z') else 0] = .10 if motion.startswith('pos') else -.10
+        else:
+            phase = 'zero'
+        phases.append(phase)
         _, _, term, trunc, info = env.step(action)
         actions.append(action)
         forces.append([info['net_N'], info['lip_N'], info['hand_N'], *env.contacts()[0]])
         reasons.append(info['reason'])
+        if rim:
+            snap = env.contact_snapshot()
+            end_loads.append(snap['socket_normal_load_N'])
         if term or trunc:
             break
+        if rim:
+            phase_steps += 1
+            z = snap['plug_pos_F_mm'][2]
+            if phase == 'rim_hold' and phase_steps == 8:
+                phase = 'clear'
+            elif phase == 'clear' and z >= start['plug_pos_F_mm'][2] + .08 and info['lip_N'] < 1e-4:
+                phase = 'approach'
+            elif phase == 'approach' and info['lip_N'] >= .5:
+                trigger, trigger_z = snap, z
+                phase = 'withdraw'
+            elif phase == 'withdraw' and z >= trigger_z + .08 and info['lip_N'] < 1e-4:
+                phase = 'clear_hold'
+            elif phase == 'clear_hold' and phase_steps == 16:
+                break
+            if phase != phases[-1]:
+                phase_steps = 0
     rows, env.effort_trace = env.effort_trace, None
     path = CACHE / 'oracle-easy-v1/zero-hold'
     path.mkdir(parents=True, exist_ok=True)
     dest = path / (f'{seed}.npz' if factor == 'baseline' else f'{seed}-{factor}.npz')
-    np.savez_compressed(dest, **{k: np.stack([r[k] for r in rows]) for k in rows[0]},
+    if motion:
+        path = CACHE / 'oracle-easy-v1/payload-motion'
+        path.mkdir(exist_ok=True)
+        dest = path / f'{seed}-{motion}.npz'
+    import json
+    np.savez_compressed(dest, phases=phases, endpoint_normal_N=end_loads,
+        initial_contact=json.dumps(start), trigger_contact=json.dumps(trigger), **{k: np.stack([r[k] for r in rows]) for k in rows[0]},
         factor=factor, actions=actions, forces=forces, reasons=reasons, initial_tcp_F=initial_tcp,
         initial_plug_F=np.r_[np.array(start['plug_pos_F_mm']) / 1000, start['plug_quat_F_wxyz']],
         T_W_F=env.T_W_F, T_W_B=_matrix(env.robot.data.root_link_pos_w, env.robot.data.root_link_quat_w).numpy(),
         gravity_W=env.ctx.cfg.gravity, plug_mass_kg=env.plug.root_physx_view.get_masses().item(),
         dt=env.ctx.get_physics_dt(), success_action=env.reward.success_step)
-    print("ZERO_HOLD", dest, len(actions), len(rows), reasons[-1], flush=True)
+    print("PAYLOAD_MOTION" if motion else "ZERO_HOLD", dest, len(actions), len(rows), reasons[-1], flush=True)
