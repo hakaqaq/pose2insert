@@ -186,6 +186,10 @@ def evaluation_rows(folder, task):
                 dots = (errors[:, sl] * effect[:, sl]).sum(1)
                 row[axis + "_first10_inward"] = np.mean(dots[:10] < 0)
                 row[axis + "_all_inward"] = np.mean(dots < 0)
+            for j, axis in enumerate(("x", "y", "z", "rx", "ry", "rz")):
+                row["start_" + axis] = float(errors[0, j])
+                row["mean_action_first10_" + axis] = float(actions[:10, j].mean())
+                row["mean_target_delta_first10_" + axis] = float(effect[:10, j].mean())
             high = np.r_[False, ar["penetration_m"] > 0.001]
             costs = assembly_cost(assembly(tf, pose))
             expected = pose_progress(costs[:-1], costs[1:], high[:-1] | high[1:])
@@ -218,8 +222,57 @@ def results():
         if episodes:
             write(dest / "fixed_results.csv", episodes)
         grouped = []
+        rounds = []
         for r in csv.DictReader((dest / "updates.csv").open()):
             stats = ast.literal_eval(r["bridge_groups"])
+            policy = ast.literal_eval(r["minibatch_policy"])
+            active = [v for v in stats.values() if v["actions"]]
+            actions = sum(v["actions"] for v in active)
+            assert actions == int(r["actions"]) == int(r["full_replay_n"])
+            summary = {
+                k: r[k]
+                for k in (
+                    "round",
+                    "actions",
+                    "joint_samples",
+                    "joint_steps",
+                    "critic_updates",
+                    "kl_skipped",
+                    "full_max_logp_error",
+                    "critic_ev_after",
+                    "critic_mse_after",
+                    "value_variance_after",
+                    "target_variance",
+                    "reference_at_cap",
+                    "ended",
+                    "endings",
+                    "collect_s",
+                    "update_s",
+                )
+            }
+            summary.update(
+                success=sum(v["success"] for v in active),
+                max_minibatch_kl=max(t["kl"] for t in policy),
+                clip_fraction=np.average(
+                    [t["clip_fraction"] for t in policy], weights=[t["n"] for t in policy]
+                ),
+                behavior_std=policy[0]["std"],
+                safety_fraction=(
+                    sum(v["safety_ends"] for v in active) / int(r["ended"]) if int(r["ended"]) else None
+                ),
+            )
+            for key in active[0]["reward_moments"]:
+                mean = sum(v["actions"] * v["reward_moments"][key][0] for v in active) / actions
+                var = (
+                    sum(
+                        v["actions"]
+                        * (v["reward_moments"][key][1] + (v["reward_moments"][key][0] - mean) ** 2)
+                        for v in active
+                    )
+                    / actions
+                )
+                summary[key + "_mean"], summary[key + "_variance"] = mean, var
+            rounds.append(summary)
             for group in BRIDGE_GROUPS:
                 vals = stats[group]
                 grouped.append(
@@ -232,6 +285,9 @@ def results():
                         success=vals.get("success", 0),
                         successes_per_1000=vals.get("success_per_1000_actions"),
                         safety_ends=vals.get("safety_ends", 0),
+                        safety_fraction=(
+                            vals.get("safety_ends", 0) / vals["ended"] if vals["ended"] else None
+                        ),
                         **{
                             f"{kind}_{axis}": vals[kind][axis + "_inward_fraction"]
                             for kind in ("mean", "sample")
@@ -241,6 +297,7 @@ def results():
                     )
                 )
         write(dest / "group_results.csv", grouped)
+        write(dest / "round_results.csv", rounds)
 
 
 if __name__ == "__main__":
