@@ -151,7 +151,7 @@ def exercise(app, sim_ctx, robot, socket, plug, steps):
     print("FR3_OK", flush=True)
 
 
-def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, touch=False, observe=False, rgb=False, mask_clip=None, reset_frames=False, sequences=False, joint_ppo=None, num_envs=None, rollout_budget=None, evaluation=None, progress_reward=False, execution_mode='nominal', execution_comparison=False, training_paths=None, log_force_only=False, reset_distribution='original', zero_hold_factor='baseline', payload_probe=None):
+def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, touch=False, observe=False, rgb=False, mask_clip=None, reset_frames=False, sequences=False, joint_ppo=None, num_envs=None, rollout_budget=None, evaluation=None, progress_reward=False, execution_mode='nominal', execution_comparison=False, training_paths=None, log_force_only=False, reset_distribution='original', zero_hold_factor='baseline', payload_probe=None, probe_external_forces=False):
     zero_hold = joint_ppo == "near-hole-zero-hold"
     if zero_hold or payload_probe:
         rim = payload_probe == "rim"
@@ -178,7 +178,12 @@ def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, tou
         rotation = Rotation.from_quat(np.roll(cfg.socket_quat,-1))
         socket_world = np.array([1.04318035,0.,.54356784])-rotation.apply([.00510 if sequences or joint_ppo=='check' else .00015,0.,.0264])
         cfg = replace(cfg, socket_pos=tuple(socket_world))
-    sim_ctx = sim.SimulationContext(sim.SimulationCfg(dt=cfg.dt, device=device))
+    sim_cfg = sim.SimulationCfg(dt=cfg.dt, device=device)
+    if probe_external_forces:
+        if sim_cfg.physx.solver_type != 1 or payload_probe not in ('pos-z', 'neg-z'):
+            raise ValueError("Per-iteration forces comparison requires TGS and a signed Z probe")
+        sim_cfg.physx.enable_external_forces_every_iteration = True
+    sim_ctx = sim.SimulationContext(sim_cfg)
     nenv = num_envs or {"fast-reset-bench": 4, "infra-double": 2, "infra-four": 4, "near-hole-parallel-train": 4}.get(joint_ppo, 1)
     scene = None
     root = "/World"

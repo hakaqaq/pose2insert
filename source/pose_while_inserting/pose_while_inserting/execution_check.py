@@ -175,6 +175,43 @@ def confirm_capture(checkpoint, directory):
                 captures=sum(int(r["first_capture_step"]) > 0 for r in rows))
 
 
+def kinematic_snapshot(env):
+    """Copy native buffers at one physics tick. Poses use world coordinates and wxyz."""
+    robot, hand = env.robot, env.hand
+    view = robot.root_physx_view
+    data = dict(q=view.get_dof_positions()[0], qd=view.get_dof_velocities()[0],
+                J_raw_W=view.get_jacobians()[0], tcp_W=torch.cat(env.tcp(), dim=1)[0],
+                hand_W=robot.data.body_link_pose_w[0, hand],
+                hand_com_W=robot.data.body_com_pose_w[0, hand],
+                hand_com_twist_W=view.get_link_velocities()[0, hand])
+    return dict(tick=env.ctx.current_time_step_index,
+                **{k: v.detach().cpu().numpy().copy() for k, v in data.items()})
+
+
+def kinematic_config(env):
+    from pxr import PhysxSchema, UsdPhysics
+    context = env.ctx.get_physics_context()
+    scene = context._physx_scene_api
+    cfg = dict(solver=context.get_solver_type(), fixed_base=env.robot.is_fixed_base,
+               arm=env.arm, hand=env.hand, jacobian_reference='com', joint_names=env.robot.joint_names,
+               body_names=env.robot.body_names, hand_jacobian_row=env.hand - 1,
+               scene={name: getattr(scene, 'Get' + name + 'Attr')().Get() for name in
+                      ('EnableExternalForcesEveryIteration', 'MinPositionIterationCount',
+                       'MaxPositionIterationCount', 'MinVelocityIterationCount', 'MaxVelocityIterationCount')})
+    cfg['actor_iterations'] = {}
+    for prim in env.ctx.stage.Traverse():
+        if prim.HasAPI(UsdPhysics.ArticulationRootAPI):
+            api = PhysxSchema.PhysxArticulationAPI(prim)
+        elif prim.HasAPI(UsdPhysics.RigidBodyAPI) and any(
+                prim.GetPath().HasPrefix(actor.cfg.prim_path) for actor in (env.plug, env.socket)):
+            api = PhysxSchema.PhysxRigidBodyAPI(prim)
+        else:
+            continue
+        cfg['actor_iterations'][str(prim.GetPath())] = [
+            api.GetSolverPositionIterationCountAttr().Get(), api.GetSolverVelocityIterationCountAttr().Get()]
+    return cfg
+
+
 @torch.no_grad()
 def hold_or_motion_probe(env, factor, motion):
     """Independent physical trials; only the rim test starts from the validated loaded rim."""
@@ -201,6 +238,10 @@ def hold_or_motion_probe(env, factor, motion):
     elif factor == 'fixed-target':
         env.handoff_target = tuple(x.clone() for x in env.measured())
     env.zero_hold_factor = factor
+    kinematics = motion in ('pos-z', 'neg-z')
+    if kinematics:
+        config = kinematic_config(env)
+        env.kinematic_snapshot = kinematic_snapshot
     start = env.contact_snapshot()
     initial_tcp = vec(env.measured())
     env.effort_trace = []
@@ -246,6 +287,7 @@ def hold_or_motion_probe(env, factor, motion):
             if phase != phases[-1]:
                 phase_steps = 0
     rows, env.effort_trace = env.effort_trace, None
+    env.kinematic_snapshot = None
     path = CACHE / 'oracle-easy-v1/zero-hold'
     path.mkdir(parents=True, exist_ok=True)
     dest = path / (f'{seed}.npz' if factor == 'baseline' else f'{seed}-{factor}.npz')
@@ -253,8 +295,17 @@ def hold_or_motion_probe(env, factor, motion):
         path = CACHE / 'oracle-easy-v1/payload-motion'
         path.mkdir(exist_ok=True)
         dest = path / f'{seed}-{motion}.npz'
+    if factor == 'payload' and not kinematics:
+        dest = dest.with_stem(dest.stem + '-com')
     import json
-    np.savez_compressed(dest, phases=phases, endpoint_normal_N=end_loads,
+    extra = {}
+    if kinematics:
+        flag = config['scene']['EnableExternalForcesEveryIteration']
+        path = path / 'kinematics'
+        path.mkdir(exist_ok=True)
+        dest = path / f'{seed}-{motion}-com-external-{int(flag)}.npz'
+        extra['kinematic_config'] = json.dumps(config)
+    np.savez_compressed(dest, **extra, phases=phases, endpoint_normal_N=end_loads,
         initial_contact=json.dumps(start), trigger_contact=json.dumps(trigger), **{k: np.stack([r[k] for r in rows]) for k in rows[0]},
         factor=factor, actions=actions, forces=forces, reasons=reasons, initial_tcp_F=initial_tcp,
         initial_plug_F=np.r_[np.array(start['plug_pos_F_mm']) / 1000, start['plug_quat_F_wxyz']],

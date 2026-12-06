@@ -85,6 +85,7 @@ class AssemblyEnv:
         self.execution_mode = execution_mode
         self.execution_probe = None
         self.effort_trace = None
+        self.kinematic_snapshot = None
         self.zero_hold_factor = None
         self.progress_reward = progress_reward
         self.fast_reset = False
@@ -612,7 +613,11 @@ class AssemblyEnv:
         )
         self.osc.set_command(target_b)
         J = rv.get_jacobians()[:, self.hand - 1, :, arm].clone()
-        lever = p - r.data.body_link_pos_w[:, self.hand]
+        # PhysX hand Jacobian linear rows refer to its COM. The payload diagnostic
+        # corrects this point after handoff; keep the original setup and policy baselines.
+        hand_point = (r.data.body_com_pos_w if self.zero_hold_factor == 'payload'
+                      else r.data.body_link_pos_w)
+        lever = p - hand_point[:, self.hand]
         J[:, :3] += torch.cross(J[:, 3:].transpose(1, 2), lever[:, None], dim=-1).transpose(1, 2)
         R = matrix_from_quat(base[1]).transpose(1, 2)
         J = torch.cat((R @ J[:, :3], R @ J[:, 3:]), 1)
@@ -648,6 +653,8 @@ class AssemblyEnv:
             tau = tau + (J.mT @ wrench_B[:, :, None]).squeeze(-1)
         if self.probe_rows is not None:
             self.probe_cmd = tau[0].cpu().numpy().copy()
+        if self.kinematic_snapshot:
+            before = self.kinematic_snapshot(self)
         r.set_joint_effort_target(tau, joint_ids=arm)
         r.write_data_to_sim()
         with region("physx_step"):
@@ -665,6 +672,10 @@ class AssemblyEnv:
                 jacobian_velocity_B=joint_velocity[0].tolist(),
                 J_B=J[0].tolist(), gravity=gravity[0].tolist(), command=tau[0].tolist(),
                 actuation=rv.get_dof_actuation_forces()[0, arm].tolist()))
+            if self.kinematic_snapshot:
+                row = self.effort_trace[-1]
+                for side, state in (("before", before), ("after", self.kinematic_snapshot(self))):
+                    row.update({f"{key}_{side}": value for key, value in state.items()})
 
 
     def target_base(self):
