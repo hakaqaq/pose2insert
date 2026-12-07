@@ -192,3 +192,4 @@ alignment 第十轮的反馈归因已完成。离线入口为 `scripts/feedback_
 47D 已在十轮结束，41,333 个动作、11/144 个完结训练回合严格成功。第 5/10 轮固定回归 1/8、2/8，交接后 1/7、2/7；补评 175D 第 5 轮为 0/8。第十轮 Rx 可分辨双向纠偏为 68.6%，X/Y/Ry/Rz 为零。保留全部逐轮权重及 `baseline175_eval05/`；完整比较与证据边界见 README。
 
 冻结 18D 位姿来源评估沿用 `oracle-bridge-task-relative18-v1/round_10.pt`、`--privileged-actor` 与原 Bridge 配置，另显式传 `--control-pose-source gt|predicted`。该开关仅支持冻结评估；Actor 与 Plug→TCP 映射共同使用同帧控制 pose。评估及同帧反事实归档存于 `perception-ablation/`。先导与正式分母分开；GT 轨迹上的估计器重放没有执行新的物理动作。
+冻结 18D 控制位姿消融已完成。八个固定 seed 的 GT / predicted 严格成功为 7/8、0/8，合法交接后为 7/7、0/7；预测组的七个合法回合均超时，全部 1,785 个动作前帧有合法预测。归档分开保存同帧位姿替换后的反事实命令与两组实际物理轨迹，两者统计含义见 README。

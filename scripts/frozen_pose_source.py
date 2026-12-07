@@ -288,7 +288,18 @@ def run(pilot):
                     selected = np.flatnonzero(f["initial_ids"] == f["init_id"])[0]
                     coarse = f["initial_pose"][selected]
                     truth = f["label_pose"][0]
+                    # Test all retrieved poses at the actual first TCP, before either refinement.
+                    candidate_xyz, candidate_r = xyz_rot(f["tcp_in_fixture"][0], f["initial_pose"])
+                    bias = candidate_xyz - xyz[0]
+                    angles = np.rad2deg((candidate_r * r[0].inv()).magnitude())
+                    inside = (
+                        (np.linalg.norm(bias[:, :2], axis=1) < 0.15)
+                        & (abs(bias[:, 2]) < 0.20)
+                        & (angles < 0.25)
+                    )
                     summary.update(
+                        top8_count=len(inside),
+                        top8_within_pose_tolerances=int(inside.sum()),
                         coarse_mm=1000 * np.linalg.norm(coarse[:3] - truth[:3]),
                         coarse_deg=np.rad2deg((rot(coarse) * rot(truth).inv()).magnitude()),
                     )
