@@ -187,3 +187,5 @@ alignment 第十轮的反馈归因已完成。离线入口为 `scripts/feedback_
 `task-relative-18` 为独立的 Oracle Plug-centric Actor，严格使用同帧六维 Plug 装配误差、原有界参考误差和上一条实发 TCP 动作。profile 决定首层宽度。初始化、十轮训练、固定 bridge 评估与反馈分析入口见 README；使用 `oracle-bridge-task-relative18-v1/`，保留原 175 维对照。
 18D 首次运行完成 20,666 个动作、五轮优化，首次保存第 5 轮权重时进程中断。原始日志和五份动作归档已保留，当前可恢复权重为第零轮。中断归档位于 `oracle-bridge-task-relative18-interrupted5-v1/`，与从原始第零轮重新采集的运行分开计数。读取初始化种子须在释放源 checkpoint 前完成。18D 每一轮的完整状态均须在同文件系统临时文件中通过 `weights_only=True` 校验后原子发布，再更新 `joint.pt`。保存读写核对使用 `scripts/check_task_relative_save.py`；同实验恢复传 `--resume --rollouts 10`。
 18D 重跑已在十轮结束并完成第 5/10 轮各八个固定 seed。重跑累计 41,352 个真实动作，30/156 个完结训练回合严格成功；两次确定性回归分别为 6/8、7/8，交接后为 6/7、7/7。最终链接指向 `round_10.pt`，第 1–10 轮均可恢复。175D 第 0/5/10 轮与 18D 同轮次的探针使用同一组 1,785 个真实状态。Ry 的可分辨双向纠偏仍为零；详细方向、幅度和物理结果见 README。本实验预算已完成。
+
+47D 触觉输入消融使用 `oracle-bridge-no-tactile47-v1/` 和 checkpoint profile `precision-no-tactile-47`。Actor 仅使用原 175D precision 输入末尾 47 列，继续使用同帧真值手内 pose 和原 Encoder 采集路径。首次初始化从原 alignment 第零轮投影首层权重，使用原空 Adam 与采样 RNG；每轮完整权重安全读回后发布。训练总预算十轮，第 5、10 轮使用原八个 Bridge seed，配对归档和复现命令见 README。

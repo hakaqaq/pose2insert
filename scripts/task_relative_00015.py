@@ -141,6 +141,54 @@ def initialize():
     (OUT / "joint.pt").symlink_to(path.name)
 
 
+def initialize_no_tactile():
+    """Project the precision Actor onto the last 47 inputs; preserve the saved training RNGs."""
+    from pose_while_inserting import joint_ppo as p
+
+    source = BASE / "round_00.pt"
+    state = torch.load(source, map_location="cpu", weights_only=True)
+    assert state["round"] == state["cumulative_actions"] == 0
+    assert state["actor_observation_profile"] == "precision"
+    assert not any(state[k]["state"] for k in ("joint_optimizer", "value_optimizer"))
+    cfg = p.Config(**state["config"])
+    original = p.Actor(cfg, True, "precision").eval()
+    original.load_state_dict(state["actor"])
+    actor = p.Actor(cfg, True, p.Actor.NO_TACTILE_PROFILE).eval()
+    weights = dict(state["actor"])
+    weights["head.0.weight"] = weights["head.0.weight"][:, 128:175].clone()
+    actor.load_state_dict(weights, strict=True)
+    with np.load(BASE / "feedback-response-v1/actor_response.npz") as f:
+        z, low, pose, ref = [torch.as_tensor(f[k], dtype=torch.float32) for k in ("z", "low", "pose", "ref")]
+    with np.load(BASE / "action_round_01.npz") as f:
+        pre = torch.as_tensor(f["pre"][:len(z)], dtype=torch.float32)
+    encoded = actor.policy_input(z, low, pose, ref)
+    assert encoded.shape == (len(z), 47)
+    torch.testing.assert_close(encoded, original.policy_input(z, low, pose, ref)[:, 128:], atol=0, rtol=0)
+    zero = torch.zeros_like(z)
+    mean, expected = actor(z, low, pose, ref), original(zero, low, pose, ref)
+    torch.testing.assert_close(mean, actor(zero, low, pose, ref), atol=0, rtol=0)
+    diffs = {}
+    for label, actual, target in (
+        ("mean", mean, expected), ("action", mean.tanh(), expected.tanh()),
+        ("logprob", actor.logprob(mean, pre), original.logprob(expected, pre)),
+        ("log_std", actor.log_std, original.log_std),
+    ):
+        torch.testing.assert_close(actual, target, rtol=0, atol=2e-6)
+        diffs[label] = (actual - target).abs().max().item()
+    state.update(actor_observation_profile=actor.observation_profile, actor=actor.state_dict(),
+                 source=str(source), experiment=OUT.name)
+    path = OUT / "round_00.pt"
+    if path.exists() or (OUT / "joint.pt").exists():
+        raise FileExistsError(path)
+    tmp = path.with_suffix(".tmp")
+    torch.save(state, tmp)
+    restored = torch.load(tmp, weights_only=True, map_location="cpu")
+    actor.load_state_dict(restored["actor"])
+    tmp.replace(path)
+    (OUT / "joint.pt").symlink_to(path.name)
+    print("ZERO_Z_EQUIVALENCE", len(z), diffs, flush=True)
+
+
 def feedback(initial_only=False):
     from pose_while_inserting import joint_ppo as p
     from feedback_00015 import SCALE, hand_for_assembly_error
@@ -187,14 +235,14 @@ def feedback(initial_only=False):
             else:
                 error = torch.tensor(data["error_mm_deg"], dtype=torch.float32, requires_grad=True)
                 units = error.new_tensor([0.15, 0.15, 0.2, 0.25, 0.25, 0.25])
-                if root == OUT:
+                if model.observation_profile == model.TASK_PROFILE:
                     assert encoded.shape == (1785, 18)
                     base_error = encoded[:, :6] * units
                     np.testing.assert_allclose(base_error.numpy(), data["error_mm_deg"], atol=5e-5)
                     error = base_error.clone().requires_grad_(True)
 
                 def command(err):
-                    if root == OUT:
+                    if model.observation_profile == model.TASK_PROFILE:
                         normalized = encoded[:, :6] + (err - base_error) / units
                         mu = model.head(torch.cat((normalized, encoded[:, 6:]), dim=1))
                     else:
@@ -269,7 +317,7 @@ def feedback(initial_only=False):
     write(OUT / "feedback_jacobian.csv", records)
 
 
-def physical_results():
+def physical_results(baseline_eval05=None):
     import csv
     from scipy.spatial.transform import Rotation
     from bridge_exploration import alignment_outcomes
@@ -279,7 +327,10 @@ def physical_results():
     rows = []
     group_rows = []
     alignment_outcomes(OUT)
-    for profile, directory in (("baseline10", BASE / "eval10"), ("round05", OUT / "eval05"), ("final", OUT / "eval10")):
+    evaluations = [("baseline10", BASE / "eval10"), ("round05", OUT / "eval05"), ("final", OUT / "eval10")]
+    if baseline_eval05 is not None:
+        evaluations.append(("baseline5", baseline_eval05))
+    for profile, directory in evaluations:
         for row in csv.DictReader((directory / "evaluation.csv").open()):
             seed = int(row["seed"])
             summary = dict(profile=profile, seed=seed, handoff=row["handoff"], reason=row["reason"])
@@ -470,7 +521,14 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=["init", "partial", "results"], default="init", nargs="?")
-    stage = parser.parse_args().stage
+    parser.add_argument("--no-tactile47", action="store_true")
+    args = parser.parse_args()
+    stage = args.stage
+    if args.no_tactile47:
+        OUT = ROOT / "oracle-bridge-no-tactile47-v1"
+        OUT.mkdir(exist_ok=True)
+        if stage == "partial":
+            parser.error("partial applies only to the interrupted 18D run")
     interrupted = ROOT / "oracle-bridge-task-relative18-interrupted5-v1"
     if stage == "partial" and interrupted.exists():
         print("Archived interrupted run:", interrupted)
@@ -483,7 +541,10 @@ if __name__ == "__main__":
     ).app
     if stage == "init":
         with torch.no_grad():
-            initialize()
+            if args.no_tactile47:
+                initialize_no_tactile()
+            else:
+                initialize()
     else:
         if stage == "partial":
             import ast
@@ -499,6 +560,6 @@ if __name__ == "__main__":
             optimization(partial=True)
         else:
             feedback()
-            physical_results()
+            physical_results(OUT / "baseline175_eval05" if args.no_tactile47 else None)
             optimization()
     app.close()

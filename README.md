@@ -2710,3 +2710,30 @@ python scripts/task_relative_00015.py results
 物理内收取动作前后 XY 误差范数降低超过 1 µm、旋转测地角降低超过 0.001°。各策略在自己的实测轨迹上计数，成功即停止；1,785 状态探针另外提供相同输入下的配对比较。实测轴向绝对残差下降超过 1 µm 的动作中，同时出现 XY 或旋转明确恶化的比例分别为 1,262/1,428（约 88.4%）、16/108（14.8%）、31/100（31.0%）。第十轮首次进入轴向容差后的 143 步，实际 XY 与旋转平均每步继续缩小 1.96 µm 和 0.00210°。七个末态均完成严格保持条件；各步原始/目标/实测方向与各 seed 首次进入松对齐、领奖、丢失、到达轴向容差及严格成功时刻见 `eval_motion.csv`、`eval_outcomes.csv` 及 `eval05/`、`eval10/`。两组完整评估进程各约 3 分 25 秒、2 分 2 秒。
 
 在固定 Bridge 回归上，18D 策略表现出可执行的横向纠偏、到位减速和多轴协同，随机成功也转化为确定性成功。第十轮横向平均幅度超过既有两个 seed 的 20 µm 物理脉冲，平均旋转低于其 0.02° 脉冲；这两项脉冲提供量级参考，不能据此标定通用执行死区。旋转各轴换向能力不均，Rx 可分辨换向比第 5 轮下降，Ry 仍无可分辨双向纠偏。固定 seed 成功支持这个任务相对表示；同时移除触觉潜变量、关节和绝对位姿，并独立初始化 Actor，因此不能把差异单独归于输入维数。回归仅覆盖当前 Oracle Bridge 分布。
+
+### 47D Actor：仅移除冻结的触觉特征
+
+`oracle-bridge-no-tactile47-v1/` 从 `oracle-bridge-plug-action-alignment-v1/round_00.pt` 初始化。输入为原 precision Actor 的第 128–174 列（从零计数），顺序为关节角 7、当前 TCP 7、目标 TCP 7、显式 TCP 误差 7、上一实发 TCP 动作 6、同帧手内 pose 7、有界参考误差 6。首层复制原权重的 `[:,128:175]` 及原偏置，其余 Actor 参数含 log-std、49D Critic、Encoder、Decoder、空 Adam 和训练 RNG 均继承。RGB 和历史 Encoder 仍运行，47D Actor 的线性层只接收上述几何和历史量。输入、训练和评估的 observation profile 为 `precision-no-tactile-47`。
+
+在相同 1,785 个归档动作前状态上逐列核对了 47 维输入。以真实压缩前采样核对概率时，47D 与将 z 置零的原 175D Actor 的 mean、tanh(mean)、log-prob 和 log-std 最大差均为 0。175D 对照在自身训练和物理评估时继续使用实际 z。64 槽、采样 seed 起点 80001、Bridge 分布、Plug-centric 动作与映射、奖励、优化配置及严格成功终止沿用对照；每轮验证并原子发布完整 checkpoint。
+
+在项目环境中复现，新建第零轮仅运行一次。第 5 轮的 175D 对照使用既有权重补评，结果留在新目录，18D 两轮及 175D 第 10 轮使用已有归档。
+
+```bash
+root="$HOME/.cache/pose_while_inserting/joint-ppo"
+o="$root/oracle-bridge-no-tactile47-v1"
+base=(--headless --enable_cameras "--kit_args=--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+      --privileged-actor --progress-reward --success-terminal --reward-profile joint-alignment
+      --reset-distribution bridge --action-profile plug-centric --execution-mode bounded-reference)
+seeds=(36081 36086 36082 36083 36085 36087 36084 36090)
+python scripts/task_relative_00015.py init --no-tactile47
+python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-train --train-dir "$o" --resume \
+  --num-envs 64 --rollouts 10 --rollout-actions 4096 --online-batch 8 --fragment-batch 4
+for j in 05 10; do
+  python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-evaluate \
+    --checkpoint "$o/round_$j.pt" --eval-seeds "${seeds[@]}" --result-dir "$o/eval$j"
+done
+python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-evaluate \
+  --checkpoint "$root/oracle-bridge-plug-action-alignment-v1/round_05.pt" --eval-seeds "${seeds[@]}" --result-dir "$o/baseline175_eval05"
+python scripts/task_relative_00015.py results --no-tactile47
+```

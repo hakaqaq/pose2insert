@@ -114,6 +114,7 @@ def norm_pose(p, scale):
 class Actor(nn.Module):
     PLUG_PROFILE = "precision-plug-error"
     TASK_PROFILE = "task-relative-18"
+    NO_TACTILE_PROFILE = "precision-no-tactile-47"
 
     def __init__(self, c, reference_policy=False, observation_profile="legacy"):
         super().__init__()
@@ -126,9 +127,12 @@ class Actor(nn.Module):
         )
         plug_error = observation_profile == self.PLUG_PROFILE
         task_relative = observation_profile == self.TASK_PROFILE
-        if (plug_error or task_relative) and not reference_policy:
-            raise ValueError("Plug error profiles require bounded-reference observations")
+        no_tactile = observation_profile == self.NO_TACTILE_PROFILE
+        if (plug_error or task_relative or no_tactile) and not reference_policy:
+            raise ValueError("This Actor profile requires bounded-reference observations")
         width = 18 if task_relative else 169 + 6 * reference_policy + 6 * plug_error
+        if no_tactile:
+            width = 47
         self.head = mlp([width, 256, 256, 128, 6])
         self.set_observation_profile(observation_profile)
         if plug_error or task_relative:
@@ -140,10 +144,11 @@ class Actor(nn.Module):
         self.log_std = nn.Parameter(torch.full((6,), c.initial_log_std))
 
     def set_observation_profile(self, name):
-        if name not in ("legacy", "precision", self.PLUG_PROFILE, self.TASK_PROFILE):
+        if name not in ("legacy", "precision", self.PLUG_PROFILE, self.TASK_PROFILE, self.NO_TACTILE_PROFILE):
             raise ValueError(f"Unknown Actor geometry profile {name!r}")
         if ((name == self.PLUG_PROFILE) != (self.head[0].in_features == 181)
-                or (name == self.TASK_PROFILE) != (self.head[0].in_features == 18)):
+                or (name == self.TASK_PROFILE) != (self.head[0].in_features == 18)
+                or (name == self.NO_TACTILE_PROFILE) != (self.head[0].in_features == 47)):
             raise ValueError("Actor head width and observation profile disagree")
         self.observation_profile = name
 
@@ -163,7 +168,7 @@ class Actor(nn.Module):
         err = torch.cat((goal[:, :3] - tcp[:, :3], quat_mul(qi, quat_conjugate(quat(tcp[:, 3:])))), dim=1)
         c = self.cfg
         explicit_error = norm_pose(err, c.err_m)
-        if self.observation_profile in ("precision", self.PLUG_PROFILE):
+        if self.observation_profile in ("precision", self.PLUG_PROFILE, self.NO_TACTILE_PROFILE):
             explicit_error = explicit_error * self.precision_error_scale
         u = torch.cat(
             (
@@ -194,6 +199,8 @@ class Actor(nn.Module):
         if self.observation_profile == self.TASK_PROFILE:
             return torch.cat((self.plug_error(low[:, 7:14], pose), reference_error, low[:, 15:21]), dim=1)
         u, _ = self.geometry_input(low, pose)
+        if self.observation_profile == self.NO_TACTILE_PROFILE:
+            return torch.cat((u, reference_error), dim=1)
         inputs = (z, u) if reference_error is None else (z, u, reference_error)
         if self.observation_profile == self.PLUG_PROFILE:
             inputs += (self.plug_error(low[:, 7:14], pose),)

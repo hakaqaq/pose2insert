@@ -595,7 +595,7 @@ def run_batches(
             scheduled = not progress and local_round > 7 and (local_round - 7) % 20 == 0
             if (bridge_exploration and local_round == 5) or (bridge_budget_50 and local_round in (20, 30, 40, 50)):
                 scheduled = True
-            task_round = models[2].observation_profile == p.Actor.TASK_PROFILE
+            task_round = models[2].observation_profile in (p.Actor.TASK_PROFILE, p.Actor.NO_TACTILE_PROFILE)
             if training and (task_round or scheduled or iteration + 1 == rounds or stop_requested or probe_check):
                 tmp = destination.with_suffix(".tmp")
                 state = dict(
