@@ -180,3 +180,4 @@ Plug 原点动作消融使用独立目录 `oracle-bridge-plug-action-v1`，从 1
 该动作消融已在第十轮停止。41,158 个真实动作全部参与四遍 Actor 更新，训练与固定评估的 α 均为 1。探索成功 7/138，确定性回归 0/8，七个交接回合均超时；TCP 对照分别为 4/144 与 1/8。旋转的额外横向目标位移已消除到数值精度，Plug 策略的实际推进仍很小，未进入轴向容差。逐 seed 位姿与动作归因见 README。
 
 `oracle-bridge-plug-action-alignment-v1` 使用原 Plug-centric 第 0 轮初始化和 `--reward-profile joint-alignment`。首帧已对齐消费、连续五个安全子步、同动作安全优先、跨 rollout 延续。中间事件与严格 Success 分别计数。原 Plug-centric 使用历史 `pose-progress-success10` 配置，作为十轮等预算对照。
+联合对齐消融已完成十轮与固定八 seed 评估。41,255 个实采动作，57 个回合挣得中间奖励，5/139 个完结回合严格成功；其中 3 个先领奖再成功。确定性回归 0/8（交接后 0/7），所有交接末态轴向合格，仍未同时纠正横向和旋转。完整结果及诊断定义见 README。

@@ -346,8 +346,14 @@ def alignment_outcomes():
     episodes = {int(r["seed"]):r for r in csv.DictReader((ALIGNMENT/"episodes.csv").open())}
     traces = {}
     credits = []
+    ticks_by_seed = {}
     for file in sorted(ALIGNMENT.glob("action_round_*.npz")):
-        with np.load(file) as ar:
+        with np.load(file) as archive:
+            fields = ("alignment_credit", "slot_seed_action_physics", "initial_aligned", "substeps",
+                      "alignment_tick_mask", "alignment_ticks", "first_joint_alignment_reward",
+                      "alignment_physics", "alignment_z_m", "alignment_xy_m", "alignment_angle_rad",
+                      "success_event", "left_alignment")
+            ar = {k: archive[k] for k in fields}
             delta = ar["alignment_credit"]
             credits.append(dict(round=int(file.stem[-2:]), actions=len(delta), events=ar["first_joint_alignment_reward"].sum(),
                                 raw_adv_delta_rms=np.sqrt(np.mean(delta**2)), raw_adv_delta_max=delta.max(),
@@ -357,8 +363,23 @@ def alignment_outcomes():
                 row = traces.setdefault(seed, dict(seed=seed, group=bridge_group(seed), initial=int(ar["initial_aligned"][i]),
                                                    actions=0, award_step=-1, success_step=-1, left=False))
                 assert row["actions"] == t
+                # Reconstruct the streak across action files, including rollout cuts.
+                ticks = ticks_by_seed.get(seed, 0)
+                qualified_tick = None
+                for sub in range(int(ar["substeps"][i])):
+                    bit = 1 << (int(ar["substeps"][i])-1-sub)
+                    ticks = min(5, ticks+1) if int(ar["alignment_tick_mask"][i]) & bit else 0
+                    if ticks == 5 and qualified_tick is None:
+                        qualified_tick = int(physics)+sub+1
+                ticks_by_seed[seed] = ticks
+                assert ticks == ar["alignment_ticks"][i]
+                end = episodes.get(seed)
+                failed = end and int(end["steps"]) == t+1 and end["reason"] not in ("success", "horizon")
+                expect = qualified_tick is not None and not row["initial"] and row["award_step"] < 0 and not failed
+                assert bool(expect) == bool(ar["first_joint_alignment_reward"][i])
                 row["actions"] += 1
                 if ar["first_joint_alignment_reward"][i]:
+                    assert qualified_tick == ar["alignment_physics"][i]
                     assert not row["initial"] and row["award_step"] == -1
                     row.update(award_step=t+1, award_physics=int(ar["alignment_physics"][i]),
                                award_z_mm=ar["alignment_z_m"][i]*1000, award_xy_mm=ar["alignment_xy_m"][i]*1000,

@@ -225,7 +225,7 @@ class AlignmentReward(Success10Reward):
         self.tick_mask = self.tick_mask * 2 + int(inside and safe)
         self.ticks = min(5, self.ticks + 1) if inside and safe else 0
         if self.ticks == 5 and self.alignment_step < 0 and self.pending is None:
-            self.pending = physics, errors
+            self.pending = physics, tuple(map(float, errors))
         if (self.alignment_step > 0 or self.pending is not None) and not inside:
             self.left = True
 
