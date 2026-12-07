@@ -166,3 +166,5 @@ B 分支预算验证使用 README 中的 `--bridge-budget-50 --resume --rollouts
 
 增强 Critic 组合实验按最新预算执行至累计第 10 轮，在第 5、10 轮保存。`oracle-bridge-critic-success10-v1` 使用 B 的第 0 轮、独立奖励 profile、49 维状态分支和四次 Critic epoch。评估用第 10 轮与 B 第 10 轮配对；核对同权重回报及首次事件布尔数。保持旧分支和所有原始评估。复现及诊断列见 README。
 增强 Critic 的十轮实验已完成，最终为 `oracle-bridge-critic-success10-v1/round_10.pt`。探索成功 2/140 个结束回合，固定评估成功 0/8（7 次交接全部超时），泛化 seed 未启用。所有轮、组、epoch 的价值拟合数据及同口径回报见实验目录；工作基线仍保留。
+
+Actor mini epochs 消融使用独立目录 `oracle-bridge-actor-epoch4-v1`，从增强 Critic、Success=10 对照的第 0 轮出发。Actor 与 Critic 的 minibatch、epochs、LR 分别由 checkpoint 的 `update_schedule` 指定。每批只建一次目标，KL 停更覆盖本批所有后续 Actor epoch，Critic 完成自己的预算。按实际样本使用次数统计等效 epoch；真实动作数单独报告。该消融预算十轮，保存第 5、10 轮并在第 10 轮执行固定八 seed 回归。

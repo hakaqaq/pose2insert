@@ -19,7 +19,6 @@ def check_profile(saved, env):
     weight = getattr(env.reward, "success_reward_weight", 1.)
     if (saved.get("success_reward_weight", 1.) != weight
             or saved.get("reward_config", {}).get("success", 1.) != weight
-            or saved.get("critic_epochs", 1) != (4 if enhanced else 1)
             or (enhanced and saved.get("critic_state_dim") != 49)):
         raise ValueError("Incompatible success reward or Critic configuration")
 

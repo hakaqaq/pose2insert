@@ -84,6 +84,7 @@ def run_batches(
         raise ValueError("Training controller/input profile differs from checkpoint")
     if saved.get("success_terminal", False) != slots[0].success_terminal:
         raise ValueError("Training and checkpoint success termination differ")
+    schedule = p.UpdateSchedule.from_checkpoint(cfg, saved)
     completed = saved["added_round"] if resume_saved else 0
     old_actions = saved.get("cumulative_actions", 0) if resume_saved else 0
     if bridge_budget_50:
@@ -436,7 +437,7 @@ def run_batches(
                     gradient_probe=False,
                     prefix_width=online,
                     fragment_width=fragments, target_kl=target_kl,
-                    timing=clock, privileged=privileged,
+                    timing=clock, privileged=privileged, schedule=schedule,
                 )
             slots[0].sdf.cpu()
             torch.cuda.synchronize()
@@ -584,7 +585,7 @@ def run_batches(
                         actor_observation_profile=models[2].observation_profile,
                         controller_profile=profile, success_terminal=slots[0].success_terminal, privileged_actor=privileged, reset_distribution=slots[0].reset_distribution, target_kl=target_kl,
                         success_reward_weight=getattr(slots[0].reward, "success_reward_weight", 1.),
-                        critic_epochs=4 if models[3].enhanced else 1,
+                        update_schedule=asdict(schedule), critic_epochs=schedule.critic_epochs,
                         critic_state_dim=models[3].state[0].in_features,
                         reward_config=dict(profile=slots[0].reward_profile, version=slots[0].reward.experiment, dense_weight=slots[0].reward.dense_weight,
                                            capture=1., success=getattr(slots[0].reward, "success_reward_weight", 1.), progress_difference=progress),

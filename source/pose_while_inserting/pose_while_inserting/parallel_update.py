@@ -10,7 +10,7 @@ from .parallel_scene import ModelRequests, dispatch_models, greenlets
 from .infra_timing import region
 
 
-def backward_group(group, states, models, renderer, sdf, c, size, metrics, audit, *, width=2, timing=None, seen=None, excluded=None, distribution_stats=None):
+def backward_group(group, states, models, renderer, sdf, c, size, metrics, audit, *, width=2, timing=None, seen=None, excluded=None, distribution_stats=None, include_critic=True):
     enc, dec, actor, critic = models
     names = ("encoder", "decoder", "actor")
     shared = dict(zip(names, models[:3]))
@@ -131,7 +131,8 @@ def backward_group(group, states, models, renderer, sdf, c, size, metrics, audit
             audit.get("aggregation_max_abs", 0.0), (head.grad - expected).abs().max().item()
         )
         audit["aggregation_slots"] = ",".join(map(str, sorted(checked | set(by_slot))))
-    critic_backward(group, critic, models[:3], audit, timing)
+    if include_critic:
+        critic_backward(group, critic, models[:3], audit, timing)
     return used
 
 

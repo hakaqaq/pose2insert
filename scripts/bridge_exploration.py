@@ -88,6 +88,32 @@ def initialize_critic_study():
     print("CRITIC_INITIAL_VALUE", n, max_err, flush=True)
 
 
+def initialize_actor_epochs():
+    from dataclasses import asdict, replace
+    import torch
+    from pose_while_inserting.joint_ppo import Config, UpdateSchedule
+
+    src = ROOT / "oracle-bridge-critic-success10-v1" / "round_00.pt"
+    dest = ROOT / "oracle-bridge-actor-epoch4-v1"
+    state = torch.load(src, map_location="cpu", weights_only=True)
+    control = UpdateSchedule.from_checkpoint(Config(**state["config"]), state)
+    if (control != UpdateSchedule(64, 1, 3e-5, 64, 4, 3e-4) or state["round"] != 0
+            or state["success_reward_weight"] != 10 or state["critic_state_dim"] != 49
+            or any(state[k]["state"] for k in ("joint_optimizer", "value_optimizer"))):
+        raise ValueError(f"Unexpected control initialization at {src}")
+    schedule = replace(control, actor_epochs=4)
+    dest.mkdir(exist_ok=True)
+    if (dest / "round_00.pt").exists() or (dest / "joint.pt").exists():
+        raise FileExistsError(dest)
+    state.update(experiment=dest.name, source=str(src), update_schedule=asdict(schedule))
+    path = dest / "round_00.pt"
+    tmp = path.with_suffix(".tmp")
+    torch.save(state, tmp)
+    tmp.replace(path)
+    (dest / "joint.pt").symlink_to(path.name)
+    print("ACTOR_EPOCH_INITIAL", src, asdict(schedule), flush=True)
+
+
 def offline():
     from oracle_00015 import assembly
     from pose_while_inserting.bridge_00015 import (
@@ -285,11 +311,15 @@ def evaluation_rows(folder, task, *, compare_pose_progress=False, success10_comp
     return rows
 
 
-def critic_results():
+def critic_results(actor_epochs=False):
     import ast
     dest = ROOT / "oracle-bridge-critic-success10-v1"
     episodes = []
     folders = [("initial", SOURCE.parent / "before"), ("B10", B / "eval10"), ("new10", dest / "eval10")]
+    if actor_epochs:
+        control = dest
+        dest = ROOT / "oracle-bridge-actor-epoch4-v1"
+        folders = [("actor1", control / "eval10"), ("actor4", dest / "eval10")]
     if (dest / "eval10_new/evaluation.csv").exists():
         folders.append(("new10_independent", dest / "eval10_new"))
     for tag, folder in folders:
@@ -299,7 +329,7 @@ def critic_results():
     fits, groups = [], []
     for row in csv.DictReader((dest / "updates.csv").open()):
         epochs = ast.literal_eval(row["critic_fit_epochs"])
-        assert len(epochs) == 5
+        assert len(epochs) == 1 + ast.literal_eval(row.get("update_schedule") or "{'critic_epochs': 4}")['critic_epochs']
         for epoch, table in enumerate(epochs):
             assert sum(table[k]["n"] for k in ("A", "B", "C", "aligned_waiting_for_grip") if k in table) == int(row["actions"])
             for name, values in table.items():
@@ -315,6 +345,31 @@ def critic_results():
                 success=v.get("success",0), handoffs=v["handoffs"], safety_ends=v["safety_ends"]))
     write(dest / "critic_fit.csv", fits)
     write(dest / "group_results.csv", groups)
+    if actor_epochs:
+        comparison = []
+        for tag, root in (("actor1", control), ("actor4", dest)):
+            for row in csv.DictReader((root / "updates.csv").open()):
+                actions, uses = int(row["actions"]), int(row["joint_samples"])
+                policy = ast.literal_eval(row["minibatch_policy"])
+                accepted = policy[:int(row["joint_steps"])]
+                assert sum(m["n"] for m in accepted) == uses
+                masses = ast.literal_eval(row["actor_gradient_norm_sums_success_other"])
+                hist = (ast.literal_eval(row["sample_reuse_counts"]) if "sample_reuse_counts" in row
+                        else [actions - uses, uses])
+                assert sum(hist) == actions and sum(i*n for i, n in enumerate(hist)) == uses
+                norms = [m["actor_grad_norm"] for m in accepted if "actor_grad_norm" in m]
+                comparison.append(dict(
+                    tag=tag, round=row["round"], actions=actions, actor_uses=uses,
+                    actor_steps=len(accepted), critic_steps=row["critic_updates"],
+                    effective_actor_epochs=uses/actions, sample_reuse_counts=hist,
+                    kl_stop=row["kl_stop"], max_checked_kl=max(m["kl"] for m in policy),
+                    accepted_kl=np.average([m["kl"] for m in accepted], weights=[m["n"] for m in accepted]) if uses else None,
+                    accepted_clip_fraction=np.average([m["clip_fraction"] for m in accepted], weights=[m["n"] for m in accepted]) if uses else None,
+                    mean_grad_norm=np.mean(norms) if norms else None,
+                    success_segment_uses=row["successful_segment_actor_samples"],
+                    success_grad_norm_sum=masses[0], other_grad_norm_sum=masses[1],
+                    successes=row["precise_success"], ended=row["ended"]))
+        write(dest / "round_results.csv", comparison)
 
 
 def results(*, budget50=False):
@@ -422,9 +477,9 @@ def results(*, budget50=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("init", "offline", "results", "budget50-results", "critic-init", "critic-results"))
+    parser.add_argument("stage", choices=("init", "offline", "results", "budget50-results", "critic-init", "critic-results", "actor-epochs-init", "actor-epochs-results"))
     args = parser.parse_args()
-    if args.stage in ("results", "budget50-results", "critic-init", "critic-results"):
+    if args.stage in ("results", "budget50-results", "critic-init", "critic-results", "actor-epochs-init", "actor-epochs-results"):
         from isaaclab.app import AppLauncher
 
         app = AppLauncher(
@@ -432,8 +487,10 @@ if __name__ == "__main__":
         ).app
         if args.stage == "critic-init":
             initialize_critic_study()
-        elif args.stage == "critic-results":
-            critic_results()
+        elif args.stage == "actor-epochs-init":
+            initialize_actor_epochs()
+        elif args.stage in ("critic-results", "actor-epochs-results"):
+            critic_results(actor_epochs=args.stage == "actor-epochs-results")
         else:
             results(budget50=args.stage == "budget50-results")
         app.close()

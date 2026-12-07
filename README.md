@@ -2154,3 +2154,24 @@ C 的四段保持进度分别只有 30、24、16、7 个动作；最后一段 7 
 | 增强 Critic、成功 +10，第 10 轮 | 0/8 | 0/7 | −0.094 | 0.134→0.534 | 0.207→0.580 | 0/1,785 |
 
 原 B 的 36086、36090 分别在第 46、40 个动作精密成功；新策略失去这两例，没有新增成功。七个真实策略回合均到 255 步时限，均曾进入轴向容差，末态越过目标 0.229–0.338 mm；动作后归档的最大保持计数均为零。首次进入轴向容差前后各最多十个动作，新 Actor 的归一化平均 Z 命令均约 −0.0059。36082（初始 Y −0.191 mm）和 36090（+0.141 mm）的前十步 Plug 目标平均 Y 增量同为正（+0.0190、+0.0176 mm/步）。横向与旋转首十步目标投影向内比例平均为 52.9%、50.0%，原 B 为 32.9%、17.1%。早期命令方向的变化没有形成可持续的多轴协同；未启用预留独立 seed。该组合实验改善了常见状态的价值拟合，在这组固定回归上未增加成功经验的利用率或装配成功率；三个修改的单独作用仍未区分。
+
+## Actor mini epochs 单因素对照
+
+`oracle-bridge-actor-epoch4-v1` 继承 `oracle-bridge-critic-success10-v1/round_00.pt` 的全部初始权重、两套空 Adam、64 个动作随机流和下一 reset seed。每批约 4096 个真实动作。Actor 与 Critic 分别读取 checkpoint 的 `update_schedule` 中各自的 minibatch、epochs 和 LR。本分支 Actor 为 64 / 4 / 3e−5，Critic 为 64 / 4 / 3e−4。历史对照的 Actor 为 64 / 1 / 3e−5。旧 checkpoint 从原配置读取；没有单列 Critic epochs 的旧实验按 1 处理。
+
+每批固定行为 log-prob、旧价值、一次 GAE 得到的优势与未标准化 return。沿用对照片段洗牌顺序，各遍重复该顺序。Actor 在每个 minibatch 更新前检查六维高斯 KL，超过 0.015 即丢弃该次梯度并结束本批所有剩余 Actor 更新。Critic 独立完成四遍。实际 Actor epoch 按成功执行梯度更新的样本使用次数除以实采动作数计算；复用直方图按每条原始动作被使用 0 至 4 次计数。
+
+在项目根目录和 `pose2insert` 环境内运行。首次初始化后，恢复只需执行同一训练命令。
+
+```bash
+n="$HOME/.cache/pose_while_inserting/joint-ppo/oracle-bridge-actor-epoch4-v1"
+base=(--headless --enable_cameras "--kit_args=--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+      --execution-mode bounded-reference --progress-reward --privileged-actor --success-terminal
+      --reward-profile pose-progress-success10 --reset-distribution bridge)
+python scripts/bridge_exploration.py actor-epochs-init
+python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-train --train-dir "$n" --resume --num-envs 64 --rollouts 10 --rollout-actions 4096 --online-batch 8 --fragment-batch 4
+python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-evaluate --checkpoint "$n/round_10.pt" --eval-seeds 36081 36086 36082 36083 36085 36087 36084 36090 --result-dir "$n/eval10"
+python scripts/bridge_exploration.py actor-epochs-results
+```
+
+`round_results.csv` 并列两组逐轮实际复用次数、停更位置、已应用 minibatch 的 KL 与裁剪比例、成功片段的梯度范数和。`updates.csv` 保留每个 minibatch 的记录。`critic_fit.csv` 按状态与 Critic epoch 记录在批拟合，`fixed_results.csv` 按 seed 对照首次进入轴向容差前后最多十步的归一化 Z 动作。

@@ -51,6 +51,35 @@ class Config:
     velocity_rad_s: float = 2.0
 
 
+@dataclass(frozen=True)
+class UpdateSchedule:
+    actor_minibatch: int
+    actor_epochs: int
+    actor_lr: float
+    critic_minibatch: int
+    critic_epochs: int
+    critic_lr: float
+
+    @classmethod
+    def from_checkpoint(cls, cfg, saved=None):
+        saved = saved or {}
+        if "update_schedule" in saved:
+            return cls(**saved["update_schedule"])
+        # Earlier checkpoints stored one shared minibatch and, for the critic study,
+        # a separate critic epoch count. No network/reward profile lookup is required.
+        return cls(cfg.minibatch, 1, cfg.actor_lr, cfg.minibatch,
+                   saved.get("critic_epochs", 1), cfg.value_lr)
+
+    def __post_init__(self):
+        for size in (self.actor_minibatch, self.critic_minibatch):
+            if size < BPTT or size % BPTT:
+                raise ValueError(f"Minibatch must be a positive multiple of the {BPTT}-step fragment size")
+        if min(self.actor_epochs, self.critic_epochs) < 1:
+            raise ValueError("Epoch counts must be positive")
+        if not all(math.isfinite(v) and v > 0 for v in (self.actor_lr, self.critic_lr)):
+            raise ValueError("Learning rates must be finite and positive")
+
+
 def easy_config(cfg):
     return replace(cfg, actor_lr=3e-5, initial_log_std=math.log(.05))
 
@@ -720,7 +749,7 @@ def check_terminal_rollout(episodes, actor, critic, c, first):
                 return_by_score=[group_stats(score<=np.median(score)), group_stats(score>np.median(score))])
 
 
-def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_prefix=True, parallel_training=False, gradient_probe=True, prefix_width=1, fragment_width=2, timing=None, target_kl=None, privileged=False):
+def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_prefix=True, parallel_training=False, gradient_probe=True, prefix_width=1, fragment_width=2, timing=None, target_kl=None, privileged=False, schedule=None):
     enc, dec, actor, critic = models
     joint_opt, value_opt = opts
     enc.train(not privileged)
@@ -729,7 +758,13 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
     terminal_run = privileged and getattr(episodes[0], "success_terminal", False)
     if terminal_run:
         advantage_diagnostics.update(check_terminal_rollout(episodes, actor, critic, c, round_id == 1))
-    # One epoch over actions. Contiguous fragments stay within their own physical reset.
+    # Shuffle the real fragments once, as in the single-epoch control. Extra epochs
+    # consume no rollout RNG and keep the old policy and value targets fixed.
+    if schedule is None:
+        schedule = replace(UpdateSchedule.from_checkpoint(c), actor_lr=joint_opt.param_groups[-1]['lr'],
+                           critic_lr=value_opt.param_groups[0]['lr'])
+    joint_opt.param_groups[-1]["lr"] = schedule.actor_lr
+    value_opt.param_groups[0]["lr"] = schedule.critic_lr
     chunks = [
         (e, t, min(t + BPTT, len(e.transitions)))
         for e in episodes
@@ -748,19 +783,20 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
     joint_steps = joint_samples = kl_skipped = 0
     kl_stop = None
     distribution_log = []
-    for offset in range(0, len(chunks), c.minibatch // BPTT):
+    actor_width = schedule.actor_minibatch // BPTT
+    groups = [chunks[j:j+actor_width] for j in range(0, len(chunks), actor_width)]
+    group_sizes = [sum(t-s for _, s, t in group) for group in groups]
+    n_actions = sum(group_sizes)
+    passes = [0] * schedule.actor_epochs
+    visits = [0] * len(groups)
+    for visit in range(schedule.actor_epochs * len(groups)):
+        epoch, index = divmod(visit, len(groups))
         with region("minibatch"):
-            group = chunks[offset : offset + c.minibatch // BPTT]
-            size = sum(end - start for _, start, end in group)
+            group, size = groups[index], group_sizes[index]
             joint_opt.zero_grad()
-            value_opt.zero_grad()
             used = 0
             states = {}
-            if kl_stop is not None:
-                from .parallel_update import critic_backward
-                critic_backward(group, critic, models[:3], None, timing)
-                kl_skipped += size
-            if shared_prefix and kl_stop is None and not privileged:
+            if shared_prefix and not privileged:
                 with region("prefix"):
                     if timing:
                         timing.use("prefix")
@@ -770,8 +806,7 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
                     else:
                         states = prefix_states(group, renderer, enc, dec)
             stats = [] if target_kl is not None else None
-            if privileged and kl_stop is None:
-                from .parallel_update import critic_backward
+            if privileged:
                 # Frozen z depends only on the archived images and actual action history.
                 records = [(e, t) for e, start, end in group for t in range(start, end)]
                 z = torch.stack([e.transitions[t]['frozen_z'] for e,t in records])
@@ -795,10 +830,9 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
                 objective = loss.detach().item()
                 metrics.extend((objective, np.nan, np.nan, np.nan, v) for v in ratio.detach().tolist())
                 used = len(records)
-                critic_backward(group, critic, models[:3], None, timing)
-            elif parallel_training and kl_stop is None:
+            elif parallel_training:
                 from .parallel_update import backward_group
-                used = backward_group(group, states, models, renderer, sdf, c, size, metrics, audit, width=fragment_width, timing=timing, excluded=replay_excluded, distribution_stats=stats)
+                used = backward_group(group, states, models, renderer, sdf, c, size, metrics, audit, width=fragment_width, timing=timing, excluded=replay_excluded, distribution_stats=stats, include_critic=False)
                 if timing:
                     timing.use("optimizer")
             for e, start, end in (() if parallel_training else group):
@@ -855,65 +889,56 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
                     if pi:
                         (torch.stack(pi).sum() / size + torch.stack(aux).sum() / size).backward()
                         used += len(pi)
-                with region("critic_backward"):
-                    ids = slice(start, end)
-                    dev = d["low"].device
-                    v = critic(
-                        d["low"][ids],
-                        *(as_tensor(d[k][ids], dev) for k in critic_fields(d)),
-                    )
-                    target = as_tensor([r["ret"] for r in e.transitions[ids]], dev)
-                    ((v - target).square().sum() / size).backward()
             if stats:
                 data = np.asarray(stats)
                 kls, ratios = data[:, 0], data[:, 1]
                 if not np.isfinite(data).all():
                     raise FloatingPointError("Nonfinite policy replay")
-                row = dict(minibatch=len(distribution_log)+1, n=used, kl=float(kls.mean()),
+                row = dict(epoch=epoch+1, epoch_minibatch=index+1, minibatch=len(distribution_log)+1, n=used, kl=float(kls.mean()),
                            clip_fraction=float((abs(ratios-1)>c.clip).mean()),
                            max_abs_logp_delta=float(np.abs(np.log(ratios)).max()),
                            ratio_min=float(ratios.min()), ratio_max=float(ratios.max()),
                            std=data[:, 2:].mean(0).tolist())
-                if offset == 0 and round_id == 1 and row['max_abs_logp_delta'] > .001:
+                if visit == 0 and round_id == 1 and row['max_abs_logp_delta'] > .001:
                     raise RuntimeError(f"Behavior replay mismatch before first update: {row}")
                 distribution_log.append(row)
                 if row['kl'] > 1.5 * target_kl:
                     kl_stop = row['minibatch']
                     joint_opt.zero_grad(set_to_none=True)
-                    kl_skipped += used
-                    used = 0
+                    kl_skipped = schedule.actor_epochs*n_actions - joint_samples - sum(replay_excluded.values())
+                    break
             if used:
                 if study:
                     study.actor_step(actor, winning_grad, sum(winning))
                 joint_samples += used
-                torch.nn.utils.clip_grad_norm_(
+                passes[epoch] += used
+                visits[index] += 1
+                norm = torch.nn.utils.clip_grad_norm_(
                     [*enc.parameters(), *dec.parameters(), *actor.parameters()],
                     c.grad_limit,
                     error_if_nonfinite=True,
                 )
+                if stats:
+                    row["actor_grad_norm"] = float(norm)
                 joint_opt.step()
                 joint_steps += 1
+    from .parallel_update import critic_backward
+    critic_width = schedule.critic_minibatch // BPTT
+    for _ in range(schedule.critic_epochs):
+        for offset in range(0, len(chunks), critic_width):
+            group = chunks[offset:offset + critic_width]
+            value_opt.zero_grad()
+            critic_backward(group, critic, models[:3], audit, timing)
             norm = torch.nn.utils.clip_grad_norm_(critic.parameters(), c.grad_limit, error_if_nonfinite=True)
             if study:
                 study.norms.append(norm.item())
-            if timing:
-                timing.use("critic")
             with region("critic_step"):
                 value_opt.step()
-            if timing:
-                timing.use("optimizer")
-    if study:
-        from .parallel_update import critic_backward
-        study.measure(critic, c.grad_limit)
-        for _ in range(3):
-            for offset in range(0, len(chunks), c.minibatch // BPTT):
-                group = chunks[offset:offset + c.minibatch // BPTT]
-                value_opt.zero_grad()
-                critic_backward(group, critic, models[:3], None, timing)
-                norm = torch.nn.utils.clip_grad_norm_(critic.parameters(), c.grad_limit, error_if_nonfinite=True)
-                study.norms.append(norm.item())
-                value_opt.step()
+        if study:
             study.measure(critic, c.grad_limit)
+    if timing:
+        timing.use("optimizer")
+    if study:
         advantage_diagnostics.update(critic_fit_epochs=study.epochs, advantage_credit=study.credit,
             successful_segment_actor_samples=study.winner_samples,
             actor_gradient_norm_sums_success_other=study.gradient_masses.tolist())
@@ -926,7 +951,10 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
         replayed=len(m),
         replay_exclusion_reasons=dict(replay_excluded),
         joint_steps=joint_steps,
-        minibatches=math.ceil(len(chunks) / (c.minibatch // BPTT)),
+        minibatches=len(groups),
+        actor_epoch_samples=passes,
+        effective_actor_epochs=joint_samples/n_actions,
+        update_schedule=asdict(schedule),
         actor_loss=m[:, 0].mean(),
         Lp=m[:, 1].mean(),
         LR=m[:, 2].mean(),
@@ -942,7 +970,12 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
     if target_kl is not None:
         result.update(target_kl=target_kl, minibatch_policy=distribution_log,
                       kl_stop=kl_stop, joint_samples=joint_samples, kl_skipped=kl_skipped)
-        assert result['actions'] == joint_samples + kl_skipped + sum(replay_excluded.values())
+        assert schedule.actor_epochs * n_actions == joint_samples + kl_skipped + sum(replay_excluded.values())
+    if privileged:
+        histogram = [sum(n for n, v in zip(group_sizes, visits) if v == k)
+                     for k in range(schedule.actor_epochs+1)]
+        assert sum(histogram) == n_actions and sum(k*n for k,n in enumerate(histogram)) == joint_samples
+        result["sample_reuse_counts"] = histogram
     if "dense_reward_weighted" in episodes[0].transitions[0]:
         result.update(value_fit(critic, episodes))
     print("UPDATE", result, flush=True)
