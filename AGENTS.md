@@ -181,3 +181,5 @@ Plug 原点动作消融使用独立目录 `oracle-bridge-plug-action-v1`，从 1
 
 `oracle-bridge-plug-action-alignment-v1` 使用原 Plug-centric 第 0 轮初始化和 `--reward-profile joint-alignment`。首帧已对齐消费、连续五个安全子步、同动作安全优先、跨 rollout 延续。中间事件与严格 Success 分别计数。原 Plug-centric 使用历史 `pose-progress-success10` 配置，作为十轮等预算对照。
 联合对齐消融已完成十轮与固定八 seed 评估。41,255 个实采动作，57 个回合挣得中间奖励，5/139 个完结回合严格成功；其中 3 个先领奖再成功。确定性回归 0/8（交接后 0/7），所有交接末态轴向合格，仍未同时纠正横向和旋转。完整结果及诊断定义见 README。
+
+alignment 第十轮的反馈归因已完成。离线入口为 `scripts/feedback_00015.py actor`，两个指定 bridge seed 的短物理诊断使用确定性评估入口的 `--oracle-control plug-pulses`。原始结果存于 alignment 实验的 `feedback-response-v1/`。解读时分别使用 Actor 原始 Plug 命令、含有界参考的目标、绝对实测运动和同 seed 零动作背景。两个 seed 上均未检出孔壁载荷；局部输入换符号和物理脉冲的覆盖范围见 README。

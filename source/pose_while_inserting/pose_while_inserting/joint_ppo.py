@@ -1481,6 +1481,10 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
     for k, m in zip(("encoder", "decoder", "actor", "critic"), models):
         m.load_state_dict(weights[k])
         m.eval()
+    if evaluation and env.oracle_control == "plug-pulses":
+        from .feedback_pulses import run_pulses
+        run_pulses(env, requested_seeds, CACHE, checkpoint)
+        return
     if execution_comparison:
         from .execution_check import compare
         compare(env, models, renderer, library, extractor, bg, checkpoint, requested_seeds, CACHE,

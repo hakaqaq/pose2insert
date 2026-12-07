@@ -15,7 +15,7 @@ def main():
     parser.add_argument('--fragment-batch', type=int, default=4)
     parser.add_argument('--success-terminal', action='store_true', help='Terminate on the first precise success substep')
     parser.add_argument('--evaluate-continuing-policy', action='store_true', help='Explicitly evaluate continuing-task weights under success termination')
-    parser.add_argument('--oracle-control', choices=('align','zero','axial','retreat'), help='Fixed true-state feasibility controls for terminal evaluation')
+    parser.add_argument('--oracle-control', choices=('align','zero','axial','retreat','plug-pulses'), help='Fixed true-state feasibility controls for terminal evaluation')
     parser.add_argument('--oracle-batch', action='store_true', help='Archive one privileged behavior batch and stop before optimization')
     parser.add_argument('--privileged-actor', action='store_true', help='Use live simulator in-hand pose and frozen causal RGB encoder for Actor PPO/evaluation')
     parser.add_argument('--warm-start', help='Initialize all four networks from an explicit progress checkpoint')
