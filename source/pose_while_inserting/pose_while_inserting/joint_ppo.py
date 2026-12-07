@@ -112,7 +112,9 @@ def norm_pose(p, scale):
 
 
 class Actor(nn.Module):
-    def __init__(self, c, reference_policy=False):
+    PLUG_PROFILE = "precision-plug-error"
+
+    def __init__(self, c, reference_policy=False, observation_profile="legacy"):
         super().__init__()
         self.cfg = c
         self.observation_profile = "legacy"
@@ -121,12 +123,24 @@ class Actor(nn.Module):
             torch.tensor([c.err_m / .001] * 3 + [1.] + [1 / math.sin(math.radians(.5))] * 3),
             persistent=False,
         )
-        self.head = mlp([169 + (6 if reference_policy else 0), 256, 256, 128, 6])
+        plug_error = observation_profile == self.PLUG_PROFILE
+        if plug_error and not reference_policy:
+            raise ValueError("Plug error profile requires the 175-D reference policy inputs")
+        self.head = mlp([169 + 6 * reference_policy + 6 * plug_error, 256, 256, 128, 6])
+        self.set_observation_profile(observation_profile)
+        if plug_error:
+            from .automate_00015 import SceneConfig
+            goal = SceneConfig()
+            self.register_buffer("assembly_goal", torch.tensor((*goal.target_pos, *goal.target_quat)), persistent=False)
+            self.register_buffer("plug_scale", torch.tensor([.00015, .00015, .00020] + [math.radians(.25)] * 3),
+                                 persistent=False)
         self.log_std = nn.Parameter(torch.full((6,), c.initial_log_std))
 
     def set_observation_profile(self, name):
-        if name not in ("legacy", "precision"):
+        if name not in ("legacy", "precision", self.PLUG_PROFILE):
             raise ValueError(f"Unknown Actor geometry profile {name!r}")
+        if (name == self.PLUG_PROFILE) != (self.head[0].in_features == 181):
+            raise ValueError("Actor head width and observation profile disagree")
         self.observation_profile = name
 
     @torch.no_grad()
@@ -145,7 +159,7 @@ class Actor(nn.Module):
         err = torch.cat((goal[:, :3] - tcp[:, :3], quat_mul(qi, quat_conjugate(quat(tcp[:, 3:])))), dim=1)
         c = self.cfg
         explicit_error = norm_pose(err, c.err_m)
-        if self.observation_profile == "precision":
+        if self.observation_profile in ("precision", self.PLUG_PROFILE):
             explicit_error = explicit_error * self.precision_error_scale
         u = torch.cat(
             (
@@ -160,10 +174,27 @@ class Actor(nn.Module):
         )
         return u, goal
 
-    def forward(self, z, low, pose, reference_error=None):
+    def plug_error(self, tcp, pose):
+        # T_goal^{-1} T_F_TCP T_TCP_P, evaluated with the pose supplied to the policy.
+        tcp_q = quat(tcp[:, 3:])
+        plug_p = tcp[:, :3] + quat_apply(tcp_q, pose[:, :3])
+        goal_inv_q = quat_conjugate(self.assembly_goal[3:].expand_as(tcp_q).contiguous())
+        delta_p = quat_apply(goal_inv_q, plug_p - self.assembly_goal[:3])
+        delta_q = quat(quat_mul(goal_inv_q, quat_mul(tcp_q, quat(pose[:, 3:]))))
+        v = delta_q[:, 1:]
+        half_angle = torch.atan2(v.norm(dim=1, keepdim=True), delta_q[:, :1])
+        rotvec = 2 * v / torch.sinc(half_angle / math.pi)
+        return torch.cat((delta_p, rotvec), dim=1) / self.plug_scale
+
+    def policy_input(self, z, low, pose, reference_error=None):
         u, _ = self.geometry_input(low, pose)
         inputs = (z, u) if reference_error is None else (z, u, reference_error)
-        return self.head(torch.cat(inputs, 1))
+        if self.observation_profile == self.PLUG_PROFILE:
+            inputs += (self.plug_error(low[:, 7:14], pose),)
+        return torch.cat(inputs, 1)
+
+    def forward(self, z, low, pose, reference_error=None):
+        return self.head(self.policy_input(z, low, pose, reference_error))
 
     def dist(self, mean):
         return torch.distributions.Normal(mean, self.log_std.clamp(-5.0, 1.0).exp())
@@ -1242,7 +1273,16 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
     rng = np.random.default_rng(c.seed)
     dev = env.robot.device
     pc, enc, dec = load_model(DIRECTORY, "stability_temporal_best.pt", dev)
-    actor, critic = Actor(c, env.reference_policy).to(dev), Critic(c, env.reference_policy, env.reward_profile == "pose-progress-success10").to(dev)
+    saved = None
+    if evaluation:
+        saved = torch.load(checkpoint, map_location=dev, weights_only=True)
+    elif fast and rollout_budget and rollout_budget[4]:
+        saved = torch.load(CACHE / "joint.pt", map_location=dev, weights_only=True)
+    elif fast and training_paths and training_paths[1]:
+        saved = torch.load(Path(training_paths[1]).expanduser(), map_location=dev, weights_only=True)
+    profile = saved.get("actor_observation_profile", "legacy") if saved else "legacy"
+    actor = Actor(c, env.reference_policy, profile).to(dev)
+    critic = Critic(c, env.reference_policy, env.reward_profile == "pose-progress-success10").to(dev)
     models = (enc, dec, actor, critic)
     renderer = CandidateRenderer(dev)
     with np.load(Path(__file__).with_name("data") / "inhand_00015.npz") as f:
@@ -1268,7 +1308,7 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
         joint, val = optimizers(models, c)
         if fast:
             from .fast_parallel import run_batches
-            return run_batches(slots,models,(joint,val),renderer,library,extractor,bg,c,rng,rollout_budget,training_paths=training_paths)
+            return run_batches(slots,models,(joint,val),renderer,library,extractor,bg,c,rng,rollout_budget,training_paths=training_paths,saved=saved)
         if parallel:
             from .parallel_train import train
             return train(slots, models, (joint, val), renderer, library, extractor, bg, c, rng)
@@ -1358,7 +1398,7 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
             )
             tmp.replace(CACHE / "joint.pt")
         return
-    weights = torch.load(checkpoint if evaluation else CACHE / "joint.pt", map_location=dev, weights_only=True)
+    weights = saved if evaluation else torch.load(CACHE / "joint.pt", map_location=dev, weights_only=True)
     models[2].set_observation_profile(weights.get("actor_observation_profile", "legacy"))
     if evaluation:
         if weights.get("reward_config", {}).get("profile", "sdf-progress") != env.reward_profile:

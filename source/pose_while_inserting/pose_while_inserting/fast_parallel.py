@@ -22,7 +22,7 @@ from .parallel_train import SOURCE, optimizer_step, plain, eval_geometry
 
 
 def run_batches(
-    slots, models, opts, renderer, library, extractor, bg, cfg, rng, rollout_budget=None, *, training_paths=None
+    slots, models, opts, renderer, library, extractor, bg, cfg, rng, rollout_budget=None, *, training_paths=None, saved=None
 ):
     n = len(slots)
     dev = slots[0].robot.device
@@ -66,11 +66,8 @@ def run_batches(
             raise ValueError("Warm-start training needs a separate unused result directory")
     if training and destination.exists() and not resume_saved:
         raise FileExistsError(f"Use --resume to continue {destination}")
-    saved = torch.load(
-        destination if resume_saved else p.JOINT_CACHE / source,
-        map_location=dev,
-        weights_only=True,
-    )
+    if saved is None:
+        saved = torch.load(destination if resume_saved else p.JOINT_CACHE / source, map_location=dev, weights_only=True)
     models[2].set_observation_profile(saved.get("actor_observation_profile", "legacy"))
     if saved.get("reward_config", {}).get("profile", "sdf-progress") != slots[0].reward_profile:
         raise ValueError("Training reward profile differs from checkpoint")

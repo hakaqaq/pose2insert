@@ -93,6 +93,122 @@ ACTOR_MB256 = ROOT / "oracle-bridge-actor-minibatch256-v1"
 CRITIC_SUCCESS10 = ROOT / "oracle-bridge-critic-success10-v1"
 
 
+ACTOR_PLUG = ROOT / "oracle-bridge-actor-plug-error-v1"
+
+
+def plug_frames(state, folder):
+    from actor_scale_00015 import load_frames
+    from pose_while_inserting import joint_ppo as p
+    _, enc, _ = p.load_model(p.DIRECTORY, "stability_temporal_best.pt", "cuda")
+    enc.load_state_dict(state["encoder"])
+    return load_frames(folder, enc.eval().requires_grad_(False))
+
+
+def archive_actor(state):
+    from pose_while_inserting import joint_ppo as p
+    actor = p.Actor(p.Config(**state["config"]), True, state["actor_observation_profile"]).cuda().eval()
+    actor.load_state_dict(state["actor"])
+    return actor
+
+
+def archive_inputs(data):
+    import torch
+    return [torch.as_tensor(data[k], device="cuda", dtype=torch.float32) for k in ("z", "low", "pose", "ref")]
+
+
+def initialize_plug_actor():
+    import torch
+    from oracle_00015 import assembly
+    from pose_while_inserting import joint_ppo as p
+    from pose_while_inserting.critic_study import critic_context
+
+    src = ACTOR_MB256 / "round_00.pt"
+    dest = ACTOR_PLUG
+    path = dest / "round_00.pt"
+    if path.exists() or (dest / "joint.pt").exists():
+        raise FileExistsError(dest)
+    state = torch.load(src, weights_only=True, map_location="cpu")
+    cfg = p.Config(**state["config"])
+    assert p.UpdateSchedule.from_checkpoint(cfg, state) == p.UpdateSchedule(256, 4, 3e-5, 64, 4, 3e-4)
+    assert state["round"] == 0 and state["actor_observation_profile"] == "precision"
+    assert state["success_reward_weight"] == 10 and state["critic_state_dim"] == 49
+    assert not any(state[k]["state"] for k in ("joint_optimizer", "value_optimizer"))
+    old = archive_actor(state)
+    state["actor"]["head.0.weight"] = torch.nn.functional.pad(state["actor"]["head.0.weight"], (0, 6))
+    state.update(actor_observation_profile=p.Actor.PLUG_PROFILE, experiment=dest.name, source=str(src))
+    new = archive_actor(state)
+    data = plug_frames(state, ACTOR_MB256 / "eval10")
+    z, low, pose, ref = archive_inputs(data)
+    pre = torch.as_tensor(data["pre"], device=z.device)
+    with torch.no_grad():
+        a, b = old(z, low, pose, ref), new(z, low, pose, ref)
+        errors = dict(n=len(z), mean=(a-b).abs().max().item(), action=(a.tanh()-b.tanh()).abs().max().item(),
+                      logp=(old.logprob(a, pre)-new.logprob(b, pre)).abs().max().item())
+        assert max(errors[k] for k in ("mean", "action", "logp")) < 1e-4
+        error = new.plug_error(low[:, 7:14], pose).cpu().numpy()
+        # 00015 CAD goal is identity in F. Independent matrix/SciPy check on these frames.
+        oracle = critic_context(assembly(data["tf"], data["pose"]), np.zeros(len(z)), data["t"])[:, :6]
+        errors["geometry_max_abs"] = float(np.abs(error-oracle).max())
+        np.testing.assert_allclose(error, oracle, atol=.002, rtol=0)
+    # The identity rotation is common near success. Check the log map there as well.
+    tcp = torch.tensor([[0., 0., 0., 1., 0., 0., 0.]], dtype=torch.double, device=z.device)
+    actor64 = new.double()
+    probe = tcp.clone().requires_grad_()
+    assert torch.autograd.gradcheck(lambda x: actor64.plug_error(tcp, x), (probe,))
+    state["plug_initial_check"] = errors
+    dest.mkdir(exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    torch.save(state, tmp)
+    tmp.replace(path)
+    (dest / "joint.pt").symlink_to(path.name)
+    print("PLUG_INITIAL", src, errors, flush=True)
+
+
+def plug_diagnostics():
+    import torch
+    from actor_scale_00015 import AXES, direction_rows
+
+    weights = torch.load(ACTOR_PLUG / "round_10.pt", map_location="cpu", weights_only=True)
+    baseline = torch.load(ACTOR_MB256 / "round_10.pt", map_location="cpu", weights_only=True)
+    actors = [("actor175", archive_actor(baseline)), ("actor181", archive_actor(weights))]
+    directions, features = [], []
+    for origin, folder in (("actor175", ACTOR_MB256), ("actor181", ACTOR_PLUG)):
+        data = plug_frames(weights, folder / "eval10")
+        for name, actor in actors:
+            x = actor.policy_input(*archive_inputs(data)).detach().requires_grad_()
+            action = actor.head(x).tanh()
+            commands = action.detach().cpu().numpy()
+            if name == origin:
+                np.testing.assert_allclose(commands, data["act"], atol=2e-5, rtol=0)
+            for window, take in (("all", slice(None)), ("first10", data["t"] < 10)):
+                sample = {k: v[take] for k, v in data.items()}
+                directions.extend(direction_rows(origin + "_" + window, name, sample, commands[take]))
+            if name != "actor181":
+                continue
+            jac = torch.stack([torch.autograd.grad(action[:, i].sum(), x, retain_graph=i < 5)[0][:, -6:]
+                               for i in range(6)], dim=1)
+            with torch.no_grad():
+                w = actor.head[0].weight[:, -6:]
+                err = x[:, -6:]
+                centered = err - err.mean(0)
+                hidden = centered @ w.T
+                masked = x.clone()
+                masked[:, -6:] = err.mean(0)
+                diff = action - actor.head(masked).tanh()
+                features.append(dict(dataset=origin, feature="all", n=len(err), weight_norm=w.norm().item(),
+                    centered_hidden_rms=hidden.norm(dim=1).square().mean().sqrt().item(),
+                    all_inputs_centered_hidden_rms=((x-x.mean(0)) @ actor.head[0].weight.T).norm(dim=1).square().mean().sqrt().item(),
+                    **{f"center_to_mean_action_rms_{a}": v for a, v in zip(AXES, diff.square().mean(0).sqrt().tolist())}))
+                for j, axis in enumerate(AXES):
+                    derivative = jac[:, :, j]
+                    features.append(dict(dataset=origin, feature=axis, n=len(err), weight_norm=w[:,j].norm().item(),
+                        centered_hidden_rms=(centered[:,j].square().mean().sqrt()*w[:,j].norm()).item(),
+                        **{f"slope_{a}": v for a, v in zip(AXES, derivative.mean(0).tolist())},
+                        **{f"slope_rms_{a}": v for a, v in zip(AXES, derivative.square().mean(0).sqrt().tolist())}))
+    write(ACTOR_PLUG / "plug_response.csv", directions)
+    write(ACTOR_PLUG / "plug_features.csv", features)
+
+
 def initialize_actor_study(minibatch_study=False):
     from dataclasses import asdict, replace
     import torch
@@ -297,6 +413,12 @@ def evaluation_rows(folder, task, *, compare_pose_progress=False, success10_comp
                 inside = (costs[1:] < .5).all(1)
                 row.update(inside_frames=int(inside.sum()), max_hold_ticks=int(ar["settled_ticks"].max()))
                 reached = np.flatnonzero(abs(z[:-1]) < .00020)
+                for label, mask in (("in_band", abs(z[:-1]) < .00020), ("past_goal", z[:-1] < 0),
+                                    ("past_band", z[:-1] < -.00020)):
+                    row[label+"_n"] = int(mask.sum())
+                    if mask.any():
+                        row[label+"_mean_z"] = float(actions[mask, 2].mean())
+                        row[label+"_positive_z"] = int((actions[mask, 2] > 0).sum())
                 if reached.size:
                     first = int(reached[0])
                     row["first_axial_frame"] = first
@@ -322,7 +444,9 @@ def critic_results(actor_study=None):
     episodes = []
     folders = [("initial", SOURCE.parent / "before"), ("B10", B / "eval10"), ("new10", dest / "eval10")]
     if actor_study:
-        if actor_study == "actor-minibatch-results":
+        if actor_study == "actor-plug-results":
+            paired = (("actor175", ACTOR_MB256), ("actor181", ACTOR_PLUG))
+        elif actor_study == "actor-minibatch-results":
             paired = (("mb64", ACTOR_EPOCHS), ("mb256", ACTOR_MB256))
         else:
             paired = (("actor1", CRITIC_SUCCESS10), ("actor4", ACTOR_EPOCHS))
@@ -494,7 +618,7 @@ def results(*, budget50=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     sim_stages = ("results", "budget50-results", "critic-init", "critic-results", "actor-epochs-init",
-                  "actor-epochs-results", "actor-minibatch-init", "actor-minibatch-results")
+                  "actor-epochs-results", "actor-minibatch-init", "actor-minibatch-results", "actor-plug-init", "actor-plug-results")
     parser.add_argument("stage", choices=("init", "offline", *sim_stages))
     args = parser.parse_args()
     if args.stage in sim_stages:
@@ -505,10 +629,14 @@ if __name__ == "__main__":
         ).app
         if args.stage == "critic-init":
             initialize_critic_study()
+        elif args.stage == "actor-plug-init":
+            initialize_plug_actor()
         elif args.stage in ("actor-epochs-init", "actor-minibatch-init"):
             initialize_actor_study(minibatch_study=args.stage == "actor-minibatch-init")
-        elif args.stage in ("critic-results", "actor-epochs-results", "actor-minibatch-results"):
+        elif args.stage in ("critic-results", "actor-epochs-results", "actor-minibatch-results", "actor-plug-results"):
             critic_results(actor_study=args.stage if args.stage.startswith("actor-") else None)
+            if args.stage == "actor-plug-results":
+                plug_diagnostics()
         else:
             results(budget50=args.stage == "budget50-results")
         app.close()

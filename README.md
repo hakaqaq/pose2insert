@@ -2275,3 +2275,24 @@ python scripts/bridge_exploration.py actor-minibatch-results
 | 36090 | 联合 | 手部碰 Socket | 超时 | 255 | −1.132 / 0.625，1.170 |
 
 精密成功从 2/8 降至 1/8（交接后 2/7→1/7），七个交接回合等权的折扣回报从 1.413 降至 0.803。36083 的横向误差从 0.220 mm 降到 0.066 mm，保持计数达到 24 个物理子步。新策略没有触发手部碰撞保护，但六次到达时限时均已越过目标 1.13–1.43 mm。七回合首次进入轴向容差前后各最多十个动作的平均归一化 Z 为 −0.0108→−0.0106，对照为 −0.1126→−0.1053；两组进入后的窗口内均无正 Z 命令。减小下探幅度后，策略仍持续下探。末态横向和旋转误差的均值从 0.489 mm、0.863° 变为 0.542 mm、0.903°。更完整的样本复用和较低的裁剪比例没有带来固定集多轴装配成功率提升。这次比较为单训练随机流、八个开发回归 seed，保留所有交接失败。
+
+## Actor 显式 Plug 装配误差（175→181）
+
+`oracle-bridge-actor-plug-error-v1` 从 `oracle-bridge-actor-minibatch256-v1/round_00.pt` 继承四个网络、空 Adam、探索方差、随机状态和下一 reset seed。在 precision 的 175 个输入末尾追加六维，首层新增六列权重置零。checkpoint 的 `actor_observation_profile=precision-plug-error` 指定训练、概率重放和评估使用的输入；旧 precision 使用 175 维。共同的 Actor minibatch / epochs / LR 为 256 / 4 / 3e−5，Critic 为 64 / 4 / 3e−4，成功奖励为 +10。
+
+Actor 用动作前实测 TCP 与**本次传给 Actor 的手内 pose**组合出 `T_F_P`，左乘 CAD 装配目标的逆。在目标坐标系中，有符号 XYZ 分别除以 0.15、0.15、0.20 mm；相对旋转的最短 SO(3) Log 三分量除以 0.25°。四元数取单位长度并统一符号，sinc 形式在零转角处连续。本实验沿用 Oracle 路径；同一 Actor 接收 Decoder 估计时，六项随估计 pose 计算，保留 PyTorch 梯度。49 维 Critic 继续使用自己的原输入。
+
+在项目根目录的 `pose2insert` 环境中执行。初始化只需一次，训练命令从本实验最新完整 checkpoint 恢复。
+
+```bash
+n="$HOME/.cache/pose_while_inserting/joint-ppo/oracle-bridge-actor-plug-error-v1"
+base=(--headless --enable_cameras "--kit_args=--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+      --execution-mode bounded-reference --progress-reward --privileged-actor --success-terminal
+      --reward-profile pose-progress-success10 --reset-distribution bridge)
+python scripts/bridge_exploration.py actor-plug-init
+python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-train --train-dir "$n" --resume --num-envs 64 --rollouts 10 --rollout-actions 4096 --online-batch 8 --fragment-batch 4
+python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-evaluate --checkpoint "$n/round_10.pt" --eval-seeds 36081 36086 36082 36083 36085 36087 36084 36090 --result-dir "$n/eval10"
+python scripts/bridge_exploration.py actor-plug-results
+```
+
+`fixed_results.csv` 记录配对物理回合、同时合格帧和过目标后的 Z 命令。`plug_response.csv` 汇总两套末轮策略在相同归档观测上、按误差符号分组的确定性命令和 Plug 目标运动（包括旋转力臂和历史参考误差）。`plug_features.csv` 记录六列权重、样本中心化后的首层贡献、将该组输入替换为其样本均值后的动作变化，以及各动作对归一化特征的局部导数。交叉重放只做离线响应诊断。
