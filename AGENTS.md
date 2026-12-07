@@ -197,3 +197,5 @@ alignment 第十轮的反馈归因已完成。离线入口为 `scripts/feedback_
 冻结 18D 手内位姿阶段归因已完成，入口为 `scripts/pose_stage_diagnostic.py`。七个合法 seed 的首帧与 GT 轨迹 186 个动作前状态均从原 perception-ablation 归档重放。结果单列于 `oracle-bridge-task-relative18-v1/pose-stage-diagnostic-v1/`。解释候选排名时区分 RGB 提取区域与 CAD 几何接触区域；GT 或近 GT 初始化分支只作离线误差诊断。逐 seed 结果与复现命令见 README。
 
 冻结 RGB 同口径检索消融已完成，复现使用 `scripts/rgb_cad_retrieval.py` 和 `scripts/rgb_cad_summary.py`。七个合法 Bridge 首帧均离线评分原 2,528 项库，A/B/C/D 保持 Decoder 的几何 mask 通道。原检索加 RGB 终点重排为本次误差较小的冻结对照；四组严格位姿误差达标均为 0/7。逐候选、六轴局部探针及耗时见 18D 实验的 `rgb-consistent-retrieval-v1/` 和 README。
+
+仅微调 Decoder 的 E/F 监督实验已完成。复现入口为 `scripts/decoder_supervised.py` 的 audit、train、evaluate 和 `scripts/decoder_supervised_summary.py`。保留 B 为冻结基准。E/F 各 480 次更新，仅用原 validation split 选定第 384/192 步。三组在七个 Bridge 首帧与八个 test 首帧的 Top-8 中均无严格达标终点。逐候选三阶段、时序失跟、训练日志与独立 checkpoint 保存在 18D 实验的 `decoder-supervised-v1/`。
