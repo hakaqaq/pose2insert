@@ -165,3 +165,4 @@ B 分支预算验证使用 README 中的 `--bridge-budget-50 --resume --rollouts
 该预算验证已完成并停在 `round_50.pt`（累计 206,467 个动作）。第 20、50 轮固定验证均为 7/8 交接、2/8 精密成功，成功 seed 为 36086、36082。复核历史与新结果用 `bridge_exploration.py budget50-results`；预留泛化 seed 尚未使用。
 
 增强 Critic 组合实验按最新预算执行至累计第 10 轮，在第 5、10 轮保存。`oracle-bridge-critic-success10-v1` 使用 B 的第 0 轮、独立奖励 profile、49 维状态分支和四次 Critic epoch。评估用第 10 轮与 B 第 10 轮配对；核对同权重回报及首次事件布尔数。保持旧分支和所有原始评估。复现及诊断列见 README。
+增强 Critic 的十轮实验已完成，最终为 `oracle-bridge-critic-success10-v1/round_10.pt`。探索成功 2/140 个结束回合，固定评估成功 0/8（7 次交接全部超时），泛化 seed 未启用。所有轮、组、epoch 的价值拟合数据及同口径回报见实验目录；工作基线仍保留。

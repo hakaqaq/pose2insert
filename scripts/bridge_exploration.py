@@ -252,7 +252,8 @@ def evaluation_rows(folder, task, *, compare_pose_progress=False, success10_comp
             if compare_pose_progress:
                 if r.get("reward_profile") not in ("pose-progress", "pose-progress-success10"):
                     total = total + expected.sum(axis=1)
-                row["discounted_return_B"] = float((0.99 ** np.arange(len(actions))) @ total)
+                unit_success = total - ar["success_reward"] + (ar["success_reward"] > 0)
+                row["discounted_return_B"] = float((0.99 ** np.arange(len(actions))) @ unit_success)
             if success10_comparison:
                 event = ar["success_reward"] > 0
                 assert int(event.sum()) == int(row["success"])
