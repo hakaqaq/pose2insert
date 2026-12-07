@@ -2400,3 +2400,32 @@ TCP 原点回归成功 1/8（交接后 1/7），Plug 原点为 0/8（0/7）。�
 - **实际执行**。Plug 目标位移与下一帧真实位移的三维差范数均值为 0.0273 mm、旋转差为 0.0122°。这些误差混合了有限周期跟踪、接触和手内运动，不能单凭差值分配各项原因。实测策略在轴向到位前已给出很小的推进目标；训练和评估均未观察到限幅压缩探索。随机成功增多，但十轮预算下没有取得稳定的确定性多轴纠偏。
 
 逐轮结果在 `updates.csv`、`round_results.csv` 和 `group_results.csv`，逐 seed 结果在 `fixed_results.csv`；`action_eval_steps.csv` 保留动作前误差、目标及实际的有符号运动，`action_scaling.csv` 保留每轮 α 分布。训练和评估已结束。
+
+## 首次横向与旋转联合对齐奖励
+
+`oracle-bridge-plug-action-alignment-v1` 从 `oracle-bridge-plug-action-v1/round_00.pt` 继承四个网络、空 Adam、全局与逐槽随机状态和 seed 游标。两份初始 checkpoint 的差异为实验名、来源和奖励 profile。学习策略继续使用 175 维 precision 输入、Plug 原点动作和原 bridge 课程。
+
+在 CAD 装配目标坐标系，每个物理子步用真实 Plug 位姿检查横向误差 <0.18 mm、旋转测地角 <0.30°、有符号轴向残差在开区间 (−0.20, +0.80) mm 内、原物理保护及双侧有效夹持。连续 5 个合格子步首次达到门槛才产生待结算事件。动作结束且该动作安全时加 1；同动作稍后的保护失败会取消待发奖励。首帧几何已合格直接消费事件。连续计数、首次事件及其物理步号属于各自物理回合，随跨批回合延续。总奖励为原 SDF/SAPU 与三项位姿进展、Capture、严格 Success 加该项。严格成功仍需 24 个子步，合法成功结算 +10 并终止。
+
+此版本借鉴 Blind Precise Assembly 的一次性中间事件，以及 IndustReal 对部分插入的奖励设计。上述联合对齐几何和结算条件是 00015 的实验定义。IndustReal 的官方接合项在回合末步计算。[Blind Precise Assembly](https://arxiv.org/abs/2610.23849) · [IndustReal 官方实现](https://github.com/isaac-sim/IsaacGymEnvs/blob/aeed298638a1f7b5421b38f5f3cc2d1079b6d9c3/isaacgymenvs/tasks/industreal/industreal_task_pegs_insert.py#L377)
+
+### 归档与子步核对
+
+四类 bridge 既有脚本纠偏轨迹共 8 次尝试、7 次交接。其中两个首帧已在区域内，其余五个回合在动作观测 2–3 首次进入，之后在动作 17–23 严格成功。同 seed 的归档基线策略和固定下探各有 7 次交接、2 个初态已合格，其余均无策略帧进入；另一组侧壁退离对照的 5 次交接也无进入。这些归档只提供策略帧，短暂的子步进入可能漏记。各轨迹首次可见的同刻轴向、横向、旋转误差在 `archived_alignment.csv`。
+
+训练前另做两次真实物理检查。36086 初态消费后始终未领 +1，第 12 动作严格成功。36082 第 2 动作末已连续 4 个合格子步，在第 3 动作首子步达到 5，领取一次；当时误差为 +0.4695 mm、0.1640 mm、0.0167°，第 19 动作才严格成功。基于真实子步掩码独立重算了事件；以同一候选事件注入同动作失败标记，结算为 0。检查控制律轨迹仅供验证。
+
+在项目目录激活 `pose2insert` 后，使用以下命令复现。结果位于实验目录，第 5、10 轮各保存可恢复权重。
+
+```bash
+n="$HOME/.cache/pose_while_inserting/joint-ppo/oracle-bridge-plug-action-alignment-v1"
+base=(--headless --enable_cameras "--kit_args=--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+      --action-profile plug-centric --execution-mode bounded-reference --progress-reward --privileged-actor
+      --success-terminal --reward-profile joint-alignment --reset-distribution bridge)
+python scripts/bridge_exploration.py alignment-init
+python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-evaluate --checkpoint "$n/round_00.pt" --eval-seeds 36086 36082 --oracle-control align --result-dir "$n/physical_check"
+python scripts/bridge_exploration.py alignment-check
+python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-train --train-dir "$n" --resume --num-envs 64 --rollouts 10 --rollout-actions 4096 --online-batch 8 --fragment-batch 4
+python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-evaluate --checkpoint "$n/round_10.pt" --eval-seeds 36081 36086 36082 36083 36085 36087 36084 36090 --result-dir "$n/eval10"
+python scripts/bridge_exploration.py alignment-results
+```

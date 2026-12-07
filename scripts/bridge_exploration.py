@@ -94,6 +94,7 @@ CRITIC_SUCCESS10 = ROOT / "oracle-bridge-critic-success10-v1"
 
 
 PLUG_ACTION = ROOT / "oracle-bridge-plug-action-v1"
+ALIGNMENT = ROOT / "oracle-bridge-plug-action-alignment-v1"
 ACTOR_PLUG = ROOT / "oracle-bridge-actor-plug-error-v1"
 
 
@@ -177,7 +178,7 @@ def initialize_plug_action():
           max(r["plug_position_error_m"] for r in rows), max(r["rotation_error_rad"] for r in rows), flush=True)
 
 
-def action_results():
+def action_results(dest=PLUG_ACTION):
     """Compare target motion with actual, next-frame Plug motion on the paired regression."""
     from oracle_00015 import assembly
     from pose_while_inserting.ppo_env import Task
@@ -185,7 +186,9 @@ def action_results():
     from scipy.spatial.transform import Rotation
 
     steps, alpha_rows = [], []
-    for profile, root in (("tcp-centric", ACTOR_MB256), ("plug-centric", PLUG_ACTION)):
+    paired = (("control", PLUG_ACTION), ("alignment", dest)) if dest == ALIGNMENT else (
+        ("tcp-centric", ACTOR_MB256), ("plug-centric", PLUG_ACTION))
+    for profile, root in paired:
         for file in sorted((root / "eval10").glob("eval_*.npz")):
             with np.load(file) as ar:
                 if "action" not in ar:
@@ -202,8 +205,8 @@ def action_results():
                 effective = raw * alpha[:,None]
                 target_r = Rotation.from_rotvec(tcp_command[:,3:]*ACTION_RAD) * base
                 target_p = base_p + tcp_command[:,:3]*ACTION_M
-                if profile == "plug-centric":
-                    assert str(ar["action_profile"]) == profile
+                if root != ACTOR_MB256:
+                    assert str(ar["action_profile"]) == "plug-centric"
                     np.testing.assert_array_equal(tcp_command, ar["executed_tcp_action"])
                     np.testing.assert_array_equal(ar["previous_action"][1:], tcp_command)
                     np.testing.assert_allclose(np.tanh(ar["pre"]), raw, atol=2e-7)
@@ -234,8 +237,8 @@ def action_results():
                                target_tracking_error_deg=np.linalg.norm(target_dr[j]-actual_dr[j]),
                                requested_plug_z_mm=command_delta[j,2], desired_plug_z_mm=target_delta[j,2],
                                observed_plug_z_mm=actual_delta[j,2], axial_error_mm=err[2],
-                               controller_position_residual_m=controller_translation_error[j] if profile=="plug-centric" else None,
-                               controller_rotation_residual_rad=controller_angle_error[j] if profile=="plug-centric" else None)
+                               controller_position_residual_m=controller_translation_error[j] if root != ACTOR_MB256 else None,
+                               controller_rotation_residual_rad=controller_angle_error[j] if root != ACTOR_MB256 else None)
                     for label, move in (("target", np.r_[target_delta[j], target_dr[j]]),
                                         ("actual", np.r_[actual_delta[j], actual_dr[j]])):
                         for k, sl in (("xy", slice(0,2)), ("rotation", slice(3,6))):
@@ -245,8 +248,8 @@ def action_results():
                             row[f"error_{axis}"] = err[i]
                             row[f"{label}_{axis}"] = move[i]
                     steps.append(row)
-    write(PLUG_ACTION/"action_eval_steps.csv", steps)
-    for file in sorted(PLUG_ACTION.glob("action_round_*.npz")):
+    write(dest/"action_eval_steps.csv", steps)
+    for file in sorted(dest.glob("action_round_*.npz")):
         with np.load(file) as ar:
             alpha = ar["action_alpha"]
             assert len(np.unique(ar["slot_seed_action_physics"],axis=0)) == len(alpha)
@@ -256,7 +259,123 @@ def action_results():
             alpha_rows.append(dict(round=int(file.stem[-2:]), actions=len(alpha), scaled=len(scaled),
                                minimum=alpha.min(), p05=np.quantile(alpha,.05), median=np.median(alpha),
                                mean=alpha.mean(), scaled_median=np.median(scaled) if len(scaled) else None))
-    write(PLUG_ACTION/"action_scaling.csv", alpha_rows)
+    write(dest/"action_scaling.csv", alpha_rows)
+
+
+def initialize_alignment():
+    import torch
+    from oracle_00015 import assembly
+    from pose_while_inserting.blind_00015 import joint_alignment_errors, in_joint_alignment
+    from pose_while_inserting.bridge_00015 import bridge_group
+
+    path = ALIGNMENT / "round_00.pt"
+    if path.exists() or (ALIGNMENT / "joint.pt").exists():
+        raise FileExistsError(path)
+    state = torch.load(PLUG_ACTION / path.name, map_location="cpu", weights_only=True)
+    assert state["round"] == 0 and state["action_profile"] == "plug-centric"
+    assert state["reward_config"]["profile"] == "pose-progress-success10"
+    assert not any(state[k]["state"] for k in ("joint_optimizer", "value_optimizer"))
+    rows = []
+    for tag, folder in (("control", PLUG_ACTION/"eval10"), ("align", ROOT/"oracle-bridge-pgs-v1/align"),
+                        ("axial", ROOT/"oracle-bridge-pgs-v1/axial"), ("retreat_sidewall", ROOT/"oracle-near-goal-pgs-v1/retreat")):
+        for row in csv.DictReader((folder/"evaluation.csv").open()):
+            seed = int(row["seed"])
+            item = dict(policy=tag, seed=seed, group=bridge_group(seed) if tag!="retreat_sidewall" else "sidewall",
+                        reason=row["reason"], handoff=row["handoff"])
+            rows.append(item)
+            if row["handoff"] != "True":
+                continue
+            with np.load(folder/f"eval_{seed}.npz") as ar:
+                # CAD goal is the identity in 00015 Fixture coordinates.
+                z, xy, angle = joint_alignment_errors(assembly(ar["label_T_F_TCP"], ar["label_pose"]))
+                inside = in_joint_alignment(z, xy, angle)
+                enter = np.flatnonzero(inside)
+                item.update(initial_inside=int(inside[0]), first_observed=int(enter[0]) if enter.size else -1,
+                            first_success=int(ar["first_success_step"][-1]))
+                if enter.size:
+                    j = int(enter[0])
+                    item.update(z_mm=z[j]*1000, xy_mm=xy[j]*1000, angle_deg=np.rad2deg(angle[j]))
+    ALIGNMENT.mkdir(exist_ok=True)
+    write(ALIGNMENT/"archived_alignment.csv", rows)
+    state.update(experiment=ALIGNMENT.name, source=str(PLUG_ACTION/path.name))
+    state["reward_config"]["profile"] = "joint-alignment"
+    torch.save(state, path)
+    (ALIGNMENT/"joint.pt").symlink_to(path.name)
+    print("ALIGNMENT_INITIAL",state["source"],len(rows),"archived attempts",flush=True)
+
+
+def alignment_check():
+    """Replay independent consecutive-bit counts from two actual control episodes."""
+    from copy import copy
+    from pose_while_inserting.blind_00015 import AlignmentReward
+    paid = consumed = 0
+    for path in (ALIGNMENT/"physical_check").glob("eval_*.npz"):
+        with np.load(path) as ar:
+            assert "alignment_tick_mask" in ar
+            initial = bool(ar["initial_aligned"][0])
+            consumed += initial
+            ticks, spent = 0, initial
+            for i,(mask,n) in enumerate(zip(ar["alignment_tick_mask"], ar["substeps"])):
+                event_physics = None
+                for j in range(int(n)):
+                    ticks = min(5,ticks+1) if int(mask) & (1 << (int(n)-1-j)) else 0
+                    if ticks==5 and not spent and event_physics is None:
+                        event_physics = ar["physics_step"][i]+j+1
+                failed = ar["terminated"][i] and not ar["success_event"][i]
+                earned = event_physics is not None and not failed
+                assert ticks==ar["alignment_ticks"][i] and earned==ar["first_joint_alignment_reward"][i]
+                if earned:
+                    assert ar["alignment_physics"][i]==event_physics
+                    spent = True
+                    paid += 1
+                    # Replay the recorded qualification with a same-action failure at settlement.
+                    probe = object.__new__(AlignmentReward)
+                    probe.alignment_step = probe.alignment_physics = -1
+                    probe.pending = (int(event_physics), (0.,0.,0.))
+                    assert not copy(probe).commit_alignment(i+1, failed=True)
+                    assert probe.commit_alignment(i+1, failed=False)
+                    assert not probe.commit_alignment(i+2, failed=False)
+            assert ar["first_joint_alignment_reward"].sum() <= 1
+    assert paid and consumed
+    print("ALIGNMENT_PHYSICAL_CHECK",dict(awarded=paid,initially_consumed=consumed),flush=True)
+
+
+def alignment_outcomes():
+    from pose_while_inserting.bridge_00015 import bridge_group
+
+    episodes = {int(r["seed"]):r for r in csv.DictReader((ALIGNMENT/"episodes.csv").open())}
+    traces = {}
+    credits = []
+    for file in sorted(ALIGNMENT.glob("action_round_*.npz")):
+        with np.load(file) as ar:
+            delta = ar["alignment_credit"]
+            credits.append(dict(round=int(file.stem[-2:]), actions=len(delta), events=ar["first_joint_alignment_reward"].sum(),
+                                raw_adv_delta_rms=np.sqrt(np.mean(delta**2)), raw_adv_delta_max=delta.max(),
+                                positive_credit_actions=(delta>0).sum()))
+            for i,(_,seed,t,physics) in enumerate(ar["slot_seed_action_physics"]):
+                seed, t = int(seed), int(t)
+                row = traces.setdefault(seed, dict(seed=seed, group=bridge_group(seed), initial=int(ar["initial_aligned"][i]),
+                                                   actions=0, award_step=-1, success_step=-1, left=False))
+                assert row["actions"] == t
+                row["actions"] += 1
+                if ar["first_joint_alignment_reward"][i]:
+                    assert not row["initial"] and row["award_step"] == -1
+                    row.update(award_step=t+1, award_physics=int(ar["alignment_physics"][i]),
+                               award_z_mm=ar["alignment_z_m"][i]*1000, award_xy_mm=ar["alignment_xy_m"][i]*1000,
+                               award_angle_deg=np.rad2deg(ar["alignment_angle_rad"][i]))
+                if ar["success_event"][i]:
+                    row["success_step"] = t+1
+                row["left"] |= bool(ar["left_alignment"][i])
+    for seed,row in traces.items():
+        ended = episodes.get(seed)
+        row["reason"] = ended["reason"] if ended else "ongoing"
+        if row["award_step"] > 0:
+            if row["success_step"] > 0:
+                row["steps_to_success"] = row["success_step"] - row["award_step"]
+            if ended:
+                row["net_retreat_mm"] = float(ended["axial_mm"]) - row["award_z_mm"]
+    write(ALIGNMENT/"alignment_episodes.csv", list(traces.values()))
+    write(ALIGNMENT/"alignment_credit.csv",credits)
 
 
 def initialize_plug_actor():
@@ -532,7 +651,9 @@ def evaluation_rows(folder, task, *, compare_pose_progress=False, success10_comp
             costs = assembly_cost(assembly(tf, pose))
             expected = pose_progress(costs[:-1], costs[1:], high[:-1] | high[1:])
             total = ar["progress_reward"] + ar["success_reward"] + ar["first_capture_reward"]
-            if r.get("reward_profile") in ("pose-progress", "pose-progress-success10"):
+            if "first_joint_alignment_reward" in ar:
+                total = total + ar["first_joint_alignment_reward"]
+            if r.get("reward_profile") in ("pose-progress", "pose-progress-success10","joint-alignment"):
                 actual = np.stack([ar[k] for k in POSE_FIELDS], axis=1)
                 np.testing.assert_array_equal(ar["pose_progress_blocked"], high[:-1] | high[1:])
                 row["max_pose_part_replay_error"] = np.abs(actual - expected).max()
@@ -540,7 +661,7 @@ def evaluation_rows(folder, task, *, compare_pose_progress=False, success10_comp
                 total = total + actual.sum(axis=1)
             np.testing.assert_allclose(total, ar["reward"], rtol=0, atol=1e-8)
             if compare_pose_progress:
-                if r.get("reward_profile") not in ("pose-progress", "pose-progress-success10"):
+                if r.get("reward_profile") not in ("pose-progress", "pose-progress-success10","joint-alignment"):
                     total = total + expected.sum(axis=1)
                 unit_success = total - ar["success_reward"] + (ar["success_reward"] > 0)
                 row["discounted_return_B"] = float((0.99 ** np.arange(len(actions))) @ unit_success)
@@ -587,7 +708,9 @@ def critic_results(actor_study=None):
     episodes = []
     folders = [("initial", SOURCE.parent / "before"), ("B10", B / "eval10"), ("new10", dest / "eval10")]
     if actor_study:
-        if actor_study == "plug-action-results":
+        if actor_study == "alignment-results":
+            paired = (("control", PLUG_ACTION), ("alignment", ALIGNMENT))
+        elif actor_study == "plug-action-results":
             paired = (("tcp", ACTOR_MB256), ("plug", PLUG_ACTION))
         elif actor_study == "actor-plug-results":
             paired = (("actor175", ACTOR_MB256), ("actor181", ACTOR_PLUG))
@@ -763,7 +886,7 @@ def results(*, budget50=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     sim_stages = ("results", "budget50-results", "critic-init", "critic-results", "actor-epochs-init",
-                  "actor-epochs-results", "actor-minibatch-init", "actor-minibatch-results", "actor-plug-init", "actor-plug-results", "plug-action-init", "plug-action-results")
+                  "actor-epochs-results", "actor-minibatch-init", "actor-minibatch-results", "actor-plug-init", "actor-plug-results", "plug-action-init", "plug-action-results", "alignment-init", "alignment-check", "alignment-results")
     parser.add_argument("stage", choices=("init", "offline", *sim_stages))
     args = parser.parse_args()
     if args.stage in sim_stages:
@@ -774,6 +897,14 @@ if __name__ == "__main__":
         ).app
         if args.stage == "critic-init":
             initialize_critic_study()
+        elif args.stage == "alignment-init":
+            initialize_alignment()
+        elif args.stage == "alignment-check":
+            alignment_check()
+        elif args.stage == "alignment-results":
+            critic_results(actor_study=args.stage)
+            action_results(ALIGNMENT)
+            alignment_outcomes()
         elif args.stage == "plug-action-init":
             initialize_plug_action()
         elif args.stage == "plug-action-results":

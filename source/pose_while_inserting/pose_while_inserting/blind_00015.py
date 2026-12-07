@@ -190,3 +190,61 @@ class Success10Reward(PoseProgressReward):
         parts = super().step(*args)
         assert parts["success_reward"] == self.success_reward_weight * event
         return dict(parts, success_event=event)
+
+
+def joint_alignment_errors(target_relative):
+    from scipy.spatial.transform import Rotation
+    pos = target_relative[..., :3, 3]
+    return (pos[..., 2], np.linalg.norm(pos[..., :2], axis=-1),
+            Rotation.from_matrix(target_relative[..., :3, :3]).magnitude())
+
+
+def in_joint_alignment(z, xy, angle):
+    return (-.00020 < z) & (z < .00080) & (xy < .00018) & (angle < np.deg2rad(.30))
+
+
+class AlignmentReward(Success10Reward):
+    """Five safe ticks qualify; commit the event only after the action clears safety."""
+    extra_fields = (*Success10Reward.extra_fields, "first_joint_alignment_reward", "initial_aligned",
+                    "alignment_ticks", "alignment_step", "alignment_physics", "alignment_z_m",
+                    "alignment_xy_m", "alignment_angle_rad", "left_alignment", "alignment_tick_mask")
+
+    def initialize_score(self, pose):
+        score = super().initialize_score(pose)
+        self.initial_aligned = bool(in_joint_alignment(*joint_alignment_errors(self.inv_goal @ pose)))
+        self.alignment_step = 0 if self.initial_aligned else -1
+        self.alignment_physics = -1
+        self.ticks = self.tick_mask = 0
+        self.pending = None
+        self.event_errors = (0., 0., 0.)
+        self.left = False
+        return score
+
+    def alignment_tick(self, errors, physics, safe):
+        inside = bool(in_joint_alignment(*errors))
+        self.tick_mask = self.tick_mask * 2 + int(inside and safe)
+        self.ticks = min(5, self.ticks + 1) if inside and safe else 0
+        if self.ticks == 5 and self.alignment_step < 0 and self.pending is None:
+            self.pending = physics, errors
+        if (self.alignment_step > 0 or self.pending is not None) and not inside:
+            self.left = True
+
+    def commit_alignment(self, step, failed):
+        event = self.pending is not None and not failed
+        if event:
+            self.alignment_step = step
+            self.alignment_physics, self.event_errors = self.pending
+        self.pending = None
+        return event
+
+    def step(self, pose, world_fixture, step, failed):
+        parts = super().step(pose, world_fixture, step, failed)
+        event = self.commit_alignment(step, failed)
+        parts.update(first_joint_alignment_reward=float(event), initial_aligned=self.initial_aligned,
+                     alignment_ticks=self.ticks, alignment_tick_mask=self.tick_mask,
+                     alignment_step=self.alignment_step, alignment_physics=self.alignment_physics,
+                     alignment_z_m=self.event_errors[0], alignment_xy_m=self.event_errors[1],
+                     alignment_angle_rad=self.event_errors[2], left_alignment=self.left and self.alignment_step > 0)
+        self.tick_mask = 0
+        parts["total_reward"] += float(event)
+        return parts

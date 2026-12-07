@@ -258,6 +258,10 @@ def run_batches(
                 )
                 if env.reference_policy:
                     assert all(torch.equal(a, b) for a, b in zip(desired, env.desired))
+                    if env.reward_profile == "joint-alignment":
+                        last = ep.transitions[-1]
+                        assert (env.reward.ticks, env.reward.alignment_step, env.reward.alignment_physics) == (
+                            last["alignment_ticks"], last["alignment_step"], last["alignment_physics"])
                     np.testing.assert_array_equal(ep.d["reference_error"][t], env.reference_observation(*env.measured()))
                 carried += 1
             return old != version
@@ -477,6 +481,10 @@ def run_batches(
             if slots[0].action_profile == "plug-centric":
                 fields = ("policy_action", "executed_tcp_action", "effective_plug_action", "pre", "logp",
                           "action_alpha", "command_lever_F", "tcp_target_F", "old_mean")
+                if slots[0].reward_profile == "joint-alignment":
+                    fields += ("initial_aligned", "first_joint_alignment_reward", "alignment_step", "alignment_physics",
+                               "alignment_z_m","alignment_xy_m","alignment_angle_rad","left_alignment",
+                               "alignment_ticks","alignment_tick_mask","substeps","success_event","alignment_credit")
                 trace = {k: np.asarray([t[k] for t in transitions]) for k in fields}
                 index = [(e.slot, e.seed, j, e.d["physics_step"][j]) for e in segments
                          for j in range(e.update_start, len(e.transitions))]

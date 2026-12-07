@@ -36,7 +36,7 @@ def main():
     parser.add_argument('--execution-trace', action='store_true', help='Evaluate only the selected execution mode with substep metrics')
     parser.add_argument('--resume', action='store_true', help='Continue completed rounds from this experiment checkpoint')
     parser.add_argument('--action-profile', choices=('tcp-centric', 'plug-centric'), default='tcp-centric')
-    parser.add_argument('--reward-profile', choices=('sdf-progress', 'pose-progress', 'pose-progress-success10'), default='sdf-progress')
+    parser.add_argument('--reward-profile', choices=('sdf-progress', 'pose-progress', 'pose-progress-success10', 'joint-alignment'), default='sdf-progress')
     parser.add_argument('--progress-reward', action='store_true', help='Use signed changes in weighted SAPU score')
     parser.add_argument('--execution-mode', choices=('nominal','leaky','bounded-reference'), default='nominal',
                         help='Select Nominal, historical Leaky, or the bounded-reference diagnostic candidate')
@@ -96,13 +96,13 @@ def main():
         parser.error('--zero-hold-factor applies only to the zero-action diagnostic')
     if min(args.online_batch,args.fragment_batch)<1 or (args.resume and args.joint_ppo!='near-hole-parallel-train'):
         parser.error('Positive execution batch sizes and an explicit parallel training mode are required for resume')
-    if args.reward_profile == "pose-progress-success10" and not (
+    if args.reward_profile in ("pose-progress-success10", "joint-alignment") and not (
         args.reset_distribution == "bridge" and args.execution_mode == "bounded-reference"
         and (args.joint_ppo == "near-hole-parallel-evaluate" or
              (args.resume and args.num_envs == 64 and args.rollouts == 10 and args.rollout_actions == 4096))
     ):
         parser.error("success10 uses the ten-round bounded-reference bridge benchmark")
-    if args.reward_profile in ("pose-progress", "pose-progress-success10") and not (args.progress_reward and args.success_terminal and args.privileged_actor):
+    if args.reward_profile in ("pose-progress", "pose-progress-success10", "joint-alignment") and not (args.progress_reward and args.success_terminal and args.privileged_actor):
         parser.error("pose-progress requires privileged success-terminal progress PPO")
     if args.progress_reward and args.joint_ppo not in ("near-hole-parallel-train", "near-hole-parallel-evaluate", "near-hole-progress-check"):
         parser.error("--progress-reward requires a near-hole PPO mode")

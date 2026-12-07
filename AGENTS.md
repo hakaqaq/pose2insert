@@ -178,3 +178,5 @@ minibatch 256 实验已停于第 10 轮。41,336 个实采动作全部至少使�
 
 Plug 原点动作消融使用独立目录 `oracle-bridge-plug-action-v1`，从 175 维 minibatch256 的第 0 轮初始化。请按 checkpoint 显式选择 `--action-profile plug-centric`。采样及概率重放用 Plug 命令，以实际 TCP 命令更新动作历史；手写纠偏和历史权重保持原 TCP 语义。评估需区分解析目标、实际 Plug 运动和精密成功。
 该动作消融已在第十轮停止。41,158 个真实动作全部参与四遍 Actor 更新，训练与固定评估的 α 均为 1。探索成功 7/138，确定性回归 0/8，七个交接回合均超时；TCP 对照分别为 4/144 与 1/8。旋转的额外横向目标位移已消除到数值精度，Plug 策略的实际推进仍很小，未进入轴向容差。逐 seed 位姿与动作归因见 README。
+
+`oracle-bridge-plug-action-alignment-v1` 使用原 Plug-centric 第 0 轮初始化和 `--reward-profile joint-alignment`。首帧已对齐消费、连续五个安全子步、同动作安全优先、跨 rollout 延续。中间事件与严格 Success 分别计数。原 Plug-centric 使用历史 `pose-progress-success10` 配置，作为十轮等预算对照。

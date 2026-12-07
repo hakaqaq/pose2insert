@@ -128,8 +128,8 @@ class AssemblyEnv:
             from .blind_00015 import HybridReward, ScaledHybridReward
             reward_type = ScaledHybridReward if scaled_hybrid else HybridReward
         if progress_reward:
-            from .blind_00015 import ProgressReward, PoseProgressReward, Success10Reward
-            reward_type = {"sdf-progress": ProgressReward, "pose-progress": PoseProgressReward, "pose-progress-success10": Success10Reward}[reward_profile]
+            from .blind_00015 import ProgressReward, PoseProgressReward, Success10Reward, AlignmentReward
+            reward_type = {"sdf-progress": ProgressReward, "pose-progress": PoseProgressReward, "pose-progress-success10": Success10Reward, "joint-alignment": AlignmentReward}[reward_profile]
         self.reward = reward_type(plug_cad, cad_triangles('socket'), robot.device, self.cfg)
         self.experiment = "near-hole-reset-v1" if near_hole else self.reward.experiment
         self.sdf = FixtureSDF(self.reward.fixture_nodes)
@@ -611,7 +611,7 @@ class AssemblyEnv:
         pose = self.relative()
         F, P = _matrix(*tcp), _matrix(*pose)
         extra = {}
-        if self.reward_profile == "pose-progress-success10":
+        if self.reward_profile in ("pose-progress-success10", "joint-alignment"):
             from .critic_study import critic_context
             extra["critic_context"] = critic_context(self.reward.inv_goal @ F.numpy() @ P.numpy(), self.settled, self.count)
         return dict(**extra,
@@ -869,7 +869,13 @@ class AssemblyEnv:
                     self.success_diagnostics['post_success_aligned_ticks'] += int(bool(self.settled) and not reason)
                 if self.hybrid and not self.in_prelude:
                     pose = subtract_frame_transforms(*self.fixture, self.plug.data.root_link_pos_w, self.plug.data.root_link_quat_w)
-                    self.reward.substep(_matrix(*pose).detach().numpy(), self.count + 1, self.ctx.current_time_step_index,
+                    pose_matrix = _matrix(*pose).detach().numpy()
+                    if self.reward_profile == "joint-alignment":
+                        from .blind_00015 import joint_alignment_errors, in_joint_alignment
+                        errors = joint_alignment_errors(self.reward.inv_goal @ pose_matrix)
+                        safe = not reason and (not in_joint_alignment(*errors) or min(self.contacts()[0]) > .05)
+                        self.reward.alignment_tick(errors, self.ctx.current_time_step_index, safe)
+                    self.reward.substep(pose_matrix, self.count + 1, self.ctx.current_time_step_index,
                                         self.first_precise_step is not None, failed=bool(reason))
                 if self.success_terminal and self.first_precise_step == self.ctx.current_time_step_index and not self.in_prelude:
                     assert not reason

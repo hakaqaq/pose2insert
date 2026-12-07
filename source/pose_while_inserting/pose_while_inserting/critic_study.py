@@ -15,7 +15,7 @@ def critic_context(error, ticks, count):
 
 
 def check_profile(saved, env):
-    enhanced = env.reward_profile == "pose-progress-success10"
+    enhanced = env.reward_profile in ("pose-progress-success10", "joint-alignment")
     weight = getattr(env.reward, "success_reward_weight", 1.)
     if (saved.get("success_reward_weight", 1.) != weight
             or saved.get("reward_config", {}).get("success", 1.) != weight

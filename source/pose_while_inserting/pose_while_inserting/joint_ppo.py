@@ -660,7 +660,7 @@ def gae(episodes, c):
     differences = []
     hybrid = "first_capture_reward" in episodes[0].transitions[0]
     for e in episodes:
-        adv = adv_without_events = 0.0
+        adv = adv_without_events = alignment_credit = 0.0
         for r in reversed(e.transitions[e.update_start:]):
             boot = not r["terminated"]
             trace = boot and not r["truncated"]
@@ -668,17 +668,30 @@ def gae(episodes, c):
             adv = delta + c.gamma * c.gae * trace * adv
             r.update(adv=adv, ret=adv + r["value"])
             raw.append(adv)
+            if "first_joint_alignment_reward" in r:
+                alignment_credit = r["first_joint_alignment_reward"] + c.gamma*c.gae*trace*alignment_credit
+                r["alignment_credit"] = alignment_credit
             if hybrid:
                 # Same old values, bootstrap and trace masks; this branch is only for logging.
-                dense_delta = delta - (r["first_capture_reward"] + r["success_reward"])
+                dense_delta = delta - (r["first_capture_reward"] + r["success_reward"] + r.get("first_joint_alignment_reward", 0.))
                 adv_without_events = dense_delta + c.gamma * c.gae * trace * adv_without_events
                 differences.append(adv - adv_without_events)
     mean, std = np.mean(raw), np.std(raw)
     for e in episodes:
         for r in e.transitions[e.update_start:]:
             r["adv"] = (r["adv"] - mean) / max(std, 1e-8)
+    alignment = {}
+    if "first_joint_alignment_reward" in episodes[0].transitions[-1]:
+        records = [r for e in episodes for r in e.transitions[e.update_start:]]
+        credit = np.array([r["alignment_credit"] for r in records])
+        minus = np.array([r["ret"] - r["value"] for r in records]) - credit
+        for r, v in zip(records, (minus-minus.mean())/max(minus.std(), 1e-8)):
+            r["adv_without_alignment"] = v
+        alignment = dict(alignment_events=sum(r["first_joint_alignment_reward"] for r in records),
+                         alignment_credit_rms=float(np.sqrt(np.mean(credit**2))),
+                         alignment_credit_max=float(credit.max()), alignment_credit_positive=int((credit>0).sum()))
     if hybrid:
-        return dict(event_adv_rms=float(np.sqrt(np.mean(np.square(differences)))),
+        return dict(**alignment, event_adv_rms=float(np.sqrt(np.mean(np.square(differences)))),
                     event_adv_max_abs=float(np.max(np.abs(differences))), raw_adv_mean=float(mean), raw_adv_std=float(std),
                     raw_adv_p05_p50_p95=np.percentile(raw, [5, 50, 95]).tolist())
     return {}
@@ -882,6 +895,11 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
                 if study:
                     winning = [e in study.winners for e, _ in records]
                     winning_grad = gradient_parts(actor, ratio, batch, winning, c.clip)
+                if "adv_without_alignment" in transitions[0]:
+                    minus = as_tensor([r["adv_without_alignment"] for r in transitions], z.device)
+                    alt = -torch.minimum(ratio * minus, ratio.clamp(1-c.clip, 1+c.clip)*minus).mean()
+                    delta_grads = torch.autograd.grad(loss-alt, tuple(actor.parameters()), retain_graph=True)
+                    align_grad = float(torch.stack([g.square().sum() for g in delta_grads]).sum().sqrt())
                 loss.backward()
                 objective = loss.detach().item()
                 metrics.extend((objective, np.nan, np.nan, np.nan, v) for v in ratio.detach().tolist())
@@ -976,6 +994,8 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
                 )
                 if stats:
                     row["actor_grad_norm"] = float(norm)
+                    if privileged and "adv_without_alignment" in transitions[0]:
+                        row["alignment_gradient_delta_norm"] = align_grad
                 joint_opt.step()
                 joint_steps += 1
     from .parallel_update import critic_backward
@@ -1056,6 +1076,14 @@ def episode_stats(e, round_id):
         for k in ("first_capture_reward", "success_reward"):
             extra[k + "_fraction"] = extra[k] / total if total else 0.
         extra["milestone_fraction"] = (extra["first_capture_reward"] + extra["success_reward"]) / total if total else 0.
+    if tr and "first_joint_alignment_reward" in tr[0]:
+        last = tr[-1]
+        for k in ("initial_aligned","alignment_step","alignment_physics","alignment_z_m","alignment_xy_m",
+                  "alignment_angle_rad","left_alignment"):
+            extra[k] = last[k]
+        extra["first_joint_alignment_reward"] = sum(t["first_joint_alignment_reward"] for t in tr)
+        assert extra["first_joint_alignment_reward"] == int(last["alignment_step"] > 0)
+        extra["milestone_fraction"] += extra["first_joint_alignment_reward"]/total if total else 0.
     return dict(
         **extra,
         round=round_id,
@@ -1307,7 +1335,7 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
         saved = torch.load(Path(training_paths[1]).expanduser(), map_location=dev, weights_only=True)
     profile = saved.get("actor_observation_profile", "legacy") if saved else "legacy"
     actor = Actor(c, env.reference_policy, profile).to(dev)
-    critic = Critic(c, env.reference_policy, env.reward_profile == "pose-progress-success10").to(dev)
+    critic = Critic(c, env.reference_policy, env.reward_profile in ("pose-progress-success10", "joint-alignment")).to(dev)
     models = (enc, dec, actor, critic)
     renderer = CandidateRenderer(dev)
     with np.load(Path(__file__).with_name("data") / "inhand_00015.npz") as f:
