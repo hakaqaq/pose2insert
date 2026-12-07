@@ -242,6 +242,7 @@ class Episode:
         self.capacity = capacity + 1
         self.d = {}
         self.n = 0
+        self.action_profile = "tcp-centric"
         self.transitions = []
         self.update_start = 0
         self.reward_fields = REWARD_FIELDS
@@ -274,6 +275,7 @@ class Episode:
     def restore(cls, data, device):
         n = len(data["action"])
         ep = cls(int(data["seed"]), n)
+        ep.action_profile = str(data.get("action_profile", "tcp-centric"))
         ep.d = {k: data[k] for k in ("valid", "available", "reference_m", "joint_position_m",
             "label_pose", "label_T_F_TCP", "label_sdf_m", "arm_dq", "opening_m", "observed",
             "initial_ids", "initial_mask", "initial_pose")}
@@ -284,6 +286,10 @@ class Episode:
             keys += ("first_capture_reward", "success_reward")
         if "dense_reward_weighted" in data:
             keys += ("dense_reward_weighted",)
+        if "policy_action" in data:
+            keys += ("policy_action", "executed_tcp_action", "effective_plug_action", "action_alpha", "command_lever_F")
+            np.testing.assert_allclose(np.tanh(data["pre"]), data["policy_action"], atol=2e-7)
+            np.testing.assert_array_equal(data["previous_action"][1:], data["executed_tcp_action"])
         arrays = {k: data[k] for k in keys}
         ep.transitions = [{k: v[t] for k, v in arrays.items()} for t in range(n)]
         ep.n = n + 1
@@ -292,7 +298,7 @@ class Episode:
     def save(self, tag, row=None):
         saved_row = {} if row is None else {"episode_stats": json.dumps(row)}
         if self.n == 0:
-            np.savez_compressed(CACHE / f"{tag}_{self.seed}.npz", seed=self.seed, reason=self.reason,
+            np.savez_compressed(CACHE / f"{tag}_{self.seed}.npz", seed=self.seed, reason=self.reason, action_profile=self.action_profile,
                                 reset_error=self.reset_error, **saved_row)
             return
         d = self.d
@@ -303,6 +309,10 @@ class Episode:
         }
         fields.update({k: v for k, v in d.items() if k.startswith("initial_")})
         tr = self.transitions
+        fields["action_profile"] = self.action_profile
+        if tr and "policy_action" in tr[0]:
+            for k in ("policy_action","executed_tcp_action","effective_plug_action","command_lever_F","action_alpha","tcp_target_F"):
+                fields[k] = np.asarray([row[k] for row in tr])
         if tr and "teacher_z" in tr[0]:
             fields["frozen_z"] = np.stack([x["teacher_z"] for x in tr])
         for k in (
@@ -410,6 +420,8 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
     if stage:
         stage("reset")
     e = Episode(seed, limit)
+    manual_tcp = (deterministic and getattr(env, "oracle_control", None)) or pose_ablation in ("servo_pred", "servo_gt")
+    e.action_profile = "tcp-centric" if manual_tcp else env.action_profile
     e.execution_mode = env.execution_mode
     e.success_terminal = env.success_terminal
     e.reward_fields = (*REWARD_FIELDS, *env.reward.extra_fields)
@@ -527,6 +539,14 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
                                 old_log_std=actor.dist(mean).scale[0].log().detach().cpu().numpy().copy())
             if privileged and not deterministic:
                 behavior['frozen_z'] = detail['memory'][0,-1].detach().clone()
+            if env.action_profile == "plug-centric":
+                from .plug_action import plug_to_tcp
+                _, base_q = env.carried_reference(low[:, 7:10], low[:, 10:14])
+                lever = quat_apply(base_q, control_pose[:, :3])[0].cpu().numpy().copy()
+                tcp_action, alpha = plug_to_tcp(action, lever)
+                behavior.update(policy_action=action, executed_tcp_action=tcp_action,
+                                effective_plug_action=alpha*action, action_alpha=alpha, command_lever_F=lever)
+                return pre, tcp_action, logp, behavior
             return pre, action, logp, behavior
 
         if status == "ok" and policy_boundary is None:
@@ -593,6 +613,9 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
             e.reason = "batch_cut"
             break
         obs, reward, term, trunc, info = env.step(action)
+        if "policy_action" in behavior:
+            behavior["tcp_target_F"] = torch.cat(env.desired, 1)[0].cpu().numpy().copy()
+            np.testing.assert_array_equal(obs["previous_action"], behavior["executed_tcp_action"])
         trunc = bool(not term and (trunc or t + 1 == limit))
         e.reason = info["reason"] or ("batch_cut" if trunc else "")
         e.final_info = info
@@ -746,7 +769,9 @@ def check_terminal_rollout(episodes, actor, critic, c, first):
                      as_tensor(d["reference_error"][start:stop], dev))
         logp = actor.logprob(mean, array("pre"))
         errors.append(float((logp-array("logp")).abs().max()))
-        torch.testing.assert_close(array("pre").tanh(), array("action"))
+        torch.testing.assert_close(array("pre").tanh(), array("policy_action" if "policy_action" in tr[0] else "action"))
+        if "executed_tcp_action" in tr[0]:
+            torch.testing.assert_close(array("executed_tcp_action"), array("action"), atol=0., rtol=0.)
         np.testing.assert_array_equal(d["previous_action"][start+1:stop+1], array("action").cpu().numpy())
         np.testing.assert_array_equal(np.diff(d["physics_step"][start:stop+1]), [r["substeps"] for r in tr])
         torch.testing.assert_close(value(start,stop), array("value"), rtol=1e-4, atol=2e-5)
@@ -1399,6 +1424,8 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
             tmp.replace(CACHE / "joint.pt")
         return
     weights = saved if evaluation else torch.load(CACHE / "joint.pt", map_location=dev, weights_only=True)
+    if weights.get("action_profile", "tcp-centric") != env.action_profile:
+        raise ValueError("Evaluation action profile differs from checkpoint")
     models[2].set_observation_profile(weights.get("actor_observation_profile", "legacy"))
     if evaluation:
         if weights.get("reward_config", {}).get("profile", "sdf-progress") != env.reward_profile:
@@ -1460,7 +1487,7 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
                        reset_error=getattr(e, "reset_error", None), handoff=bool(e.status and e.status[0] == 'ok'))
             print("EVAL_RESULT", seed, row["steps"], row["reason"], row["first_success_step"], flush=True)
         if evaluation:
-            row.update(success_terminal=env.success_terminal, source_success_terminal=weights.get("success_terminal", False),
+            row.update(action_profile=e.action_profile, policy_action_profile=env.action_profile, success_terminal=env.success_terminal, source_success_terminal=weights.get("success_terminal", False),
                        actor_observation_profile=actor.observation_profile, success_reward_weight=getattr(env.reward, "success_reward_weight", 1.), reward_profile=env.reward_profile, control=env.oracle_control or "actor")
             if e.reason == "success" and env.success_terminal:
                 last = e.transitions[-1]

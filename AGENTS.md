@@ -175,3 +175,5 @@ minibatch 256 实验已停于第 10 轮。41,336 个实采动作全部至少使�
 
 181 维 Actor 消融使用 `precision-plug-error`、独立目录 `oracle-bridge-actor-plug-error-v1` 和 minibatch 256 对照的第 0 轮权重。六维 Plug 误差由 Actor 所接收的同帧 pose 和实测 TCP 产生，新的六列以零初始化。训练十轮、保存第 5/10 轮，末轮固定八 seed。各符号的命令响应、实际成功和特征敏感性分别报告。
 181 维实验已完成第 10 轮并停止。41,380 个真实动作全部复用四遍；3/141 次探索成功均来自横向组。固定评估 0/8（交接后 0/7），七例均超时，采样时刻没有进入轴向容差。175 维同预算对照为 1/8。已实测新增列影响动作，过目标响应只在旧轨迹离线比较，详见 README。
+
+Plug 原点动作消融使用独立目录 `oracle-bridge-plug-action-v1`，从 175 维 minibatch256 的第 0 轮初始化。请按 checkpoint 显式选择 `--action-profile plug-centric`。采样及概率重放用 Plug 命令，以实际 TCP 命令更新动作历史；手写纠偏和历史权重保持原 TCP 语义。评估需区分解析目标、实际 Plug 运动和精密成功。

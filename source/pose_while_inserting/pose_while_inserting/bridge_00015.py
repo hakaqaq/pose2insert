@@ -114,7 +114,11 @@ def exploration_stats(episodes):
     obs = {name: np.concatenate([e.d[key][e.update_start:len(e.transitions)] for e in episodes])
            for name, key in (("tf","label_T_F_TCP"), ("pose","label_pose"), ("ref","reference_error"))}
     out = {}
-    for label, action in (("mean", np.tanh(np.stack([t["old_mean"] for t in records]))),
+    mean_tcp = np.tanh(np.stack([t["old_mean"] for t in records]))
+    if "command_lever_F" in records[0]:
+        from .plug_action import plug_to_tcp
+        mean_tcp = np.stack([plug_to_tcp(a, t["command_lever_F"])[0] for a, t in zip(mean_tcp, records)])
+    for label, action in (("mean", mean_tcp),
                           ("sample", np.stack([t["action"] for t in records]))):
         err, move = command_motion(obs, action)
         out[label] = {}

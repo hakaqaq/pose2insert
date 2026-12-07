@@ -95,7 +95,7 @@ def batch_call(model, method, items):
     return call(*args).split(sizes, dim=0)
 
 
-def run_clones(app, sim, scene, robot, socket, plug, faces, mode, rollout_budget=None, *, success_terminal=False, progress_reward=False, reward_profile='sdf-progress', execution_mode='nominal', training_paths=None, log_force_only=False, reset_distribution='original'):
+def run_clones(app, sim, scene, robot, socket, plug, faces, mode, rollout_budget=None, *, action_profile="tcp-centric", success_terminal=False, progress_reward=False, reward_profile='sdf-progress', execution_mode='nominal', training_paths=None, log_force_only=False, reset_distribution='original'):
     greenlets()
     scene.clone_environments(copy_from_source=True)
     scene.filter_collisions([])
@@ -160,6 +160,7 @@ def run_clones(app, sim, scene, robot, socket, plug, faces, mode, rollout_budget
             if any(v.sensor_count != 1 or v.filter_count != 1 for v in env.views):
                 raise RuntimeError("Expected one body and this slot's socket per contact view")
             print("PHYSICAL_SLOT", i, paths, cameras, scene.env_origins[i].tolist(), flush=True)
+            env.action_profile = action_profile
             slots.append(env)
         if mode in ("fast-reset-bench", "near-hole-parallel-train"):
             for env in slots:

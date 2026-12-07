@@ -2336,3 +2336,26 @@ python scripts/bridge_exploration.py actor-plug-results
 末轮六列的二范数依 X/Y/Z/Rx/Ry/Rz 顺序为 0.210、0.158、0.260、0.126、0.062、0.112，合并 Frobenius 范数 0.411。使用 181 维策略自己的 1,785 个动作前观测，新增特征去均值后对首层线性输出向量的 RMS 范数为 0.286，全部输入去均值的对应值为 0.994。不同分组间有协方差，两者的比值不代表方差解释率。仅用逐列均值替换最后六维时，六个归一化动作分量的 RMS 变化为 0.00045、0.00032、0.00144、0.00081、0.00028、0.00032。
 
 固定其他输入，对每个同轴误差增加一个归一化单位，确定性动作的局部斜率均值依次为 −0.000638、−0.000472、−0.002352、−0.000711、+0.000058、−0.000231；完整交叉导数保存在 `plug_features.csv`。新输入已参与动作生成，Z 通路的同轴响应最强。闭环结果表明，这些局部响应没有保住推进能力或提高多轴装配成功率。此处是一次训练随机流的固定种子回归。
+
+## Plug CAD 原点动作消融
+
+`oracle-bridge-plug-action-v1` 使用 minibatch256 对照的 `round_00.pt`。Actor 为原 175 维 precision 输入。冻结感知模型、Oracle 同帧手内 pose、49 维 Critic、Success=10、bridge 分布和两套更新日程均沿用对照。初始网络、空 Adam、全局及逐槽随机状态逐项相同。相同的策略采样在两种作用点下可生成不同的物理目标。
+
+`--action-profile plug-centric` 先取 bounded-reference 给出的 TCP 基准，令 `r=Rbar r_CP`、`D=Exp(alpha dw)`。TCP 增量为 `alpha dp + r - D r`，朝向为 `D Rbar`。换算后超出原 TCP 分量限幅时，将六维命令按同一最大可行比例缩放。实现按分量导数的零点划分单调区间，再求各轴可行区间的交集。所有动作仍通过原 OSC。手写控制律直接下发 TCP 命令。
+
+每轮 `action_round_NN.npz` 与确定性轨迹记录 `policy_action`、`pre`、`action_alpha`、`effective_plug_action`、`executed_tcp_action` 和实际设入 OSC 的 `tcp_target_F`。PPO 概率在策略采样空间计算。历史中的 `previous_action` 和原归档列 `action` 均使用实发 TCP 指令。旧 checkpoint 缺省为 `tcp-centric`；恢复及评估会检查动作配置。
+
+在项目目录、`pose2insert` 环境中执行以下命令。初始化只需在新实验目录执行一次。
+
+```bash
+n="$HOME/.cache/pose_while_inserting/joint-ppo/oracle-bridge-plug-action-v1"
+base=(--headless --enable_cameras "--kit_args=--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+      --execution-mode bounded-reference --action-profile plug-centric --progress-reward --privileged-actor
+      --success-terminal --reward-profile pose-progress-success10 --reset-distribution bridge)
+python scripts/bridge_exploration.py plug-action-init
+python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-train --train-dir "$n" --resume --num-envs 64 --rollouts 10 --rollout-actions 4096 --online-batch 8 --fragment-batch 4
+python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-evaluate --checkpoint "$n/round_10.pt" --eval-seeds 36081 36086 36082 36083 36085 36087 36084 36090 --result-dir "$n/eval10"
+python scripts/bridge_exploration.py plug-action-results
+```
+
+在归档的 21 个真实动作前状态上完成 1,659 个解析检查，含 1,176 个限幅用例。Plug 位置及朝向与独立刚体正向组合的最大偏差分别为 3.80×10⁻¹¹ m、4.50×10⁻¹⁰ rad。极限测试的最小 α 为 0.6143。实际策略的限幅率以训练与评估轨迹为准。

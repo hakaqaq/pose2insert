@@ -89,6 +89,8 @@ class RimResetFailure(RuntimeError):
 
 
 class AssemblyEnv:
+    action_profile = "tcp-centric"
+
     def __init__(self, app, ctx, robot, socket, plug, faces, obs, *, stabilized=True, entry_reset=True, hybrid=False, scaled_hybrid=False, near_hole=False, progress_reward=False, reward_profile='sdf-progress', execution_mode='nominal', log_force_only=False, reset_distribution='original'):
         self.reset_distribution = reset_distribution
         self.log_force_only = log_force_only

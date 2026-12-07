@@ -68,6 +68,8 @@ def run_batches(
         raise FileExistsError(f"Use --resume to continue {destination}")
     if saved is None:
         saved = torch.load(destination if resume_saved else p.JOINT_CACHE / source, map_location=dev, weights_only=True)
+    if any(env.action_profile != saved.get("action_profile", "tcp-centric") for env in slots):
+        raise ValueError("Training action profile differs from checkpoint")
     models[2].set_observation_profile(saved.get("actor_observation_profile", "legacy"))
     if saved.get("reward_config", {}).get("profile", "sdf-progress") != slots[0].reward_profile:
         raise ValueError("Training reward profile differs from checkpoint")
@@ -472,6 +474,17 @@ def run_batches(
             outcomes = Counter(r["status"] for r in resets[reset_start:])
             ends = finished[finished_start:]
             transitions = [t for e in segments for t in e.transitions[e.update_start:]]
+            if slots[0].action_profile == "plug-centric":
+                fields = ("policy_action", "executed_tcp_action", "effective_plug_action", "pre", "logp",
+                          "action_alpha", "command_lever_F", "tcp_target_F", "old_mean")
+                trace = {k: np.asarray([t[k] for t in transitions]) for k in fields}
+                index = [(e.slot, e.seed, j, e.d["physics_step"][j]) for e in segments
+                         for j in range(e.update_start, len(e.transitions))]
+                np.savez_compressed(p.CACHE / f"action_round_{local_round:02d}.npz",
+                                    slot_seed_action_physics=np.asarray(index), **trace)
+                alpha = trace["action_alpha"]
+                summary.update(action_profile="plug-centric", alpha_scaled=int((alpha < 1).sum()),
+                               alpha_min=float(alpha.min()), alpha_mean=float(alpha.mean()))
             err_sum = valid_pose = 0
             for e in segments:
                 for t in range(e.update_start, len(e.transitions)):
@@ -579,7 +592,7 @@ def run_batches(
                     dict(
                         log_force_only=slots[0].log_force_only, source=source, execution_mode=slots[0].execution_mode,
                         bridge_exploration=bridge_exploration,
-                        actor_observation_profile=models[2].observation_profile,
+                        action_profile=slots[0].action_profile, actor_observation_profile=models[2].observation_profile,
                         controller_profile=profile, success_terminal=slots[0].success_terminal, privileged_actor=privileged, reset_distribution=slots[0].reset_distribution, target_kl=target_kl,
                         success_reward_weight=getattr(slots[0].reward, "success_reward_weight", 1.),
                         update_schedule=asdict(schedule), critic_epochs=schedule.critic_epochs,

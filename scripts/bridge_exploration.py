@@ -93,6 +93,7 @@ ACTOR_MB256 = ROOT / "oracle-bridge-actor-minibatch256-v1"
 CRITIC_SUCCESS10 = ROOT / "oracle-bridge-critic-success10-v1"
 
 
+PLUG_ACTION = ROOT / "oracle-bridge-plug-action-v1"
 ACTOR_PLUG = ROOT / "oracle-bridge-actor-plug-error-v1"
 
 
@@ -114,6 +115,148 @@ def archive_actor(state):
 def archive_inputs(data):
     import torch
     return [torch.as_tensor(data[k], device="cuda", dtype=torch.float32) for k in ("z", "low", "pose", "ref")]
+
+
+def initialize_plug_action():
+    import itertools
+    import torch
+    from scipy.spatial.transform import Rotation
+    from pose_while_inserting import joint_ppo as p
+    from pose_while_inserting.plug_action import plug_to_tcp, ACTION_M, ACTION_RAD
+    from pose_while_inserting.ppo_env import Task
+
+    src = ACTOR_MB256 / "round_00.pt"
+    dest = PLUG_ACTION
+    path = dest / "round_00.pt"
+    if path.exists() or (dest / "joint.pt").exists():
+        raise FileExistsError(dest)
+    state = torch.load(src, weights_only=True, map_location="cpu")
+    assert p.UpdateSchedule.from_checkpoint(p.Config(**state["config"]), state) == p.UpdateSchedule(256, 4, 3e-5, 64, 4, 3e-4)
+    assert state["round"] == 0 and state["actor_observation_profile"] == "precision"
+    assert state["actor"]["head.0.weight"].shape[1] == 175 and state["critic_state_dim"] == 49
+    assert state["success_reward_weight"] == 10 and state.get("action_profile", "tcp-centric") == "tcp-centric"
+    assert not any(state[k]["state"] for k in ("joint_optimizer", "value_optimizer"))
+    commands = [np.zeros(6), *np.eye(6), *-np.eye(6), np.array([.8,-.3,.4,.7,-.6,.45]),
+                np.array([0.,0.,0.,1.e-9,-2.e-9,0.]), *map(np.asarray,itertools.product((-1.,1.), repeat=6))]
+    rows = []
+    for file in sorted((ACTOR_MB256 / "eval10").glob("eval_*.npz")):
+        with np.load(file) as ar:
+            if "label_pose" not in ar:
+                continue
+            for j in (0, len(ar["action"])//2, len(ar["action"])-1):
+                ref, tcp, pose = (ar[k][j].astype(float) for k in ("reference_error", "tcp_in_fixture", "label_pose"))
+                pbase = tcp[:3] + Task.carry_m * ref[:3]
+                base = Rotation.from_rotvec(Task.carry_rad * ref[3:]) * Rotation.from_quat(np.roll(tcp[3:],-1))
+                hand = Rotation.from_quat(np.roll(pose[3:],-1))
+                lever = base.apply(pose[:3])
+                for i,a in enumerate(commands):
+                    cmd, alpha = plug_to_tcp(a, lever)
+                    desired = Rotation.from_rotvec(cmd[3:].astype(float)*ACTION_RAD) * base
+                    plug = pbase + ACTION_M*cmd[:3].astype(float) + desired.apply(pose[:3])
+                    turn = Rotation.from_rotvec(alpha*ACTION_RAD*a[3:])
+                    ep = np.linalg.norm(plug - (pbase + lever + alpha*ACTION_M*a[:3]))
+                    er = ((turn*base*hand).inv() * desired * hand).magnitude()
+                    assert ep < 2e-10 and er < 1e-9 and np.max(np.abs(cmd)) <= 1
+                    if not a[3:].any():
+                        assert alpha == 1 and np.array_equal(a, cmd)
+                    if alpha < 1:
+                        larger = np.linspace(alpha, 1., 65)[1:,None]
+                        rotated = Rotation.from_rotvec(larger * ACTION_RAD*a[3:]).apply(lever)
+                        assert (np.abs(larger*a[:3]+(lever-rotated)/ACTION_M).max(axis=1) > 1).all()
+                    rows.append(dict(seed=int(ar["seed"]), action_index=j, case=i, alpha=alpha,
+                                     plug_position_error_m=ep, rotation_error_rad=er))
+    assert rows and any(r["alpha"] < 1 for r in rows)
+    dest.mkdir(exist_ok=True)
+    write(dest / "action-check.csv", rows)
+    state.update(action_profile="plug-centric", experiment=dest.name, source=str(src))
+    tmp = path.with_suffix(".tmp")
+    torch.save(state, tmp)
+    tmp.replace(path)
+    (dest / "joint.pt").symlink_to(path.name)
+    print("ACTION_INITIAL", src, len(rows), "cases, max position/rotation residual",
+          max(r["plug_position_error_m"] for r in rows), max(r["rotation_error_rad"] for r in rows), flush=True)
+
+
+def action_results():
+    """Compare target motion with actual, next-frame Plug motion on the paired regression."""
+    from oracle_00015 import assembly
+    from pose_while_inserting.ppo_env import Task
+    from pose_while_inserting.plug_action import ACTION_M, ACTION_RAD
+    from scipy.spatial.transform import Rotation
+
+    steps, alpha_rows = [], []
+    for profile, root in (("tcp-centric", ACTOR_MB256), ("plug-centric", PLUG_ACTION)):
+        for file in sorted((root / "eval10").glob("eval_*.npz")):
+            with np.load(file) as ar:
+                if "action" not in ar:
+                    continue
+                seed = int(ar["seed"])
+                tcp, hand, ref = (ar[k][:-1].astype(float) for k in ("tcp_in_fixture","label_pose","reference_error"))
+                tcp_command = ar["action"].astype(float)
+                ref_rotation = Rotation.from_rotvec(Task.carry_rad*ref[:,3:])
+                base = ref_rotation * Rotation.from_quat(np.roll(tcp[:,3:], -1, axis=1))
+                base_p = tcp[:,:3] + Task.carry_m*ref[:,:3]
+                lever = base.apply(hand[:,:3])
+                raw = ar["policy_action"] if "policy_action" in ar else tcp_command
+                alpha = ar["action_alpha"] if "action_alpha" in ar else np.ones(len(raw))
+                effective = raw * alpha[:,None]
+                target_r = Rotation.from_rotvec(tcp_command[:,3:]*ACTION_RAD) * base
+                target_p = base_p + tcp_command[:,:3]*ACTION_M
+                if profile == "plug-centric":
+                    assert str(ar["action_profile"]) == profile
+                    np.testing.assert_array_equal(tcp_command, ar["executed_tcp_action"])
+                    np.testing.assert_array_equal(ar["previous_action"][1:], tcp_command)
+                    np.testing.assert_allclose(np.tanh(ar["pre"]), raw, atol=2e-7)
+                    np.testing.assert_allclose(ar["effective_plug_action"], effective, atol=1e-7)
+                    actual_tcp_target = ar["tcp_target_F"].astype(float)
+                    controller_r = Rotation.from_quat(np.roll(actual_tcp_target[:,3:], -1, axis=1))
+                    controller_translation_error = np.linalg.norm(actual_tcp_target[:,:3]-target_p,axis=1)
+                    controller_angle_error = (controller_r*target_r.inv()).magnitude()
+                    assert controller_translation_error.max() < 1e-6 and controller_angle_error.max() < 2e-5
+                    target_r, target_p = controller_r, actual_tcp_target[:,:3]
+                target_plug = target_p + target_r.apply(hand[:,:3])
+                actual = assembly(ar["label_T_F_TCP"], ar["label_pose"])
+                actual_rot = Rotation.from_matrix(actual[:,:3,:3])
+                command_delta = (target_plug-base_p-lever)*1000
+                target_delta = (target_plug-actual[:-1,:3,3])*1000
+                actual_delta = np.diff(actual[:,:3,3],axis=0)*1000
+                target_rot = target_r*Rotation.from_quat(np.roll(hand[:,3:], -1,axis=1))
+                target_dr = (target_rot*actual_rot[:-1].inv()).as_rotvec(degrees=True)
+                actual_dr = (actual_rot[1:]*actual_rot[:-1].inv()).as_rotvec(degrees=True)
+                rot_extra = command_delta - effective[:,:3]*ACTION_M*1000
+                errors = np.column_stack((actual[:-1,:3,3]*1000, actual_rot[:-1].as_rotvec(degrees=True)))
+                in_band = np.flatnonzero(abs(errors[:,2]) < .2)
+                first = int(in_band[0]) if in_band.size else len(raw)
+                for j, err in enumerate(errors):
+                    row = dict(profile=profile, seed=seed, action=j+1, first_band=first+1 if in_band.size else None,
+                               alpha=alpha[j], rotation_extra_xy_mm=np.linalg.norm(rot_extra[j,:2]),
+                               target_tracking_error_mm=np.linalg.norm(target_delta[j]-actual_delta[j]),
+                               target_tracking_error_deg=np.linalg.norm(target_dr[j]-actual_dr[j]),
+                               requested_plug_z_mm=command_delta[j,2], desired_plug_z_mm=target_delta[j,2],
+                               observed_plug_z_mm=actual_delta[j,2], axial_error_mm=err[2],
+                               controller_position_residual_m=controller_translation_error[j] if profile=="plug-centric" else None,
+                               controller_rotation_residual_rad=controller_angle_error[j] if profile=="plug-centric" else None)
+                    for label, move in (("target", np.r_[target_delta[j], target_dr[j]]),
+                                        ("actual", np.r_[actual_delta[j], actual_dr[j]])):
+                        for k, sl in (("xy", slice(0,2)), ("rotation", slice(3,6))):
+                            row[f"{label}_{k}_inward"] = int(err[sl]@move[sl] < 0)
+                        row[f"{label}_joint_inward"] = row[f"{label}_xy_inward"] * row[f"{label}_rotation_inward"]
+                        for i,axis in enumerate(("x","y","z","rx","ry","rz")):
+                            row[f"error_{axis}"] = err[i]
+                            row[f"{label}_{axis}"] = move[i]
+                    steps.append(row)
+    write(PLUG_ACTION/"action_eval_steps.csv", steps)
+    for file in sorted(PLUG_ACTION.glob("action_round_*.npz")):
+        with np.load(file) as ar:
+            alpha = ar["action_alpha"]
+            assert len(np.unique(ar["slot_seed_action_physics"],axis=0)) == len(alpha)
+            np.testing.assert_allclose(np.tanh(ar["pre"]), ar["policy_action"], atol=2e-7)
+            np.testing.assert_allclose(alpha[:,None]*ar["policy_action"], ar["effective_plug_action"], atol=1e-7)
+            scaled = alpha[alpha < 1]
+            alpha_rows.append(dict(round=int(file.stem[-2:]), actions=len(alpha), scaled=len(scaled),
+                               minimum=alpha.min(), p05=np.quantile(alpha,.05), median=np.median(alpha),
+                               mean=alpha.mean(), scaled_median=np.median(scaled) if len(scaled) else None))
+    write(PLUG_ACTION/"action_scaling.csv", alpha_rows)
 
 
 def initialize_plug_actor():
@@ -444,7 +587,9 @@ def critic_results(actor_study=None):
     episodes = []
     folders = [("initial", SOURCE.parent / "before"), ("B10", B / "eval10"), ("new10", dest / "eval10")]
     if actor_study:
-        if actor_study == "actor-plug-results":
+        if actor_study == "plug-action-results":
+            paired = (("tcp", ACTOR_MB256), ("plug", PLUG_ACTION))
+        elif actor_study == "actor-plug-results":
             paired = (("actor175", ACTOR_MB256), ("actor181", ACTOR_PLUG))
         elif actor_study == "actor-minibatch-results":
             paired = (("mb64", ACTOR_EPOCHS), ("mb256", ACTOR_MB256))
@@ -618,7 +763,7 @@ def results(*, budget50=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     sim_stages = ("results", "budget50-results", "critic-init", "critic-results", "actor-epochs-init",
-                  "actor-epochs-results", "actor-minibatch-init", "actor-minibatch-results", "actor-plug-init", "actor-plug-results")
+                  "actor-epochs-results", "actor-minibatch-init", "actor-minibatch-results", "actor-plug-init", "actor-plug-results", "plug-action-init", "plug-action-results")
     parser.add_argument("stage", choices=("init", "offline", *sim_stages))
     args = parser.parse_args()
     if args.stage in sim_stages:
@@ -629,6 +774,11 @@ if __name__ == "__main__":
         ).app
         if args.stage == "critic-init":
             initialize_critic_study()
+        elif args.stage == "plug-action-init":
+            initialize_plug_action()
+        elif args.stage == "plug-action-results":
+            critic_results(actor_study=args.stage)
+            action_results()
         elif args.stage == "actor-plug-init":
             initialize_plug_actor()
         elif args.stage in ("actor-epochs-init", "actor-minibatch-init"):

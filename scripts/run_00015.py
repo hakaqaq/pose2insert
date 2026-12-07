@@ -35,6 +35,7 @@ def main():
                         default='baseline', help='Change one controller input only during the zero-action diagnostic')
     parser.add_argument('--execution-trace', action='store_true', help='Evaluate only the selected execution mode with substep metrics')
     parser.add_argument('--resume', action='store_true', help='Continue completed rounds from this experiment checkpoint')
+    parser.add_argument('--action-profile', choices=('tcp-centric', 'plug-centric'), default='tcp-centric')
     parser.add_argument('--reward-profile', choices=('sdf-progress', 'pose-progress', 'pose-progress-success10'), default='sdf-progress')
     parser.add_argument('--progress-reward', action='store_true', help='Use signed changes in weighted SAPU score')
     parser.add_argument('--execution-mode', choices=('nominal','leaky','bounded-reference'), default='nominal',
@@ -65,6 +66,9 @@ def main():
     args = parser.parse_args()
     reference_policy = (args.execution_mode == 'bounded-reference' and args.privileged_actor
                         and args.reset_distribution in ('bridge', 'near_goal', 'success_neighborhood'))
+    if args.action_profile == 'plug-centric' and (not reference_policy or args.joint_ppo not in
+            ('near-hole-parallel-train', 'near-hole-parallel-evaluate')):
+        parser.error('Plug-centric policy requires bounded-reference training or evaluation')
     if args.success_terminal and not reference_policy:
         parser.error('Success termination requires the bounded-reference privileged policy')
     if (args.evaluate_continuing_policy or args.oracle_control) and not (args.success_terminal and args.checkpoint):
@@ -163,7 +167,7 @@ def main():
     try:
         if args.fr3 or args.xense or args.grasp or args.insert or args.touch or observe:
             from pose_while_inserting.fr3 import run_scene
-            stop_reason = run_scene(app, args.steps, args.device, success_terminal=args.success_terminal, zero_hold_factor=args.zero_hold_factor, payload_probe=args.payload_probe, reference_memory_check=args.reference_memory_check, solver_probe=args.solver_probe, unified_com=args.unified_com, probe_external_forces=args.probe_external_forces_every_iteration, xense=args.xense, grasp=args.grasp, insert=args.insert, touch=args.touch, observe=observe, sequences=args.sequences, joint_ppo=args.joint_ppo, num_envs=args.num_envs, reward_profile=args.reward_profile, progress_reward=args.progress_reward or args.joint_ppo=="near-hole-progress-check", evaluation=evaluation, execution_mode=args.execution_mode, reset_distribution=args.reset_distribution, log_force_only=args.log_force_only, training_paths=(args.train_dir,args.warm_start or args.fork_from,bool(args.fork_from),args.privileged_actor,args.oracle_batch,args.bridge_budget_50) if args.train_dir else None, execution_comparison="trace" if args.execution_trace else args.execution_comparison, rollout_budget=(args.rollouts,args.rollout_actions,args.online_batch,args.fragment_batch,args.resume), rgb=bool(args.joint_ppo) or args.sequences or args.reset_frames or args.observe_rgb or bool(args.mask_clip), mask_clip=args.mask_clip, reset_frames=args.reset_frames)
+            stop_reason = run_scene(app, args.steps, args.device, action_profile=args.action_profile, success_terminal=args.success_terminal, zero_hold_factor=args.zero_hold_factor, payload_probe=args.payload_probe, reference_memory_check=args.reference_memory_check, solver_probe=args.solver_probe, unified_com=args.unified_com, probe_external_forces=args.probe_external_forces_every_iteration, xense=args.xense, grasp=args.grasp, insert=args.insert, touch=args.touch, observe=observe, sequences=args.sequences, joint_ppo=args.joint_ppo, num_envs=args.num_envs, reward_profile=args.reward_profile, progress_reward=args.progress_reward or args.joint_ppo=="near-hole-progress-check", evaluation=evaluation, execution_mode=args.execution_mode, reset_distribution=args.reset_distribution, log_force_only=args.log_force_only, training_paths=(args.train_dir,args.warm_start or args.fork_from,bool(args.fork_from),args.privileged_actor,args.oracle_batch,args.bridge_budget_50) if args.train_dir else None, execution_comparison="trace" if args.execution_trace else args.execution_comparison, rollout_budget=(args.rollouts,args.rollout_actions,args.online_batch,args.fragment_batch,args.resume), rgb=bool(args.joint_ppo) or args.sequences or args.reset_frames or args.observe_rgb or bool(args.mask_clip), mask_clip=args.mask_clip, reset_frames=args.reset_frames)
         else:
             from pose_while_inserting.automate_00015 import run_scene
             run_scene(app, args.steps, args.device)

@@ -164,7 +164,7 @@ def exercise(app, sim_ctx, robot, socket, plug, steps, unified_com=False):
     print("FR3_OK", flush=True)
 
 
-def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, touch=False, observe=False, rgb=False, mask_clip=None, reset_frames=False, sequences=False, joint_ppo=None, num_envs=None, rollout_budget=None, evaluation=None, progress_reward=False, reward_profile='sdf-progress', execution_mode='nominal', execution_comparison=False, training_paths=None, log_force_only=False, reset_distribution='original', zero_hold_factor='baseline', payload_probe=None, probe_external_forces=False, solver_probe=None, unified_com=False, reference_memory_check=False, success_terminal=False):
+def run_scene(app, steps, device, *, action_profile="tcp-centric", xense=False, grasp=False, insert=False, touch=False, observe=False, rgb=False, mask_clip=None, reset_frames=False, sequences=False, joint_ppo=None, num_envs=None, rollout_budget=None, evaluation=None, progress_reward=False, reward_profile='sdf-progress', execution_mode='nominal', execution_comparison=False, training_paths=None, log_force_only=False, reset_distribution='original', zero_hold_factor='baseline', payload_probe=None, probe_external_forces=False, solver_probe=None, unified_com=False, reference_memory_check=False, success_terminal=False):
     zero_hold = joint_ppo == "near-hole-zero-hold"
     if zero_hold or payload_probe:
         rim = payload_probe == "rim"
@@ -242,7 +242,7 @@ def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, tou
                 observation = PairedObservation(sensor, rgb_device=device if rgb else None)
         if scene is not None:
             from .parallel_scene import run_clones
-            return run_clones(app, sim_ctx, scene, robot, socket, plug, faces, joint_ppo,rollout_budget, success_terminal=success_terminal,progress_reward=progress_reward, reward_profile=reward_profile, execution_mode=execution_mode, training_paths=training_paths, reset_distribution=reset_distribution, log_force_only=log_force_only)
+            return run_clones(app, sim_ctx, scene, robot, socket, plug, faces, joint_ppo,rollout_budget, action_profile=action_profile, success_terminal=success_terminal,progress_reward=progress_reward, reward_profile=reward_profile, execution_mode=execution_mode, training_paths=training_paths, reset_distribution=reset_distribution, log_force_only=log_force_only)
         sim_ctx.reset()
         if joint_ppo:
             from .ppo_env import AssemblyEnv
@@ -259,6 +259,7 @@ def run_scene(app, steps, device, *, xense=False, grasp=False, insert=False, tou
                             reset_distribution=reset_distribution, log_force_only=log_force_only, execution_mode=execution_mode, progress_reward=progress_reward, reward_profile=reward_profile, hybrid=joint_ppo.startswith('hybrid-'), scaled_hybrid=scaled_hybrid, near_hole=near_hole,
                             stabilized=joint_ppo not in ('check', 'slip-check'),
                             entry_reset=joint_ppo in ('train', 'evaluate', 'continue', 'continue-eval', 'reset-check', 'reward-check', 'hybrid-check', 'hybrid-train', 'hybrid-continue', 'hybrid-evaluate', 'hybrid-parallel-evaluate', 'hybrid-progress-check'))
+            env.action_profile = action_profile
             env.success_terminal = success_terminal
             env.unified_com = unified_com or reference_policy
             if reference_policy:
