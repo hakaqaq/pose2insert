@@ -312,7 +312,7 @@ class Episode:
         saved_row = {} if row is None else {"episode_stats": json.dumps(row)}
         if self.n == 0:
             np.savez_compressed(CACHE / f"{tag}_{self.seed}.npz", seed=self.seed, reason=self.reason, action_profile=self.action_profile,
-                                reset_error=self.reset_error, **saved_row)
+                                reset_error=self.reset_error, **({"control_pose_source": self.control_pose_source} if hasattr(self,"control_pose_source") else {}), **saved_row)
             return
         d = self.d
         fields = {
@@ -322,6 +322,12 @@ class Episode:
         }
         fields.update({k: v for k, v in d.items() if k.startswith("initial_")})
         tr = self.transitions
+        if hasattr(self, "control_pose_source"):
+            fields.update(control_pose_source=self.control_pose_source,
+                          frame_control_pose_source=np.array([self.control_pose_source if i < len(tr) else "unused"
+                                                              for i in range(self.n)]),
+                          pose_candidate=np.array(self.pose_candidates),
+                          actor_input=np.array([x["actor_input"] for x in tr]).reshape(-1, 18))
         fields["action_profile"] = self.action_profile
         if tr and "policy_action" in tr[0]:
             for k in ("policy_action","executed_tcp_action","effective_plug_action","command_lever_F","action_alpha","tcp_target_F"):
@@ -420,9 +426,13 @@ def alignment_command(tcp, pose, base_p, base_q):
 
 
 @torch.no_grad()
-def collect(env, models, renderer, library, extractor, bg, seed, limit, deterministic, *, initial_only=False, batched_retrieval=True, reserve_action=None, policy_boundary=None, stage=None, pose_ablation=None):
+def collect(env, models, renderer, library, extractor, bg, seed, limit, deterministic, *, initial_only=False, batched_retrieval=True, reserve_action=None, policy_boundary=None, stage=None, pose_ablation=None, control_pose_source=None):
     from .ws_observation import UnloadedReferenceError
-    privileged = pose_ablation == 'privileged_actor'
+    if control_pose_source is not None and not (
+            deterministic and pose_ablation == "privileged_actor" and not policy_boundary
+            and not reserve_action and control_pose_source in ("gt", "predicted")):
+        raise ValueError("Explicit pose source requires frozen privileged policy evaluation")
+    privileged = pose_ablation == 'privileged_actor' and control_pose_source != "predicted"
     if pose_ablation and not privileged and (not deterministic or policy_boundary or reserve_action):
         raise ValueError("Pose ablation is evaluation-only")
     wall_start = perf_counter()
@@ -433,6 +443,9 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
     if stage:
         stage("reset")
     e = Episode(seed, limit)
+    if control_pose_source:
+        e.control_pose_source = control_pose_source
+        e.pose_candidates = []
     manual_tcp = (deterministic and getattr(env, "oracle_control", None)) or pose_ablation in ("servo_pred", "servo_gt")
     e.action_profile = "tcp-centric" if manual_tcp else env.action_profile
     e.execution_mode = env.execution_mode
@@ -469,11 +482,13 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
         if env.success_terminal and t and e.transitions[-1]["terminated"]:
             # Snapshot the terminating substep, including RGB. No subsequent Actor call or bootstrap.
             e.status.append("terminal")
-            e.online_pose.append(d["label_pose"][t].copy())
+            e.online_pose.append(np.full(7, np.nan) if control_pose_source else d["label_pose"][t].copy())
+            if control_pose_source:
+                e.pose_candidates.append(np.full(7, np.nan))
             e.forward_ms.append(e.sense_ms[-1])
             e.transitions[-1]["next_value"] = 0.
             break
-        if t == 0 and not privileged:
+        if t == 0 and not privileged and (not control_pose_source or d["available"][t].all()):
             with region("retrieve"):
                 r = retrieve_top8(
                     renderer,
@@ -497,7 +512,14 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
             if status == 'ok':
                 detail['memory'] = memory_at(enc, d, t, enc.cfg.history, features)
         else:
-            pose, status = advance(renderer, enc, dec, d, t, pose, features, enc.cfg.history, details=detail)
+            sensor_data = d
+            if control_pose_source == "predicted":
+                sensor_data = {k: d[k] for k in ("images", "low", "available", "opening_m", "observed", "valid",
+                                                   "joint_position_m", "reference_m", "initial_ids", "initial_pose",
+                                                   "initial_mask") if k in d}
+            pose, status = advance(renderer, enc, dec, sensor_data, t, pose, features, enc.cfg.history, details=detail)
+        if control_pose_source:
+            e.pose_candidates.append(pose[0].cpu().numpy().copy() if pose is not None else np.full(7, np.nan))
         if status in ("illegal_prior", "illegal_update"):
             failed = prior if status == "illegal_prior" else pose
             status += (
@@ -536,7 +558,11 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
                 return torch.full_like(control_pose[:, :6], float("nan")), command, float("nan"), {}
             with region("actor"):
                 extra = (as_tensor(d["reference_error"][t:t+1], device),) if "reference_error" in d else ()
-                mean = actor(detail["memory"][:, -1], low, control_pose, *extra)
+                if control_pose_source:
+                    inputs = actor.policy_input(detail["memory"][:, -1], low, control_pose, *extra)
+                    mean = actor.head(inputs)
+                else:
+                    mean = actor(detail["memory"][:, -1], low, control_pose, *extra)
             if deterministic:
                 pre = mean
             elif hasattr(env, "action_rng"):
@@ -550,6 +576,8 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
             if env.reset_distribution in ('mixed', 'success_neighborhood') or env.success_terminal:
                 behavior = dict(old_mean=mean[0].detach().cpu().numpy().copy(),
                                 old_log_std=actor.dist(mean).scale[0].log().detach().cpu().numpy().copy())
+            if control_pose_source:
+                behavior["actor_input"] = inputs[0].cpu().numpy().copy()
             if privileged and not deterministic:
                 behavior['frozen_z'] = detail['memory'][0,-1].detach().clone()
             if env.action_profile == "plug-centric":
@@ -1325,6 +1353,7 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
         CACHE = JOINT_CACHE / env.reward.experiment
     if training_paths:
         CACHE = Path(training_paths[0]).expanduser().resolve()
+    control_pose_source = evaluation[7] if evaluation and len(evaluation) > 7 else None
     if evaluation:
         checkpoint, requested_seeds, directory, reference = evaluation[:4]
         pose_ablation = evaluation[4] if len(evaluation) > 4 else None
@@ -1484,6 +1513,9 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
             raise ValueError("Evaluation controller/input profile differs from checkpoint")
         if weights.get('privileged_actor', False) and pose_ablation != 'privileged_actor':
             raise ValueError('Privileged policy evaluation requires --privileged-actor')
+        if control_pose_source and not (weights.get("privileged_actor") and actor.observation_profile == Actor.TASK_PROFILE
+                                        and env.action_profile == "plug-centric" and env.success_terminal):
+            raise ValueError("Expected the frozen task-relative Oracle benchmark")
         if weights.get("log_force_only", False) != env.log_force_only:
             raise ValueError("Evaluation force termination setting differs from checkpoint")
         if (weights.get("reward_config", {}).get("version", weights["experiment"]) if env.progress_reward else weights["experiment"]) != (env.reward.experiment if env.progress_reward else "batched64-v1") or Config(**weights["config"]) != replace(c, **{k: weights["config"][k] for k in ("seed", "rounds", "batch")}):
@@ -1494,6 +1526,8 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
     for k, m in zip(("encoder", "decoder", "actor", "critic"), models):
         m.load_state_dict(weights[k])
         m.eval()
+        if control_pose_source:
+            m.requires_grad_(False)
     if evaluation and env.oracle_control == "plug-pulses":
         from .feedback_pulses import run_pulses
         run_pulses(env, requested_seeds, CACHE, checkpoint)
@@ -1522,7 +1556,7 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
         seeds = requested_seeds
     for seed in seeds:
         e = collect(env, models, renderer, library, extractor, bg, seed, env.cfg.horizon - 1, True,
-                    pose_ablation=pose_ablation if evaluation else None)
+                    pose_ablation=pose_ablation if evaluation else None, control_pose_source=control_pose_source)
         e.save("eval")
         row = episode_stats(e, "eval")
         if parallel:
@@ -1530,6 +1564,8 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
         if evaluation:
             row.update(pose_ablation=pose_ablation or "actor_pred", execution_mode=env.execution_mode, split="specified", checkpoint=str(checkpoint), round=weights["round"],
                        reset_error=getattr(e, "reset_error", None), handoff=bool(e.status and e.status[0] == 'ok'))
+            if control_pose_source:
+                row.update(control_pose_source=control_pose_source, physical_handoff=hasattr(e, "reset_boundary"))
             print("EVAL_RESULT", seed, row["steps"], row["reason"], row["first_success_step"], flush=True)
         if evaluation:
             row.update(action_profile=e.action_profile, policy_action_profile=env.action_profile, success_terminal=env.success_terminal, source_success_terminal=weights.get("success_terminal", False),

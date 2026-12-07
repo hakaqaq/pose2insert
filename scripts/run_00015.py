@@ -45,6 +45,8 @@ def main():
     parser.add_argument('--checkpoint', help='Evaluate this physical policy checkpoint')
     parser.add_argument('--eval-seeds', type=int, nargs='+')
     parser.add_argument('--result-dir')
+    parser.add_argument('--control-pose-source', choices=('gt', 'predicted'),
+                        help='Frozen Oracle evaluation: source used by both Actor and action mapping.')
     parser.add_argument('--pose-ablation', choices=('actor_gt','servo_pred','servo_gt'),
                         help='Frozen near-goal evaluation only; replace policy pose or action generator.')
     parser.add_argument('--pose-reference', help='Earlier checkpoint for same-trajectory perception comparison')
@@ -142,6 +144,10 @@ def main():
             parser.error('--privileged-actor requires a mixed training fork/resume or explicit Nominal progress evaluation')
         if evaluation:
             evaluation = (*evaluation[:4], 'privileged_actor', args.evaluate_continuing_policy, args.oracle_control)
+    if args.control_pose_source:
+        if not (evaluation and args.privileged_actor and not args.oracle_control and not args.evaluate_continuing_policy):
+            parser.error('--control-pose-source requires explicit frozen privileged policy evaluation')
+        evaluation = (*evaluation, args.control_pose_source)
     if args.pose_ablation and not (evaluation and args.reset_distribution == 'near_goal' and
             not (args.execution_trace or args.execution_comparison or args.pose_reference)):
         parser.error('--pose-ablation requires an explicit near-goal deterministic evaluation')

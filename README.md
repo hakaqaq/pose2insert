@@ -2779,3 +2779,29 @@ KL 及 clip fraction 使用实际执行的 minibatch 并按样本次数加权。
 47D 第 5 轮在五轴上即使只看符号也均无正确双向换向。第 10 轮 Rx 正确换向 1,446/1,785（81.0%），其中 1,225 对超过分辨线。其他四轴均为 0。第十轮 47D 在负/正误差下的平均原始同轴命令分别为 X +2.953/+2.946 µm、Y +0.279/+0.358 µm、Rx +0.002215/−0.001154°、Ry −0.000459/−0.000467°、Rz −0.000991/−0.001127°。完整偏置、各探针幅度、Jacobians 和逐步物理方向分别见 `feedback_pairs.csv`、`feedback_jacobian.csv`、`eval_motion.csv`。全批 log-prob 重放最大绝对误差为 1.43×10⁻⁶。47D 训练在成功邻域、横向、旋转、联合四类的探索成功/完结数为 2/25、6/46、2/43、1/30。
 
 在本次相同预算与固定随机流的 Oracle Bridge 实验中，删除 z 改善了 Rx 反馈和部分 seed 的成功率，同时保留原 47 维几何特征仍不足以学到多轴协调与到位制动。18D 的横向反馈及确定性覆盖优势无法仅由删除 z 解释。实验测量的是冻结潜变量作为当前策略输入的效果；Encoder 表征质量、触觉对其他任务或预测 pose 的价值需要独立证据。固定开发 seed 和单条训练随机流也限制了泛化判断。
+
+### 冻结 18D Actor 的控制位姿来源
+
+`oracle-bridge-task-relative18-v1/perception-ablation/` 保存同一个 `round_10.pt` 在 GT 和在线触觉预测下的回归。两组都传 `--privileged-actor` 选择原 Oracle benchmark 配置，再由评估专用的 `--control-pose-source gt|predicted` 选择实际控制输入。四个网络从指定 checkpoint 严格加载、eval 并关闭梯度。预测组在动作前用实测双侧触觉、开度和固定库 Top-8，两轮精化后以自身上一帧预测沿 `sequence_pose.advance` 递推。递推的输入字典只包含观测与首帧候选。Actor 的六维 Plug 装配误差与 Plug→TCP 力臂共享本帧同一份 pose，原参考误差、上一实发 TCP 动作、保护、奖励、成功终止语义保持一致。Critic 仍可读取标签，不参与动作生成。
+
+`eval_*.npz` 保存动作前的 `actor_input`、`online_pose`、`pose_candidate`、`pose_status`、真实位姿、实发命令及目标。每个观测的 `frame_control_pose_source` 记录实际发动作时的来源，末帧标记 `unused`。reset 失败单列，物理交接与感知初始化分别记录。先导使用 36086、36084；正式评估重新按原顺序运行全部八个 seed，先导回合不计入正式分母。
+
+```bash
+r="$HOME/.cache/pose_while_inserting/joint-ppo/oracle-bridge-task-relative18-v1"
+d="$r/perception-ablation"
+base=(--headless --enable_cameras "--kit_args=--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+      --joint-ppo near-hole-parallel-evaluate --checkpoint "$r/round_10.pt"
+      --action-profile plug-centric --execution-mode bounded-reference --progress-reward
+      --privileged-actor --success-terminal --reward-profile joint-alignment --reset-distribution bridge)
+for src in gt predicted; do
+  python scripts/run_00015.py "${base[@]}" --control-pose-source "$src" --eval-seeds 36086 36084 --result-dir "$d/pilot/$src"
+done
+python scripts/frozen_pose_source.py --pilot
+for src in gt predicted; do
+  python scripts/run_00015.py "${base[@]}" --control-pose-source "$src" \
+    --eval-seeds 36081 36086 36082 36083 36085 36087 36084 36090 --result-dir "$d/$src"
+done
+python scripts/frozen_pose_source.py
+```
+
+`pose_frames.csv` 对相同动作前状态用实际来源和 GT 分别重算 Actor、限幅映射及 TCP 目标。固定原命令、只替换力臂的目标差单独记录。手内平移残差为预测减真值（TCP 系，mm），旋转残差为 Log(R_pred R_gtᵀ)（TCP 系，°）。真实装配目标偏差另在 Fixture 系记录。内收方向分辨线沿用每步 1 µm 和 0.001°。`paired_physical_states.csv` 是两组实际访问的状态，按 seed 和动作序号配对，包含实际物理步号；`estimator_on_gt_observations.csv` 是在 GT 已执行轨迹的真实 RGB 和实发动作历史上离线运行同一估计器的结果。`physical_outcomes.csv` 提供完整分母、初态、终态、跟踪有效性、事件和结束原因。
