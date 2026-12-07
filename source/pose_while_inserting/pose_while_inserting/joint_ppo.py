@@ -145,14 +145,15 @@ class Actor(nn.Module):
 
 
 class Critic(nn.Module):
-    def __init__(self, c, reference_policy=False):
+    def __init__(self, c, reference_policy=False, enhanced=False):
         super().__init__()
         self.cfg = c
-        self.state = mlp([35 + (6 if reference_policy else 0), 256, 128], True)
+        self.enhanced = enhanced
+        self.state = mlp([35 + (6 if reference_policy else 0) + (8 if enhanced else 0), 256, 128], True)
         self.geom = mlp([64, 128, 128], True)
         self.value = mlp([256, 256, 128, 1])
 
-    def forward(self, low, dq, gt, sdf, reference_error=None):
+    def forward(self, low, dq, gt, sdf, reference_error=None, critic_context=None):
         b = torch.cat(
             (
                 low[:, :7] / math.pi,
@@ -166,6 +167,10 @@ class Critic(nn.Module):
         )
         if reference_error is not None:
             b = torch.cat((b, reference_error), dim=1)
+        if self.enhanced != (critic_context is not None):
+            raise ValueError("Critic context/profile mismatch")
+        if critic_context is not None:
+            b = torch.cat((b, critic_context), dim=1)
         return self.value(
             torch.cat((self.state(b), self.geom(FixtureSDF.critic_input(sdf))), dim=1)
         ).flatten()
@@ -274,7 +279,7 @@ class Episode:
 
 def critic_fields(d):
     keys = ("arm_dq", "label_pose", "label_sdf_m")
-    return (*keys, "reference_error") if "reference_error" in d else keys
+    return (*keys, *(k for k in ("reference_error", "critic_context") if k in d))
 
 
 def value_at(critic, d, t):
@@ -731,6 +736,10 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
         for t in range(e.update_start, len(e.transitions), BPTT)
     ]
     rng.shuffle(chunks)
+    study = None
+    if critic.enhanced:
+        from .critic_study import CriticBatch, gradient_parts
+        study = CriticBatch(episodes, critic, c)
     before = [module_vector(m) for m in models]
     metrics = []
     audit = {} if gradient_probe else None
@@ -779,6 +788,9 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
                     rat = ratio.detach().cpu().numpy()
                     clipped = np.where(adv >= 0, np.minimum(rat, 1+c.clip), np.maximum(rat, 1-c.clip))
                     np.testing.assert_allclose(loss.item(), -(adv*clipped).mean(), atol=1e-6)
+                if study:
+                    winning = [e in study.winners for e, _ in records]
+                    winning_grad = gradient_parts(actor, ratio, batch, winning, c.clip)
                 loss.backward()
                 objective = loss.detach().item()
                 metrics.extend((objective, np.nan, np.nan, np.nan, v) for v in ratio.detach().tolist())
@@ -871,6 +883,8 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
                     kl_skipped += used
                     used = 0
             if used:
+                if study:
+                    study.actor_step(actor, winning_grad, sum(winning))
                 joint_samples += used
                 torch.nn.utils.clip_grad_norm_(
                     [*enc.parameters(), *dec.parameters(), *actor.parameters()],
@@ -879,13 +893,30 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
                 )
                 joint_opt.step()
                 joint_steps += 1
-            torch.nn.utils.clip_grad_norm_(critic.parameters(), c.grad_limit, error_if_nonfinite=True)
+            norm = torch.nn.utils.clip_grad_norm_(critic.parameters(), c.grad_limit, error_if_nonfinite=True)
+            if study:
+                study.norms.append(norm.item())
             if timing:
                 timing.use("critic")
             with region("critic_step"):
                 value_opt.step()
             if timing:
                 timing.use("optimizer")
+    if study:
+        from .parallel_update import critic_backward
+        study.measure(critic, c.grad_limit)
+        for _ in range(3):
+            for offset in range(0, len(chunks), c.minibatch // BPTT):
+                group = chunks[offset:offset + c.minibatch // BPTT]
+                value_opt.zero_grad()
+                critic_backward(group, critic, models[:3], None, timing)
+                norm = torch.nn.utils.clip_grad_norm_(critic.parameters(), c.grad_limit, error_if_nonfinite=True)
+                study.norms.append(norm.item())
+                value_opt.step()
+            study.measure(critic, c.grad_limit)
+        advantage_diagnostics.update(critic_fit_epochs=study.epochs, advantage_credit=study.credit,
+            successful_segment_actor_samples=study.winner_samples,
+            actor_gradient_norm_sums_success_other=study.gradient_masses.tolist())
     m = np.array(metrics)
     delta = [(module_vector(module) - x).norm().item() for module, x in zip(models, before)]
     result = dict(
@@ -1178,7 +1209,7 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
     rng = np.random.default_rng(c.seed)
     dev = env.robot.device
     pc, enc, dec = load_model(DIRECTORY, "stability_temporal_best.pt", dev)
-    actor, critic = Actor(c, env.reference_policy).to(dev), Critic(c, env.reference_policy).to(dev)
+    actor, critic = Actor(c, env.reference_policy).to(dev), Critic(c, env.reference_policy, env.reward_profile == "pose-progress-success10").to(dev)
     models = (enc, dec, actor, critic)
     renderer = CandidateRenderer(dev)
     with np.load(Path(__file__).with_name("data") / "inhand_00015.npz") as f:
@@ -1299,6 +1330,8 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
     if evaluation:
         if weights.get("reward_config", {}).get("profile", "sdf-progress") != env.reward_profile:
             raise ValueError("Evaluation reward profile differs from checkpoint")
+        from .critic_study import check_profile
+        check_profile(weights, env)
         if weights.get("bridge_exploration"):
             c = replace(c, initial_log_std=weights["config"]["initial_log_std"])
         override = len(evaluation) > 5 and evaluation[5]
@@ -1355,12 +1388,13 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
             print("EVAL_RESULT", seed, row["steps"], row["reason"], row["first_success_step"], flush=True)
         if evaluation:
             row.update(success_terminal=env.success_terminal, source_success_terminal=weights.get("success_terminal", False),
-                       actor_observation_profile=actor.observation_profile, reward_profile=env.reward_profile, control=env.oracle_control or "actor")
+                       actor_observation_profile=actor.observation_profile, success_reward_weight=getattr(env.reward, "success_reward_weight", 1.), reward_profile=env.reward_profile, control=env.oracle_control or "actor")
             if e.reason == "success" and env.success_terminal:
                 last = e.transitions[-1]
                 assert last["terminated"] and not last["truncated"] and last["next_value"] == 0
                 assert e.d["physics_step"][e.n-1] == env.first_precise_step
-                assert sum(tr["success_reward"] for tr in e.transitions) == last["success_reward"] == 1
+                assert sum(tr.get("success_event", bool(tr["success_reward"])) for tr in e.transitions) == 1
+                assert last["success_reward"] == env.reward.success_reward_weight
                 row.update(env.hold_after_success())
         stats.append(row)
         if before:

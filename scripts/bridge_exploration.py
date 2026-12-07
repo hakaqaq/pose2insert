@@ -40,6 +40,54 @@ def initialize():
         link.symlink_to(path.name)
 
 
+def initialize_critic_study():
+    import torch
+    from oracle_00015 import assembly
+    from pose_while_inserting.critic_study import critic_context
+    from pose_while_inserting.joint_ppo import Config, Critic
+    from pose_while_inserting.automate_00015 import SceneConfig
+    from scipy.spatial.transform import Rotation
+
+    src = B / "round_00.pt"
+    dest = ROOT / "oracle-bridge-critic-success10-v1"
+    state = torch.load(src, map_location="cpu", weights_only=True)
+    if state["round"] != 0 or any(state[key]["state"] for key in ("joint_optimizer", "value_optimizer")):
+        raise ValueError("Expected original B initialization with empty Adam states")
+    if (dest / "joint.pt").exists() or (dest / "round_00.pt").exists():
+        raise FileExistsError(dest)
+    cfg = Config(**state["config"])
+    old, new = Critic(cfg, True).eval(), Critic(cfg, True, enhanced=True).eval()
+    old.load_state_dict(state["critic"])
+    state["critic"]["state.0.weight"] = torch.nn.functional.pad(state["critic"]["state.0.weight"], (0, 8))
+    new.load_state_dict(state["critic"])
+    scene = SceneConfig()
+    goal = np.eye(4)
+    goal[:3,:3] = Rotation.from_quat(np.roll(scene.target_quat, -1)).as_matrix()
+    goal[:3,3] = scene.target_pos
+    max_err, n = 0., 0
+    with torch.no_grad():
+        for path in sorted((B / "eval10").glob("eval_*.npz")):
+            with np.load(path) as ar:
+                if "label_pose" not in ar:
+                    continue
+                low = np.column_stack([ar[k] for k in ("arm_q", "tcp_in_fixture", "opening_m", "previous_action")])
+                inp = [torch.as_tensor(x, dtype=torch.float32) for x in (
+                    low, ar["arm_dq"], ar["label_pose"], ar["label_sdf_m"], ar["reference_error"])]
+                error = np.linalg.inv(goal) @ assembly(ar["label_T_F_TCP"], ar["label_pose"])
+                context = torch.from_numpy(critic_context(error, ar["settled_ticks"], np.arange(len(low))))
+                a, b = old(*inp), new(*inp, context)
+                torch.testing.assert_close(a, b, atol=1e-6, rtol=1e-5)
+                max_err, n = max(max_err, (a-b).abs().max().item()), n + len(low)
+    assert n > 0
+    state.update(source=str(src), experiment=dest.name, critic_epochs=4, critic_state_dim=49,
+                 success_reward_weight=10., initial_value_check=dict(n=n, max_abs=max_err))
+    state["reward_config"].update(profile="pose-progress-success10", success=10.)
+    dest.mkdir(exist_ok=True)
+    torch.save(state, dest / "round_00.pt")
+    (dest / "joint.pt").symlink_to("round_00.pt")
+    print("CRITIC_INITIAL_VALUE", n, max_err, flush=True)
+
+
 def offline():
     from oracle_00015 import assembly
     from pose_while_inserting.bridge_00015 import (
@@ -142,7 +190,7 @@ def offline():
         raise SystemExit(2)
 
 
-def evaluation_rows(folder, task, *, compare_pose_progress=False):
+def evaluation_rows(folder, task, *, compare_pose_progress=False, success10_comparison=False):
     from oracle_00015 import assembly
     from pose_while_inserting.bridge_00015 import (
         POSE_FIELDS,
@@ -194,7 +242,7 @@ def evaluation_rows(folder, task, *, compare_pose_progress=False):
             costs = assembly_cost(assembly(tf, pose))
             expected = pose_progress(costs[:-1], costs[1:], high[:-1] | high[1:])
             total = ar["progress_reward"] + ar["success_reward"] + ar["first_capture_reward"]
-            if r.get("reward_profile") == "pose-progress":
+            if r.get("reward_profile") in ("pose-progress", "pose-progress-success10"):
                 actual = np.stack([ar[k] for k in POSE_FIELDS], axis=1)
                 np.testing.assert_array_equal(ar["pose_progress_blocked"], high[:-1] | high[1:])
                 row["max_pose_part_replay_error"] = np.abs(actual - expected).max()
@@ -202,12 +250,70 @@ def evaluation_rows(folder, task, *, compare_pose_progress=False):
                 total = total + actual.sum(axis=1)
             np.testing.assert_allclose(total, ar["reward"], rtol=0, atol=1e-8)
             if compare_pose_progress:
-                if r.get("reward_profile") != "pose-progress":
+                if r.get("reward_profile") not in ("pose-progress", "pose-progress-success10"):
                     total = total + expected.sum(axis=1)
                 row["discounted_return_B"] = float((0.99 ** np.arange(len(actions))) @ total)
+            if success10_comparison:
+                event = ar["success_reward"] > 0
+                assert int(event.sum()) == int(row["success"])
+                if "success_event" in ar:
+                    np.testing.assert_array_equal(event, ar["success_event"])
+                    np.testing.assert_array_equal(ar["success_reward"], 10. * event)
+                gamma = .99 ** np.arange(len(actions))
+                row["return_at_success10"] = float(gamma @ (total - ar["success_reward"] + 10.*event))
+                z = assembly(tf, pose)[:, 2, 3]
+                inside = (costs[1:] < .5).all(1)
+                row.update(inside_frames=int(inside.sum()), max_hold_ticks=int(ar["settled_ticks"].max()))
+                reached = np.flatnonzero(abs(z[:-1]) < .00020)
+                if reached.size:
+                    first = int(reached[0])
+                    row["first_axial_frame"] = first
+                    for name, sample in (("approach", actions[max(0,first-10):first,2]),
+                                         ("at_depth", actions[first:first+10,2])):
+                        if sample.size:
+                            row[name+"_z_command"] = float(sample.mean())
+                            row[name+"_up_fraction"] = float((sample > 0).mean())
+                if "critic_context" in ar:
+                    from pose_while_inserting.critic_study import critic_context
+                    context = critic_context(assembly(tf, pose), ar["settled_ticks"], np.arange(len(tf)))
+                    np.testing.assert_allclose(ar["critic_context"], context, atol=.001)
+                    if event.any():
+                        assert ar["terminated"][-1] and not ar["truncated"][-1] and ar["next_value"][-1] == 0
     if len(rows) != 8 or len({r["seed"] for r in rows}) != 8:
         raise ValueError(f"Incomplete evaluation in {folder}")
     return rows
+
+
+def critic_results():
+    import ast
+    dest = ROOT / "oracle-bridge-critic-success10-v1"
+    episodes = []
+    folders = [("initial", SOURCE.parent / "before"), ("B10", B / "eval10"), ("new10", dest / "eval10")]
+    if (dest / "eval10_new/evaluation.csv").exists():
+        folders.append(("new10_independent", dest / "eval10_new"))
+    for tag, folder in folders:
+        for row in evaluation_rows(folder, "bridge", compare_pose_progress=True, success10_comparison=True):
+            episodes.append(dict(tag=tag, **row))
+    write(dest / "fixed_results.csv", episodes)
+    fits, groups = [], []
+    for row in csv.DictReader((dest / "updates.csv").open()):
+        epochs = ast.literal_eval(row["critic_fit_epochs"])
+        assert len(epochs) == 5
+        for epoch, table in enumerate(epochs):
+            assert sum(table[k]["n"] for k in ("A", "B", "C", "aligned_waiting_for_grip") if k in table) == int(row["actions"])
+            for name, values in table.items():
+                if name != "gradient":
+                    entry = dict(round=row["round"], epoch=epoch, group=name, **values)
+                    if name == "all" and epoch:
+                        entry.update({"gradient_"+k:v for k,v in table["gradient"].items()})
+                    fits.append(entry)
+        stats = ast.literal_eval(row["bridge_groups"])
+        assert sum(s.get("success", 0) for s in stats.values()) == int(row["precise_success"])
+        for group, v in stats.items():
+            groups.append(dict(round=row["round"], group=group, actions=v["actions"], ended=v["ended"],
+                success=v.get("success",0), handoffs=v["handoffs"], safety_ends=v["safety_ends"]))
+    write(dest / "critic_fit.csv", fits)
+    write(dest / "group_results.csv", groups)
 
 
 def results(*, budget50=False):
@@ -315,15 +421,20 @@ def results(*, budget50=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("init", "offline", "results", "budget50-results"))
+    parser.add_argument("stage", choices=("init", "offline", "results", "budget50-results", "critic-init", "critic-results"))
     args = parser.parse_args()
-    if args.stage in ("results", "budget50-results"):
+    if args.stage in ("results", "budget50-results", "critic-init", "critic-results"):
         from isaaclab.app import AppLauncher
 
         app = AppLauncher(
             headless=True, kit_args=f"--/persistent/isaac/asset_root/cloud={ROOT.parent / 'official'}"
         ).app
-        results(budget50=args.stage == "budget50-results")
+        if args.stage == "critic-init":
+            initialize_critic_study()
+        elif args.stage == "critic-results":
+            critic_results()
+        else:
+            results(budget50=args.stage == "budget50-results")
         app.close()
     else:
         {"init": initialize, "offline": offline}[args.stage]()

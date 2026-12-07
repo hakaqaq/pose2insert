@@ -53,6 +53,7 @@ def prepare_capture(plug, socket):
 
 
 class HybridReward(AssemblyReward):
+    success_reward_weight = 1.
     experiment = HYBRID
     use_engagement_bonus = False
     extra_fields = FIELDS
@@ -106,7 +107,7 @@ class HybridReward(AssemblyReward):
 
     def step(self, *args):
         parts = super().step(*args)
-        capture, success = float(self.pending_capture), float(self.pending_success)
+        capture, success = float(self.pending_capture), self.success_reward_weight * float(self.pending_success)
         self.pending_capture = self.pending_success = False
         weighted = self.dense_weight * parts["dense_reward"]
         if "dense_reward_weighted" in self.extra_fields:
@@ -178,3 +179,14 @@ class PoseProgressReward(ProgressReward):
         parts["total_reward"] += float(bonus.sum())
         self.previous_cost, self.previous_high = current, high
         return parts
+
+
+class Success10Reward(PoseProgressReward):
+    success_reward_weight = 10.
+    extra_fields = (*PoseProgressReward.extra_fields, "success_event")
+
+    def step(self, *args):
+        event = bool(self.pending_success)
+        parts = super().step(*args)
+        assert parts["success_reward"] == self.success_reward_weight * event
+        return dict(parts, success_event=event)

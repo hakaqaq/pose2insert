@@ -85,7 +85,7 @@ def bridge_update_stats(episodes, critic):
                              ev_after=float(fit["critic_ev_after"]) if fit["critic_ev_after"] is not None else None,
                              gae_mean=float(gae.mean()), gae_std=float(gae.std()),
                              progress=float(sum(r["progress_reward"] for r in tr)), capture=int(sum(r["first_capture_reward"] for r in tr)),
-                             success=int(sum(r["success_reward"] for r in tr)))
+                             success=int(sum(r.get("success_event", bool(r["success_reward"])) for r in tr)))
     return result
 
 

@@ -2105,3 +2105,23 @@ python scripts/bridge_exploration.py budget50-results
 | 50 | 7/8 | 2/7 | 36086、36082 | 0.192 | 0.135→0.183 | 0.207→0.871 |
 
 第 20、50 轮八例评估分别耗时 314、316 秒。两次均有五例到时限，36081 的初始横向误差 0.08285 mm 超过其成功邻域交接上限 0.08 mm。逐 seed 动作、误差和回报见 `budget50_fixed_results.csv`。第 50 轮的 36082 在第 16 个动作成功，横向误差 0.203→0.110 mm；原先成功的联合组 36090 此次到时限，横向 0.172→0.210 mm、旋转 0.289→1.390°。另一横向样本 36083 实际缩小了横向误差（0.227→0.106 mm），同时姿态从 0.029° 偏至 1.463°。对全部交接回合分别计算前十步目标增量朝误差内侧的比例，再对回合等权平均，横向／旋转从第 10 轮的 32.9%／17.1% 上升至第 50 轮的 51.4%／64.3%。不过在初始 Y 偏差符号相反的 36082 和 36090，前十步 Plug 目标的平均 Y 增量仍同为正（+0.0359、+0.0092 mm/步）。预算增加带来了一个可重复的新横向成功案例，同时丢失原联合成功，端到端成功率仍为 2/8。两个旋转组和两个联合组在第 50 轮均未成功；尚无跨方向可靠纠偏的证据，预留泛化种子未启用。
+
+### Bridge 真值策略：增强 Critic 与首次成功 +10（十轮）
+
+本实验从 B 分支 `oracle-bridge-pose-progress-v1/round_00.pt` 继承四个网络、原探索与随机流，两套 Adam 从空状态开始。Critic 保留原 41 维状态与同序 64 点 SDF。状态分支追加目标 CAD 系中的真值 Plug 有符号 XYZ 和旋转对数向量，分别按 (0.15, 0.15, 0.20) mm 和 0.25° 归一化，再追加 `min(settled_ticks,24)/24` 与 `max(255-count,0)/255`。这八维独立归档为同刻的 `critic_context`，包含切批时的 bootstrap 观测和成功子步的终态。Actor 维持 175 维。新列初始为零。历史 checkpoint 默认首次成功 +1、Critic 1 epoch；本实验保存并核对 +10、49 维、4 epochs 及独立奖励 profile。布尔首次成功事件与奖励金额分别统计。
+
+每批先用旧 value 计算一次 GAE，Actor 执行原单 epoch。Critic 对同一份未标准化 target 和同一批 minibatch 顺序共做四个 epoch，后面三个只有价值回归。每轮 `updates.csv` 中 `critic_fit_epochs` 从采集旧 value（索引 0）记录到 epoch 4。A 为轴向未合格；B 为轴向合格、横向或旋转未合格；C 为三项均合格且保持未满 24 个物理步，细分为 0–5、6–11、12–17、18–23。常数均值基线 MSE 等于该组 target 方差。梯度范数取裁剪前值。成功对 GAE 的直接贡献固定旧 value、边界与动作，用同批成功奖沿原 trace 递推。Actor 梯度统计按本批实际观察到终止成功的片段分组，对通过 KL 检查的 minibatch 计算各组对完整 clipped loss 的梯度范数并分别求和；跨批回合较早片段只有当时可见的结算信息。
+
+复用 `pose2insert` 环境，在项目根目录执行：
+```bash
+n="$HOME/.cache/pose_while_inserting/joint-ppo/oracle-bridge-critic-success10-v1"
+base=(--headless --enable_cameras "--kit_args=--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+      --execution-mode bounded-reference --progress-reward --privileged-actor --success-terminal
+      --reward-profile pose-progress-success10 --reset-distribution bridge)
+python scripts/bridge_exploration.py critic-init
+python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-train --train-dir "$n" --resume --num-envs 64 --rollouts 10 --rollout-actions 4096 --online-batch 8 --fragment-batch 4
+python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-evaluate --checkpoint "$n/round_10.pt" --eval-seeds 36081 36086 36082 36083 36085 36087 36084 36090 --result-dir "$n/eval10"
+python scripts/bridge_exploration.py critic-results
+```
+
+初始化仅在空实验目录执行一次。恢复使用同一训练命令；保存累计第 5、10 轮。第 0 轮复用原归档，第 10 轮与历史 B 同预算比较，折扣回报统一换算为首次成功 +10。逐 seed 评估见 `fixed_results.csv`，逐轮逐组逐 epoch 在批拟合见 `critic_fit.csv`。仅当固定集形成可靠的新横向和旋转纠偏成功时，才评估上一节预留的八个独立 seed。

@@ -74,6 +74,8 @@ def run_batches(
     models[2].set_observation_profile(saved.get("actor_observation_profile", "legacy"))
     if saved.get("reward_config", {}).get("profile", "sdf-progress") != slots[0].reward_profile:
         raise ValueError("Training reward profile differs from checkpoint")
+    from .critic_study import check_profile
+    check_profile(saved, slots[0])
     bridge_exploration = saved.get("bridge_exploration", False)
     if bridge_exploration:
         cfg = replace(cfg, initial_log_std=saved["config"]["initial_log_std"])
@@ -485,7 +487,7 @@ def run_batches(
                 ended=len(ends), endings=dict(Counter(e["reason"] for e in ends)),
                 continuing_episodes=len(ready), in_prelude=sum(slots[i].in_prelude for i in pending),
                 capture=sum(t["first_capture_reward"] for t in transitions),
-                precise_success=sum(t["success_reward"] for t in transitions),
+                precise_success=sum(t.get("success_event", bool(t["success_reward"])) for t in transitions),
                 dense_weighted=sum(t["dense_reward_weighted"] for t in transitions),
                 total_reward=sum(t["reward"] for t in transitions),
                 success_terminal=slots[0].success_terminal, privileged_actor=privileged, online_pose_valid=None if privileged else valid_pose, online_pose_D_mm=err_sum / valid_pose if valid_pose else None,
@@ -547,7 +549,7 @@ def run_batches(
                         segment_mean_net_advance_mm=float(np.mean([x[2] for x in depth])) if depth else None, handoffs=sum(r['status']=='handoff' for r in rr),
                         initial_captured=sum(r.get('initial_captured',False) and r['status']=='handoff' for r in rr),
                         actions=len(tt), capture=sum(t['first_capture_reward'] for t in tt),
-                        success=sum(t['success_reward'] for t in tt), reward=sum(t['reward'] for t in tt),
+                        success=sum(t.get("success_event", bool(t["success_reward"])) for t in tt), reward=sum(t['reward'] for t in tt),
                         endings=dict(Counter(r['reason'] for r in ee)),
                         axial_min_mm=min((r['min_axial_abs_mm'] for r in ee), default=None))
                 probe_check = bool(axis) and all(x > 0 for x in axis)
@@ -581,8 +583,11 @@ def run_batches(
                         bridge_exploration=bridge_exploration,
                         actor_observation_profile=models[2].observation_profile,
                         controller_profile=profile, success_terminal=slots[0].success_terminal, privileged_actor=privileged, reset_distribution=slots[0].reset_distribution, target_kl=target_kl,
+                        success_reward_weight=getattr(slots[0].reward, "success_reward_weight", 1.),
+                        critic_epochs=4 if models[3].enhanced else 1,
+                        critic_state_dim=models[3].state[0].in_features,
                         reward_config=dict(profile=slots[0].reward_profile, version=slots[0].reward.experiment, dense_weight=slots[0].reward.dense_weight,
-                                           capture=1., success=1., progress_difference=progress),
+                                           capture=1., success=getattr(slots[0].reward, "success_reward_weight", 1.), progress_difference=progress),
                         experiment=p.CACHE.name,
                         num_envs=n,
                         cumulative_actions=old_actions,

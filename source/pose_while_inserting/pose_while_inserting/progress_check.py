@@ -43,7 +43,7 @@ def cached(env, source, seed):
         return dict(**eval_geometry(trajectory, env), G=discounted(values), steps=len(values), initial_score=initial,
                     initial=json.loads(str(f["reset_boundary"])), final_score=score,
                     reason=str(f["reason"]), capture=float(f["first_capture_reward"].sum()),
-                    success=float(f["success_reward"].sum()))
+                    success=int(np.count_nonzero(f["success_event"] if "success_event" in f else f["success_reward"])))
 
 
 @torch.no_grad()

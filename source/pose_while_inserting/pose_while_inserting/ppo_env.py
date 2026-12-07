@@ -126,8 +126,8 @@ class AssemblyEnv:
             from .blind_00015 import HybridReward, ScaledHybridReward
             reward_type = ScaledHybridReward if scaled_hybrid else HybridReward
         if progress_reward:
-            from .blind_00015 import ProgressReward, PoseProgressReward
-            reward_type = {"sdf-progress": ProgressReward, "pose-progress": PoseProgressReward}[reward_profile]
+            from .blind_00015 import ProgressReward, PoseProgressReward, Success10Reward
+            reward_type = {"sdf-progress": ProgressReward, "pose-progress": PoseProgressReward, "pose-progress-success10": Success10Reward}[reward_profile]
         self.reward = reward_type(plug_cad, cad_triangles('socket'), robot.device, self.cfg)
         self.experiment = "near-hole-reset-v1" if near_hole else self.reward.experiment
         self.sdf = FixtureSDF(self.reward.fixture_nodes)
@@ -608,7 +608,11 @@ class AssemblyEnv:
         tcp = self.measured()
         pose = self.relative()
         F, P = _matrix(*tcp), _matrix(*pose)
-        return dict(
+        extra = {}
+        if self.reward_profile == "pose-progress-success10":
+            from .critic_study import critic_context
+            extra["critic_context"] = critic_context(self.reward.inv_goal @ F.numpy() @ P.numpy(), self.settled, self.count)
+        return dict(**extra,
             **({"reference_error": self.reference_observation(*tcp)} if self.reference_policy else {}),
             **({"settled_ticks": self.settled} if self.success_terminal else {}),
             sense_ms=sense,
