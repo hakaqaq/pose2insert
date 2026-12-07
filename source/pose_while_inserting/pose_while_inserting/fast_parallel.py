@@ -595,43 +595,47 @@ def run_batches(
             scheduled = not progress and local_round > 7 and (local_round - 7) % 20 == 0
             if (bridge_exploration and local_round == 5) or (bridge_budget_50 and local_round in (20, 30, 40, 50)):
                 scheduled = True
-            if training and (scheduled or iteration + 1 == rounds or stop_requested or probe_check):
+            task_round = models[2].observation_profile == p.Actor.TASK_PROFILE
+            if training and (task_round or scheduled or iteration + 1 == rounds or stop_requested or probe_check):
                 tmp = destination.with_suffix(".tmp")
-                torch.save(
-                    dict(
-                        log_force_only=slots[0].log_force_only, source=source, execution_mode=slots[0].execution_mode,
-                        **({"actor_init_seed": actor_init_seed} if actor_init_seed is not None else {}),
-                        bridge_exploration=bridge_exploration,
-                        action_profile=slots[0].action_profile, actor_observation_profile=models[2].observation_profile,
-                        controller_profile=profile, success_terminal=slots[0].success_terminal, privileged_actor=privileged, reset_distribution=slots[0].reset_distribution, target_kl=target_kl,
-                        success_reward_weight=getattr(slots[0].reward, "success_reward_weight", 1.),
-                        update_schedule=asdict(schedule), critic_epochs=schedule.critic_epochs,
-                        critic_state_dim=models[3].state[0].in_features,
-                        reward_config=dict(profile=slots[0].reward_profile, version=slots[0].reward.experiment, dense_weight=slots[0].reward.dense_weight,
-                                           capture=1., success=getattr(slots[0].reward, "success_reward_weight", 1.), progress_difference=progress),
-                        experiment=p.CACHE.name,
-                        num_envs=n,
-                        cumulative_actions=old_actions,
-                        summaries=summaries,
-                        resets=resets,
-                        finished=finished,
-                        execution=dict(online=online, fragments=fragments),
-                        round=local_round,
-                        added_round=iteration + 1,
-                        config=asdict(cfg),
-                        next_seeds=next_seeds,
-                        action_rng=[env.action_rng.get_state() for env in slots],
-                        numpy_rng=rng.bit_generator.state,
-                        torch_rng=torch.get_rng_state(),
-                        cuda_rng=torch.cuda.get_rng_state(dev),
-                        joint_optimizer=opts[0].state_dict(),
-                        value_optimizer=opts[1].state_dict(),
-                        **{k: m.state_dict() for k, m in shared.items()},
-                    ),
-                    tmp,
+                state = dict(
+                    log_force_only=slots[0].log_force_only, source=source, execution_mode=slots[0].execution_mode,
+                    **({"actor_init_seed": actor_init_seed} if actor_init_seed is not None else {}),
+                    bridge_exploration=bridge_exploration,
+                    action_profile=slots[0].action_profile, actor_observation_profile=models[2].observation_profile,
+                    controller_profile=profile, success_terminal=slots[0].success_terminal, privileged_actor=privileged, reset_distribution=slots[0].reset_distribution, target_kl=target_kl,
+                    success_reward_weight=getattr(slots[0].reward, "success_reward_weight", 1.),
+                    update_schedule=asdict(schedule), critic_epochs=schedule.critic_epochs,
+                    critic_state_dim=models[3].state[0].in_features,
+                    reward_config=dict(profile=slots[0].reward_profile, version=slots[0].reward.experiment, dense_weight=slots[0].reward.dense_weight,
+                                       capture=1., success=getattr(slots[0].reward, "success_reward_weight", 1.), progress_difference=progress),
+                    experiment=p.CACHE.name,
+                    num_envs=n,
+                    cumulative_actions=old_actions,
+                    summaries=summaries,
+                    resets=resets,
+                    finished=finished,
+                    execution=dict(online=online, fragments=fragments),
+                    round=local_round,
+                    added_round=iteration + 1,
+                    config=asdict(cfg),
+                    next_seeds=next_seeds,
+                    action_rng=[env.action_rng.get_state() for env in slots],
+                    numpy_rng=rng.bit_generator.state,
+                    torch_rng=torch.get_rng_state(),
+                    cuda_rng=torch.cuda.get_rng_state(dev),
+                    joint_optimizer=opts[0].state_dict(),
+                    value_optimizer=opts[1].state_dict(),
+                    **{k: m.state_dict() for k, m in shared.items()},
                 )
                 ckpt = p.CACHE / f"round_{local_round:02d}.pt"
-                tmp.replace(ckpt)
+                if task_round:
+                    from .task_checkpoint import save_round
+                    save_round(ckpt, state)
+                else:
+                    torch.save(state, tmp)
+                    tmp.replace(ckpt)
+                del state
                 if probe_check:
                     from .execution_check import confirm_capture
                     counts = confirm_capture(ckpt, p.CACHE / f"regression_{local_round:02d}")
@@ -641,7 +645,7 @@ def run_batches(
                     elif iteration + 1 < rounds and not stop_requested:
                         ckpt.unlink()
                         ckpt = None
-                if ckpt is not None:
+                if ckpt is not None and not task_round:
                     link = destination.with_suffix(".link")
                     link.unlink(missing_ok=True)
                     os.symlink(ckpt.name, link)
