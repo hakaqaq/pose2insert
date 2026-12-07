@@ -193,3 +193,5 @@ alignment 第十轮的反馈归因已完成。离线入口为 `scripts/feedback_
 
 冻结 18D 位姿来源评估沿用 `oracle-bridge-task-relative18-v1/round_10.pt`、`--privileged-actor` 与原 Bridge 配置，另显式传 `--control-pose-source gt|predicted`。该开关仅支持冻结评估；Actor 与 Plug→TCP 映射共同使用同帧控制 pose。评估及同帧反事实归档存于 `perception-ablation/`。先导与正式分母分开；GT 轨迹上的估计器重放没有执行新的物理动作。
 冻结 18D 控制位姿消融已完成。八个固定 seed 的 GT / predicted 严格成功为 7/8、0/8，合法交接后为 7/7、0/7；预测组的七个合法回合均超时，全部 1,785 个动作前帧有合法预测。归档分开保存同帧位姿替换后的反事实命令与两组实际物理轨迹，两者统计含义见 README。
+
+冻结 18D 手内位姿阶段归因已完成，入口为 `scripts/pose_stage_diagnostic.py`。七个合法 seed 的首帧与 GT 轨迹 186 个动作前状态均从原 perception-ablation 归档重放。结果单列于 `oracle-bridge-task-relative18-v1/pose-stage-diagnostic-v1/`。解释候选排名时区分 RGB 提取区域与 CAD 几何接触区域；GT 或近 GT 初始化分支只作离线误差诊断。逐 seed 结果与复现命令见 README。
