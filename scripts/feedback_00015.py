@@ -20,10 +20,24 @@ def rot(pose):
     return Rotation.from_quat(np.roll(pose[..., 3:], -1, axis=-1))
 
 
+def hand_for_assembly_error(tcp, error_mm_deg):
+    """Hold measured TCP fixed and construct the in-hand pose for a specified assembly error."""
+    import torch
+    from isaaclab.utils.math import quat_apply, quat_conjugate, quat_mul
+    from pose_while_inserting import joint_ppo as p
+
+    inverse = quat_conjugate(p.quat(tcp[:, 3:]))
+    rotation = torch.deg2rad(error_mm_deg[:, 3:])
+    half = rotation.norm(dim=1, keepdim=True) / 2
+    q = torch.cat((half.cos(), 0.5 * torch.sinc(half / torch.pi) * rotation), dim=1)
+    return torch.cat((quat_apply(inverse, error_mm_deg[:, :3] / 1000 - tcp[:, :3]),
+                      quat_mul(inverse, q)), dim=1)
+
+
 def actor_response():
     from scipy.spatial.transform import Rotation
     import torch
-    from isaaclab.utils.math import quat_apply, quat_conjugate, quat_mul, quat_box_plus
+    from isaaclab.utils.math import quat_box_plus
     from pose_while_inserting import joint_ppo as p
     from actor_scale_00015 import load_frames
 
@@ -47,13 +61,8 @@ def actor_response():
     rp = rt * rot(d["pose"])
     x = np.c_[(d["low"][:, 7:10] + rt.apply(d["pose"][:, :3])) * 1000, rp.as_rotvec(degrees=True)]
     x = torch.tensor(x, device="cuda", dtype=torch.float32)
-    inv = quat_conjugate(p.quat(tcp[:, 3:]))
-
     def local(e):
-        rv = torch.deg2rad(e[:, 3:])
-        half = rv.norm(dim=1, keepdim=True) / 2
-        q = torch.cat((half.cos(), 0.5 * torch.sinc(half / torch.pi) * rv), dim=1)
-        h = torch.cat((quat_apply(inv, e[:, :3] / 1000 - tcp[:, :3]), quat_mul(inv, q)), dim=1)
+        h = hand_for_assembly_error(tcp, e)
         return actor(z, low, h, ref), h
 
     def arr(v):

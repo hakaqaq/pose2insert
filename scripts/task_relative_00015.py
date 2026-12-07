@@ -143,7 +143,7 @@ def initialize():
 
 def feedback(initial_only=False):
     from pose_while_inserting import joint_ppo as p
-    from feedback_00015 import SCALE
+    from feedback_00015 import SCALE, hand_for_assembly_error
 
     records = []
     pairs = []
@@ -164,8 +164,11 @@ def feedback(initial_only=False):
             )
         }
         low, z, pose, ref = [torch.tensor(data[k], dtype=torch.float32) for k in ("low", "z", "pose", "ref")]
-        for profile, root, iteration in (("baseline10", BASE, 10), ("initial", OUT, 0), ("final", OUT, 10)):
-            if initial_only and profile == "final":
+        for profile, root, iteration in (
+            ("baseline0", BASE, 0), ("baseline5", BASE, 5), ("baseline10", BASE, 10),
+            ("initial", OUT, 0), ("round05", OUT, 5), ("final", OUT, 10),
+        ):
+            if initial_only and root == OUT and iteration:
                 continue
             s = torch.load(root / f"round_{iteration:02}.pt", map_location="cpu", weights_only=True)
             model = (
@@ -182,15 +185,21 @@ def feedback(initial_only=False):
                 jac = data["jac_action"]
                 archive = f
             else:
-                assert encoded.shape == (1785, 18)
-                units = torch.tensor([0.15, 0.15, 0.2, 0.25, 0.25, 0.25])
-                error = (encoded[:, :6] * units).detach().requires_grad_(True)
+                error = torch.tensor(data["error_mm_deg"], dtype=torch.float32, requires_grad=True)
+                units = error.new_tensor([0.15, 0.15, 0.2, 0.25, 0.25, 0.25])
+                if root == OUT:
+                    assert encoded.shape == (1785, 18)
+                    np.testing.assert_allclose((encoded[:, :6] * units).numpy(), data["error_mm_deg"], atol=5e-5)
 
                 def command(err):
-                    inputs = torch.cat((err / units, encoded[:, 6:]), dim=1)
-                    return model.head(inputs).tanh() * torch.from_numpy(SCALE)
+                    if root == OUT:
+                        mu = model.head(torch.cat((err / units, encoded[:, 6:]), dim=1))
+                    else:
+                        mu = model(z, low, hand_for_assembly_error(low[:, 7:14], err), ref)
+                    return mu.tanh() * torch.from_numpy(SCALE)
 
                 out = command(error)
+                np.testing.assert_allclose(out.detach().numpy(), true_command, atol=.004, rtol=1e-5)
                 jac = np.stack(
                     [
                         torch.autograd.grad(out[:, i].sum(), error, retain_graph=i < 5)[0].numpy()
@@ -233,6 +242,8 @@ def feedback(initial_only=False):
                     )
             if profile != "baseline10":
                 np.savez_compressed(OUT / f"feedback_{profile}.npz", **archive)
+            sigma = model.log_std.clamp(-5, 1).exp().detach().numpy()
+            mean = model(z, low, pose, ref).detach().numpy()
             for i, axis in enumerate(AXES):
                 for j, key in enumerate(AXES):
                     records.append(
@@ -245,6 +256,10 @@ def feedback(initial_only=False):
                             p95=np.percentile(jac[:, i, j], 95),
                             abs_mean=abs(jac[:, i, j]).mean(),
                             command_mean=true_command[:, i].mean(),
+                            abs_command_mean=abs(true_command[:, i]).mean(),
+                            mean_rms_to_sigma=np.sqrt(np.mean(mean[:, i] ** 2)) / sigma[i],
+                            xy_magnitude_um=np.linalg.norm(true_command[:, :2], axis=1).mean(),
+                            rotation_magnitude_deg=np.linalg.norm(true_command[:, 3:], axis=1).mean(),
                         )
                     )
     write(OUT / "feedback_pairs.csv", pairs)
@@ -261,14 +276,14 @@ def physical_results():
     rows = []
     group_rows = []
     alignment_outcomes(OUT)
-    for profile, root in (("baseline10", BASE), ("final", OUT)):
-        for row in csv.DictReader((root / "eval10/evaluation.csv").open()):
+    for profile, directory in (("baseline10", BASE / "eval10"), ("round05", OUT / "eval05"), ("final", OUT / "eval10")):
+        for row in csv.DictReader((directory / "evaluation.csv").open()):
             seed = int(row["seed"])
             summary = dict(profile=profile, seed=seed, handoff=row["handoff"], reason=row["reason"])
             group_rows.append(summary)
             if row["handoff"] != "True":
                 continue
-            with np.load(root / "eval10" / f"eval_{seed}.npz") as f:
+            with np.load(directory / f"eval_{seed}.npz") as f:
                 ground = assembly(f["label_T_F_TCP"].astype(float), f["label_pose"].astype(float))
                 xyz = ground[:, :3, 3] * 1e6
                 rotations = Rotation.from_matrix(ground[:, :3, :3])
@@ -453,6 +468,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=["init", "partial", "results"], default="init", nargs="?")
     stage = parser.parse_args().stage
+    interrupted = ROOT / "oracle-bridge-task-relative18-interrupted5-v1"
+    if stage == "partial" and interrupted.exists():
+        print("Archived interrupted run:", interrupted)
+        print((interrupted / "group_compare.csv").read_text(), end="")
+        raise SystemExit(0)
     from isaaclab.app import AppLauncher
 
     app = AppLauncher(

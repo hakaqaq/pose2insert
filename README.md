@@ -2609,17 +2609,21 @@ o="$HOME/.cache/pose_while_inserting/joint-ppo/oracle-bridge-task-relative18-v1"
 base=(--headless --enable_cameras "--kit_args=--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
       --progress-reward --privileged-actor --action-profile plug-centric --execution-mode bounded-reference
       --success-terminal --reward-profile joint-alignment --reset-distribution bridge)
+# 仅全新实验目录使用 init。本次重跑复用首次运行原件 round_00.pt。
 python scripts/task_relative_00015.py init
+python scripts/check_task_relative_save.py "$o/round_00.pt"
 python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-train --train-dir "$o" --resume \
   --num-envs 64 --rollouts 10 --rollout-actions 4096 --online-batch 8 --fragment-batch 4
-python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-evaluate --checkpoint "$o/round_10.pt" \
-  --eval-seeds 36081 36086 36082 36083 36085 36087 36084 36090 --result-dir "$o/eval10"
+for j in 05 10; do
+  python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-evaluate --checkpoint "$o/round_$j.pt" \
+    --eval-seeds 36081 36086 36082 36083 36085 36087 36084 36090 --result-dir "$o/eval$j"
+done
 python scripts/task_relative_00015.py results
 ```
 
 #### 第一次运行的中断与已完成数据
 
-第一次运行已完成五批真实采集和更新。训练器在第 5 轮首次保存完整权重时引用了已经释放的源 checkpoint 字典，触发 `UnboundLocalError`。训练进程退出前已经写入五份动作 NPZ 并输出全部五轮 `FAST_UPDATE`，常规 `updates.csv` 写到第 4 轮。此次运行只留下第零轮可恢复权重，未产生训练后八 seed 的评价。当前目录已有原始产物，不要将上述复现命令直接用于原地重复这五批。
+第一次运行已完成五批真实采集和更新。训练器在第 5 轮首次保存完整权重时引用了已经释放的源 checkpoint 字典，触发 `UnboundLocalError`。训练进程退出前已经写入五份动作 NPZ 并输出全部五轮 `FAST_UPDATE`，常规 `updates.csv` 写到第 4 轮。此次运行只留下第零轮可恢复权重，未产生训练后八 seed 的评价。原始产物完整保存在同级目录 `oracle-bridge-task-relative18-interrupted5-v1/`。
 
 | 18D 已完成轮 | 实发动作 | Actor / Critic 优化步 | 首次联合对齐 | 严格成功 | 更新后 Critic EV |
 |---|---:|---:|---:|---:|---:|
@@ -2633,6 +2637,12 @@ python scripts/task_relative_00015.py results
 
 前五轮均无 KL 停更。18 维 Actor 的 235/356 次更新触发梯度裁剪，对照为 179/344。按动作数加权的 minibatch 平均 KL 为 0.00303，clip fraction 为 3.43%。压缩前均值 RMS 为 0.00884，实采噪声 RMS 为 0.15041；第五轮开始时逐轴探索标准差 0.14972–0.15021。按固定旧价值、bootstrap 和终止掩码计算，Success 奖励对原始 GAE 的直接贡献 RMS 为 0.4387，原始 GAE 总 RMS 为 0.4801；两者之比不能解释为梯度贡献百分比。
 
-同一组 1,785 个真实状态的训练前探针中，X/Y 的 ±0.15 mm 和 Rx/Ry/Rz 的 ±0.25° 分别反转时，五个同轴命令的正确双向换向均为 0/1,785。Y 有 118 对随误差换向，但方向为向外。X、Y 的平均动作偏置分别为 +0.237、−0.133 µm；Rx/Ry/Rz 分别为 −0.000201、−0.000170、−0.000173°。每轴多个幅度的正反向幅值、每个状态的完整 Jacobian 和均值见 `feedback_pairs.csv`、`feedback_jacobian.csv`、`feedback_initial.npz`。这些结果只描述随机初始化策略。动作归档未包含恢复五轮模型和 Adam 所需的完整训练输入与优化状态，因此无法重建训练后相同观测的反馈或确定性物理成功率。现有结果不足以判断这项状态表示是否改善了足够幅度的负反馈。
+同一组 1,785 个真实状态的训练前探针中，X/Y 的 ±0.15 mm 和 Rx/Ry/Rz 的 ±0.25° 分别反转时，五个同轴命令的正确双向换向均为 0/1,785。Y 有 118 对随误差换向，但方向为向外。X、Y 的平均动作偏置分别为 +0.237、−0.133 µm；Rx/Ry/Rz 分别为 −0.000201、−0.000170、−0.000173°。每轴多个幅度的正反向幅值、每个状态的完整 Jacobian 和均值见 `feedback_pairs.csv`、`feedback_jacobian.csv`、`feedback_initial.npz`。这些结果只描述随机初始化策略。动作归档未包含恢复五轮模型和 Adam 所需的完整训练输入与优化状态，因此无法重建训练后相同观测的反馈或确定性物理成功率。首次中断运行未能回答训练后的反馈问题。
 
-保存代码已改为在释放源 checkpoint 前单独取出初始化种子；用 18D 与历史 175D 的第零轮状态分别验证了修正后的元数据取值、临时序列化和重读。仅复核中断归档可运行 `python scripts/task_relative_00015.py partial`，不会启动物理仿真采集或 PPO 更新。
+保存代码已改为在释放源 checkpoint 前单独取出初始化种子；用 18D 与历史 175D 的第零轮状态分别验证了修正后的元数据取值、临时序列化和重读。`python scripts/task_relative_00015.py partial` 可查看已归档的中断运行统计。
+
+#### 从原始第零轮重跑与恢复
+
+恢复前，对原实验目录中的权重、临时文件和 `joint.pt` 的实际指向进行了核查。唯一能用 `weights_only=True` 读回的权重是第 0 轮，两套 Adam 均为空，累计动作数为零。原目录整体迁移到 `oracle-bridge-task-relative18-interrupted5-v1/`。规范路径使用逐字节相同的 18D `round_00.pt` 重新开始，Actor 初始化种子 180051 及原有训练随机状态随文件保留。首次五批数据独立计数。
+
+18D 路径在每轮更新结束后写入临时文件，刷盘并以 `weights_only=True` 读回。检查模型、Adam 步数与矩张量形状、轮号、累计动作、配置和各槽随机状态后，原子发布轮次文件，再原子更新 `joint.pt`。同一个 `--resume --rollouts 10` 命令会补齐到本实验总轮次 10；进程重启时重新建立物理现场。采集前在实验文件系统的临时子目录用真实 18D 权重、模拟的更新计数和 Adam 缓冲完成读写验证，故意提交进度不符的下一轮后，原链接与可加载状态保持完好。
