@@ -171,3 +171,4 @@ Actor mini epochs 消融使用独立目录 `oracle-bridge-actor-epoch4-v1`，从
 该消融已在第 10 轮停止。实际 41,285 个动作，Actor 平均使用 2.502 遍；第 7–10 轮均在第一遍 KL 停更，Critic 每轮完成四遍。固定集成功 2/8（交接后 2/7），另有五次手部接触和一次 reset 失败。保留两个实验及 checkpoint，以 README 的逐 seed 结果区分新增横向成功、旋转失败和持续下探。
 
 Actor minibatch 消融从 `oracle-bridge-actor-epoch4-v1/round_00.pt` 继承整份初始状态，用独立目录 `oracle-bridge-actor-minibatch256-v1`。只将既有 `update_schedule.actor_minibatch` 设为 256。十轮、保存第 5/10 轮、末轮固定八 seed；与 minibatch 64 的四遍 Actor 对照配对。汇报时分别计算优化器梯度范数裁剪比例、PPO 概率比裁剪比例，并以实际物理结果评价策略。
+minibatch 256 实验已停于第 10 轮。41,336 个实采动作全部至少使用两遍，实际平均 3.811 遍，仅第 7 轮 KL 停更。固定回归 1/8（交接后 1/7），36083 成功、六次超时；对照为 2/8。两组逐 seed、分类结果与载荷终止分析见 README 和实验原始归档。
