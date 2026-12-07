@@ -155,6 +155,7 @@ def run_batches(
                 row["save_s"] = float(durations[row["round"]])
     resets = saved.get("resets", []) if resume_saved else []
     finished = saved.get("finished", []) if resume_saved else []
+    actor_init_seed = saved.get("actor_init_seed")
     del saved
     if mixed and not privileged:
         from .execution_check import policy_probe
@@ -599,6 +600,7 @@ def run_batches(
                 torch.save(
                     dict(
                         log_force_only=slots[0].log_force_only, source=source, execution_mode=slots[0].execution_mode,
+                        **({"actor_init_seed": actor_init_seed} if actor_init_seed is not None else {}),
                         bridge_exploration=bridge_exploration,
                         action_profile=slots[0].action_profile, actor_observation_profile=models[2].observation_profile,
                         controller_profile=profile, success_terminal=slots[0].success_terminal, privileged_actor=privileged, reset_distribution=slots[0].reset_distribution, target_kl=target_kl,

@@ -2578,3 +2578,61 @@ python scripts/run_00015.py --headless --enable_cameras \
   --eval-seeds 36084 36090 --oracle-control plug-pulses --result-dir "$o"
 python scripts/feedback_00015.py physics --result-dir "$o"
 ```
+
+### 18 维任务相对状态的 Plug-centric Actor
+
+`oracle-bridge-task-relative18-v1` 复用 `oracle-bridge-plug-action-alignment-v1/round_00.pt` 的 Critic、Encoder、Decoder 与采样随机流。唯一的新 Actor profile 是 `task-relative-18`。策略按顺序读取以下三组观测：
+
+1. 从动作前同帧 TCP 和手内 pose 计算的 Plug 装配误差，XYZ 按 0.15、0.15、0.20 mm 归一化，SO(3) Log 三个分量按 0.25° 归一化。00015 的装配目标为 Fixture 系单位变换。
+2. 原六维有界参考误差。
+3. 原 low 第 15–20 列（从零计数），即上一条实际下发的归一化 TCP 命令。
+
+Actor 为 18→256→256→128→6，沿用 SiLU、tanh Gaussian 和 Plug-centric 执行。全部 mean 参数使用独立 CPU 种子 180051 重建，末层使用 gain=0.01 的正交初始化和零偏置，六维初始标准差均为 0.15。源权重的两个 Adam 均为空；新实验继承空状态和种子起点 80001 的训练流。原冻结感知仍按既有流程执行，Actor 的 18 列中不含 z、关节角或绝对位姿。原 joint-alignment 奖励和成功终止、49 维 Critic、64 槽及 PPO 更新设置沿用对照。
+
+初始化时在旧评估的 1,785 个动作前观测上与独立矩阵乘法、SciPy 旋转向量核对，六项归一化误差的最大绝对差为 0.000177；另检验了 X/Y/Z/Rx/Ry/Rz 正负单位误差、q 与 −q 等价性以及实发 TCP 动作的历史对齐。对七个交接 seed 每条轨迹等距选八个原始状态，逐轴比较向内与向外的等幅几何扰动。平移最多 10 µm，旋转最多 0.02°，靠近零误差时取该分量绝对值的一半。以下为同一起点「向内奖励减向外奖励」的均值。每轴均为 56 对，672 个扰动末态及其起点全部低于 SAPU 高穿透门限。
+
+| 轴 | SDF/SAPU | 轴向 Pose Progress | 横向 Pose Progress | 旋转 Pose Progress | 连续奖励合计 | 向内更高 |
+|---|---:|---:|---:|---:|---:|---:|
+| X | +0.00171 | 0 | +0.00547 | 0 | +0.00719 | 53/56 |
+| Y | +0.00506 | 0 | +0.00888 | 0 | +0.01395 | 55/56 |
+| Z | +0.00231 | +0.00786 | 0 | 0 | +0.01017 | 55/56 |
+| Rx | +0.00369 | 0 | 0 | +0.00537 | +0.00906 | 51/56 |
+| Ry | +0.00131 | 0 | 0 | +0.00629 | +0.00760 | 50/56 |
+| Rz | −0.00002 | 0 | 0 | +0.01045 | +0.01044 | 56/56 |
+
+Pose Progress 在有效样本上的纠偏方向一致。SDF/SAPU 在个别姿态下反向，16 对连续总奖励未偏好纠偏。此检查只计算静态几何反事实；五子步里程碑和最终成功仍按真实物理轨迹独立结算。
+
+在项目环境复现（从空的新实验目录开始，已有第零轮时跳过初始化）：
+
+```bash
+o="$HOME/.cache/pose_while_inserting/joint-ppo/oracle-bridge-task-relative18-v1"
+base=(--headless --enable_cameras "--kit_args=--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+      --progress-reward --privileged-actor --action-profile plug-centric --execution-mode bounded-reference
+      --success-terminal --reward-profile joint-alignment --reset-distribution bridge)
+python scripts/task_relative_00015.py init
+python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-train --train-dir "$o" --resume \
+  --num-envs 64 --rollouts 10 --rollout-actions 4096 --online-batch 8 --fragment-batch 4
+python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-evaluate --checkpoint "$o/round_10.pt" \
+  --eval-seeds 36081 36086 36082 36083 36085 36087 36084 36090 --result-dir "$o/eval10"
+python scripts/task_relative_00015.py results
+```
+
+#### 第一次运行的中断与已完成数据
+
+第一次运行已完成五批真实采集和更新。训练器在第 5 轮首次保存完整权重时引用了已经释放的源 checkpoint 字典，触发 `UnboundLocalError`。训练进程退出前已经写入五份动作 NPZ 并输出全部五轮 `FAST_UPDATE`，常规 `updates.csv` 写到第 4 轮。此次运行只留下第零轮可恢复权重，未产生训练后八 seed 的评价。当前目录已有原始产物，不要将上述复现命令直接用于原地重复这五批。
+
+| 18D 已完成轮 | 实发动作 | Actor / Critic 优化步 | 首次联合对齐 | 严格成功 | 更新后 Critic EV |
+|---|---:|---:|---:|---:|---:|
+| 1 | 4,155 | 72 / 284 | 23 | 2 | 0.016 |
+| 2 | 4,096 | 64 / 256 | 2 | 0 | 0.071 |
+| 3 | 4,151 | 72 / 288 | 0 | 0 | 0.108 |
+| 4 | 4,133 | 76 / 292 | 7 | 0 | 0.074 |
+| 5 | 4,131 | 72 / 280 | 13 | 4 | 0.014 |
+
+共 20,666 个动作，Actor 复用 82,664 个样本次，356 次更新；Critic 更新 1,400 次。满批旧 log-prob 重放最大误差 9.54×10⁻⁷，冻结的 Encoder/Decoder 参数变化为零。采集累计 1,007.3 秒，优化累计 5.5 秒。成功邻域、横向、旋转、联合四类已结束回合的严格成功分别为 1/9、3/22、2/23、0/16，其他跨批未结束回合没有计为失败。175 维基线前五轮采集 20,533 个动作、2 次探索成功。18 维的 6 次探索成功均来自随机策略采集。
+
+前五轮均无 KL 停更。18 维 Actor 的 235/356 次更新触发梯度裁剪，对照为 179/344。按动作数加权的 minibatch 平均 KL 为 0.00303，clip fraction 为 3.43%。压缩前均值 RMS 为 0.00884，实采噪声 RMS 为 0.15041；第五轮开始时逐轴探索标准差 0.14972–0.15021。按固定旧价值、bootstrap 和终止掩码计算，Success 奖励对原始 GAE 的直接贡献 RMS 为 0.4387，原始 GAE 总 RMS 为 0.4801；两者之比不能解释为梯度贡献百分比。
+
+同一组 1,785 个真实状态的训练前探针中，X/Y 的 ±0.15 mm 和 Rx/Ry/Rz 的 ±0.25° 分别反转时，五个同轴命令的正确双向换向均为 0/1,785。Y 有 118 对随误差换向，但方向为向外。X、Y 的平均动作偏置分别为 +0.237、−0.133 µm；Rx/Ry/Rz 分别为 −0.000201、−0.000170、−0.000173°。每轴多个幅度的正反向幅值、每个状态的完整 Jacobian 和均值见 `feedback_pairs.csv`、`feedback_jacobian.csv`、`feedback_initial.npz`。这些结果只描述随机初始化策略。动作归档未包含恢复五轮模型和 Adam 所需的完整训练输入与优化状态，因此无法重建训练后相同观测的反馈或确定性物理成功率。现有结果不足以判断这项状态表示是否改善了足够幅度的负反馈。
+
+保存代码已改为在释放源 checkpoint 前单独取出初始化种子；用 18D 与历史 175D 的第零轮状态分别验证了修正后的元数据取值、临时序列化和重读。仅复核中断归档可运行 `python scripts/task_relative_00015.py partial`，不会启动物理仿真采集或 PPO 更新。

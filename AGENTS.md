@@ -183,3 +183,6 @@ Plug 原点动作消融使用独立目录 `oracle-bridge-plug-action-v1`，从 1
 联合对齐消融已完成十轮与固定八 seed 评估。41,255 个实采动作，57 个回合挣得中间奖励，5/139 个完结回合严格成功；其中 3 个先领奖再成功。确定性回归 0/8（交接后 0/7），所有交接末态轴向合格，仍未同时纠正横向和旋转。完整结果及诊断定义见 README。
 
 alignment 第十轮的反馈归因已完成。离线入口为 `scripts/feedback_00015.py actor`，两个指定 bridge seed 的短物理诊断使用确定性评估入口的 `--oracle-control plug-pulses`。原始结果存于 alignment 实验的 `feedback-response-v1/`。解读时分别使用 Actor 原始 Plug 命令、含有界参考的目标、绝对实测运动和同 seed 零动作背景。两个 seed 上均未检出孔壁载荷；局部输入换符号和物理脉冲的覆盖范围见 README。
+
+`task-relative-18` 为独立的 Oracle Plug-centric Actor，严格使用同帧六维 Plug 装配误差、原有界参考误差和上一条实发 TCP 动作。profile 决定首层宽度。初始化、十轮训练、固定 bridge 评估与反馈分析入口见 README；使用 `oracle-bridge-task-relative18-v1/`，保留原 175 维对照。
+18D 首次运行完成 20,666 个动作、五轮优化，首次保存第 5 轮权重时进程中断。原始日志和五份动作归档已保留，当前可恢复权重为第零轮。归档分析用 `scripts/task_relative_00015.py partial`。读取初始化种子须在释放源 checkpoint 前完成。尚无训练后确定性结果，恢复预算需单独确认。

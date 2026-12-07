@@ -340,14 +340,14 @@ def alignment_check():
     print("ALIGNMENT_PHYSICAL_CHECK",dict(awarded=paid,initially_consumed=consumed),flush=True)
 
 
-def alignment_outcomes():
+def alignment_outcomes(folder=ALIGNMENT):
     from pose_while_inserting.bridge_00015 import bridge_group
 
-    episodes = {int(r["seed"]):r for r in csv.DictReader((ALIGNMENT/"episodes.csv").open())}
+    episodes = {int(r["seed"]):r for r in csv.DictReader((folder/"episodes.csv").open())}
     traces = {}
     credits = []
     ticks_by_seed = {}
-    for file in sorted(ALIGNMENT.glob("action_round_*.npz")):
+    for file in sorted(folder.glob("action_round_*.npz")):
         with np.load(file) as archive:
             fields = ("alignment_credit", "slot_seed_action_physics", "initial_aligned", "substeps",
                       "alignment_tick_mask", "alignment_ticks", "first_joint_alignment_reward",
@@ -395,8 +395,8 @@ def alignment_outcomes():
                 row["steps_to_success"] = row["success_step"] - row["award_step"]
             if ended:
                 row["net_retreat_mm"] = float(ended["axial_mm"]) - row["award_z_mm"]
-    write(ALIGNMENT/"alignment_episodes.csv", list(traces.values()))
-    write(ALIGNMENT/"alignment_credit.csv",credits)
+    write(folder/"alignment_episodes.csv", list(traces.values()))
+    write(folder/"alignment_credit.csv",credits)
 
 
 def initialize_plug_actor():

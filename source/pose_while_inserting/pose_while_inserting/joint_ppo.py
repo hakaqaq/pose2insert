@@ -113,6 +113,7 @@ def norm_pose(p, scale):
 
 class Actor(nn.Module):
     PLUG_PROFILE = "precision-plug-error"
+    TASK_PROFILE = "task-relative-18"
 
     def __init__(self, c, reference_policy=False, observation_profile="legacy"):
         super().__init__()
@@ -124,11 +125,13 @@ class Actor(nn.Module):
             persistent=False,
         )
         plug_error = observation_profile == self.PLUG_PROFILE
-        if plug_error and not reference_policy:
-            raise ValueError("Plug error profile requires the 175-D reference policy inputs")
-        self.head = mlp([169 + 6 * reference_policy + 6 * plug_error, 256, 256, 128, 6])
+        task_relative = observation_profile == self.TASK_PROFILE
+        if (plug_error or task_relative) and not reference_policy:
+            raise ValueError("Plug error profiles require bounded-reference observations")
+        width = 18 if task_relative else 169 + 6 * reference_policy + 6 * plug_error
+        self.head = mlp([width, 256, 256, 128, 6])
         self.set_observation_profile(observation_profile)
-        if plug_error:
+        if plug_error or task_relative:
             from .automate_00015 import SceneConfig
             goal = SceneConfig()
             self.register_buffer("assembly_goal", torch.tensor((*goal.target_pos, *goal.target_quat)), persistent=False)
@@ -137,9 +140,10 @@ class Actor(nn.Module):
         self.log_std = nn.Parameter(torch.full((6,), c.initial_log_std))
 
     def set_observation_profile(self, name):
-        if name not in ("legacy", "precision", self.PLUG_PROFILE):
+        if name not in ("legacy", "precision", self.PLUG_PROFILE, self.TASK_PROFILE):
             raise ValueError(f"Unknown Actor geometry profile {name!r}")
-        if (name == self.PLUG_PROFILE) != (self.head[0].in_features == 181):
+        if ((name == self.PLUG_PROFILE) != (self.head[0].in_features == 181)
+                or (name == self.TASK_PROFILE) != (self.head[0].in_features == 18)):
             raise ValueError("Actor head width and observation profile disagree")
         self.observation_profile = name
 
@@ -187,6 +191,8 @@ class Actor(nn.Module):
         return torch.cat((delta_p, rotvec), dim=1) / self.plug_scale
 
     def policy_input(self, z, low, pose, reference_error=None):
+        if self.observation_profile == self.TASK_PROFILE:
+            return torch.cat((self.plug_error(low[:, 7:14], pose), reference_error, low[:, 15:21]), dim=1)
         u, _ = self.geometry_input(low, pose)
         inputs = (z, u) if reference_error is None else (z, u, reference_error)
         if self.observation_profile == self.PLUG_PROFILE:
