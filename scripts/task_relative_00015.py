@@ -189,11 +189,14 @@ def feedback(initial_only=False):
                 units = error.new_tensor([0.15, 0.15, 0.2, 0.25, 0.25, 0.25])
                 if root == OUT:
                     assert encoded.shape == (1785, 18)
-                    np.testing.assert_allclose((encoded[:, :6] * units).numpy(), data["error_mm_deg"], atol=5e-5)
+                    base_error = encoded[:, :6] * units
+                    np.testing.assert_allclose(base_error.numpy(), data["error_mm_deg"], atol=5e-5)
+                    error = base_error.clone().requires_grad_(True)
 
                 def command(err):
                     if root == OUT:
-                        mu = model.head(torch.cat((err / units, encoded[:, 6:]), dim=1))
+                        normalized = encoded[:, :6] + (err - base_error) / units
+                        mu = model.head(torch.cat((normalized, encoded[:, 6:]), dim=1))
                     else:
                         mu = model(z, low, hand_for_assembly_error(low[:, 7:14], err), ref)
                     return mu.tanh() * torch.from_numpy(SCALE)
