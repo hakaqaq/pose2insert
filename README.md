@@ -2217,3 +2217,22 @@ python scripts/bridge_exploration.py actor-epochs-results
 | 36090 | 联合 | 超时 | 手部碰 Socket | 85 | −4.034 / 0.648，1.011 |
 
 共同初始 Actor 成功 2/8（36086、36090）。新策略保留 36086，在原本失败的 36082 将横向误差从 0.206 mm 降到 0.099 mm，同时满足三轴容差并保持 24 个物理子步；失去 36090。两个旋转与两个联合回合均未成功。首次进入轴向容差前后各取最多十个真实动作，七回合等权的平均归一化 Z 命令从 −0.1126 变为 −0.1053（单 epoch 为 −0.0059→−0.0059）。四 epoch 组到深度后的窗口内上抬比例为零。七回合末态横向均值 0.489 mm、旋转 0.863°，单 epoch 为 0.534 mm、0.580°。该固定集支持一次新的横向纠偏成功和更强的轴向推进；五次手部接触、持续负 Z 以及旋转类别的结果表明多方向协同与到深度后的减速仍不可靠。
+
+## Actor minibatch 64 与 256
+
+`oracle-bridge-actor-minibatch256-v1` 从 `oracle-bridge-actor-epoch4-v1/round_00.pt` 开始。两组每批都允许 Actor 使用四遍数据，学习率为 3e−5；Critic 均为 minibatch 64、四遍、3e−4。唯一修改的训练配置为 `update_schedule.actor_minibatch`，从 64 提至 256。现有 PPO 按物理回合分片，每个 Actor minibatch 最多容纳 32 个八步片段；短片段和不足一批的尾部均按实际动作数归一化。采集量仍为 64 个环境每轮合计约 4096 个动作。
+
+在项目根目录、`pose2insert` 环境内执行。第 0 轮仅初始化一次，后续从本实验最后完整 checkpoint 恢复时复用训练命令。
+
+```bash
+n="$HOME/.cache/pose_while_inserting/joint-ppo/oracle-bridge-actor-minibatch256-v1"
+base=(--headless --enable_cameras "--kit_args=--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+      --execution-mode bounded-reference --progress-reward --privileged-actor --success-terminal
+      --reward-profile pose-progress-success10 --reset-distribution bridge)
+python scripts/bridge_exploration.py actor-minibatch-init
+python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-train --train-dir "$n" --resume --num-envs 64 --rollouts 10 --rollout-actions 4096 --online-batch 8 --fragment-batch 4
+python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-evaluate --checkpoint "$n/round_10.pt" --eval-seeds 36081 36086 36082 36083 36085 36087 36084 36090 --result-dir "$n/eval10"
+python scripts/bridge_exploration.py actor-minibatch-results
+```
+
+`round_results.csv` 按轮配对两档的更新、未使用动作比例、成功片段使用量、KL 停更位置和梯度裁剪次数。`fixed_results.csv` 记录八个固定 seed 的物理结果及首次进入轴向容差前后各最多十步的 Z 命令；`group_results.csv` 保留四类训练初态的成功和完结数。

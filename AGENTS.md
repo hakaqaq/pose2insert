@@ -169,3 +169,5 @@ B 分支预算验证使用 README 中的 `--bridge-budget-50 --resume --rollouts
 
 Actor mini epochs 消融使用独立目录 `oracle-bridge-actor-epoch4-v1`，从增强 Critic、Success=10 对照的第 0 轮出发。Actor 与 Critic 的 minibatch、epochs、LR 分别由 checkpoint 的 `update_schedule` 指定。每批只建一次目标，KL 停更覆盖本批所有后续 Actor epoch，Critic 完成自己的预算。按实际样本使用次数统计等效 epoch；真实动作数单独报告。该消融预算十轮，保存第 5、10 轮并在第 10 轮执行固定八 seed 回归。
 该消融已在第 10 轮停止。实际 41,285 个动作，Actor 平均使用 2.502 遍；第 7–10 轮均在第一遍 KL 停更，Critic 每轮完成四遍。固定集成功 2/8（交接后 2/7），另有五次手部接触和一次 reset 失败。保留两个实验及 checkpoint，以 README 的逐 seed 结果区分新增横向成功、旋转失败和持续下探。
+
+Actor minibatch 消融从 `oracle-bridge-actor-epoch4-v1/round_00.pt` 继承整份初始状态，用独立目录 `oracle-bridge-actor-minibatch256-v1`。只将既有 `update_schedule.actor_minibatch` 设为 256。十轮、保存第 5/10 轮、末轮固定八 seed；与 minibatch 64 的四遍 Actor 对照配对。汇报时分别计算优化器梯度范数裁剪比例、PPO 概率比裁剪比例，并以实际物理结果评价策略。

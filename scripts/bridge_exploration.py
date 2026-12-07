@@ -88,20 +88,25 @@ def initialize_critic_study():
     print("CRITIC_INITIAL_VALUE", n, max_err, flush=True)
 
 
-def initialize_actor_epochs():
+ACTOR_EPOCHS = ROOT / "oracle-bridge-actor-epoch4-v1"
+ACTOR_MB256 = ROOT / "oracle-bridge-actor-minibatch256-v1"
+CRITIC_SUCCESS10 = ROOT / "oracle-bridge-critic-success10-v1"
+
+
+def initialize_actor_study(minibatch_study=False):
     from dataclasses import asdict, replace
     import torch
     from pose_while_inserting.joint_ppo import Config, UpdateSchedule
 
-    src = ROOT / "oracle-bridge-critic-success10-v1" / "round_00.pt"
-    dest = ROOT / "oracle-bridge-actor-epoch4-v1"
+    src = (ACTOR_EPOCHS if minibatch_study else CRITIC_SUCCESS10) / "round_00.pt"
+    dest = ACTOR_MB256 if minibatch_study else ACTOR_EPOCHS
     state = torch.load(src, map_location="cpu", weights_only=True)
     control = UpdateSchedule.from_checkpoint(Config(**state["config"]), state)
-    if (control != UpdateSchedule(64, 1, 3e-5, 64, 4, 3e-4) or state["round"] != 0
+    if (control != UpdateSchedule(64, 4 if minibatch_study else 1, 3e-5, 64, 4, 3e-4) or state["round"] != 0
             or state["success_reward_weight"] != 10 or state["critic_state_dim"] != 49
             or any(state[k]["state"] for k in ("joint_optimizer", "value_optimizer"))):
         raise ValueError(f"Unexpected control initialization at {src}")
-    schedule = replace(control, actor_epochs=4)
+    schedule = replace(control, actor_minibatch=256) if minibatch_study else replace(control, actor_epochs=4)
     dest.mkdir(exist_ok=True)
     if (dest / "round_00.pt").exists() or (dest / "joint.pt").exists():
         raise FileExistsError(dest)
@@ -311,15 +316,18 @@ def evaluation_rows(folder, task, *, compare_pose_progress=False, success10_comp
     return rows
 
 
-def critic_results(actor_epochs=False):
+def critic_results(actor_study=None):
     import ast
     dest = ROOT / "oracle-bridge-critic-success10-v1"
     episodes = []
     folders = [("initial", SOURCE.parent / "before"), ("B10", B / "eval10"), ("new10", dest / "eval10")]
-    if actor_epochs:
-        control = dest
-        dest = ROOT / "oracle-bridge-actor-epoch4-v1"
-        folders = [("actor1", control / "eval10"), ("actor4", dest / "eval10")]
+    if actor_study:
+        if actor_study == "actor-minibatch-results":
+            paired = (("mb64", ACTOR_EPOCHS), ("mb256", ACTOR_MB256))
+        else:
+            paired = (("actor1", CRITIC_SUCCESS10), ("actor4", ACTOR_EPOCHS))
+        dest = paired[1][1]
+        folders = [(tag, root / "eval10") for tag, root in paired]
     if (dest / "eval10_new/evaluation.csv").exists():
         folders.append(("new10_independent", dest / "eval10_new"))
     for tag, folder in folders:
@@ -345,9 +353,12 @@ def critic_results(actor_epochs=False):
                 success=v.get("success",0), handoffs=v["handoffs"], safety_ends=v["safety_ends"]))
     write(dest / "critic_fit.csv", fits)
     write(dest / "group_results.csv", groups)
-    if actor_epochs:
+    if actor_study:
         comparison = []
-        for tag, root in (("actor1", control), ("actor4", dest)):
+        import torch
+        for tag, root in paired:
+            initial = torch.load(root / "round_00.pt", map_location="cpu", weights_only=True)
+            grad_limit = initial["config"]["grad_limit"]
             for row in csv.DictReader((root / "updates.csv").open()):
                 actions, uses = int(row["actions"]), int(row["joint_samples"])
                 policy = ast.literal_eval(row["minibatch_policy"])
@@ -365,7 +376,12 @@ def critic_results(actor_epochs=False):
                     kl_stop=row["kl_stop"], max_checked_kl=max(m["kl"] for m in policy),
                     accepted_kl=np.average([m["kl"] for m in accepted], weights=[m["n"] for m in accepted]) if uses else None,
                     accepted_clip_fraction=np.average([m["clip_fraction"] for m in accepted], weights=[m["n"] for m in accepted]) if uses else None,
+                    unused_action_fraction=hist[0]/actions,
+                    kl_stop_epoch=policy[-1].get("epoch", 1) if row["kl_stop"] else None,
+                    kl_stop_epoch_minibatch=policy[-1].get("epoch_minibatch", row["kl_stop"]) if row["kl_stop"] else None,
+                    mean_accepted_minibatch=uses/len(accepted) if accepted else None,
                     mean_grad_norm=np.mean(norms) if norms else None,
+                    grad_clipped_steps=sum(g > grad_limit for g in norms) if norms else None,
                     success_segment_uses=row["successful_segment_actor_samples"],
                     success_grad_norm_sum=masses[0], other_grad_norm_sum=masses[1],
                     successes=row["precise_success"], ended=row["ended"]))
@@ -477,9 +493,11 @@ def results(*, budget50=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("init", "offline", "results", "budget50-results", "critic-init", "critic-results", "actor-epochs-init", "actor-epochs-results"))
+    sim_stages = ("results", "budget50-results", "critic-init", "critic-results", "actor-epochs-init",
+                  "actor-epochs-results", "actor-minibatch-init", "actor-minibatch-results")
+    parser.add_argument("stage", choices=("init", "offline", *sim_stages))
     args = parser.parse_args()
-    if args.stage in ("results", "budget50-results", "critic-init", "critic-results", "actor-epochs-init", "actor-epochs-results"):
+    if args.stage in sim_stages:
         from isaaclab.app import AppLauncher
 
         app = AppLauncher(
@@ -487,10 +505,10 @@ if __name__ == "__main__":
         ).app
         if args.stage == "critic-init":
             initialize_critic_study()
-        elif args.stage == "actor-epochs-init":
-            initialize_actor_epochs()
-        elif args.stage in ("critic-results", "actor-epochs-results"):
-            critic_results(actor_epochs=args.stage == "actor-epochs-results")
+        elif args.stage in ("actor-epochs-init", "actor-minibatch-init"):
+            initialize_actor_study(minibatch_study=args.stage == "actor-minibatch-init")
+        elif args.stage in ("critic-results", "actor-epochs-results", "actor-minibatch-results"):
+            critic_results(actor_study=args.stage if args.stage.startswith("actor-") else None)
         else:
             results(budget50=args.stage == "budget50-results")
         app.close()
