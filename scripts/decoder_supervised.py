@@ -358,7 +358,7 @@ def train(ctx):
 
 
 @torch.no_grad()
-def evaluate(ctx):
+def evaluate(ctx, models=None, output=OUT, trace=None):
     import copy
 
     from pose_while_inserting.expanded_pose import prepare_retrieval
@@ -369,13 +369,14 @@ def evaluate(ctx):
     cache, test = raw_pool(True)
     with np.load(cache / "frames.npz") as original:
         test.update(prepare_retrieval(r, test, lib, original, cache))
-    models = {"B": dec.eval()}
-    for b in ("E", "F"):
-        ck = torch.load(OUT / f"{b}_best.pt", map_location="cpu", weights_only=True)
-        assert all(torch.equal(v.cpu(), ck["encoder"][k]) for k, v in enc.state_dict().items())
-        model = copy.deepcopy(dec)
-        model.load_state_dict(ck["decoder"])
-        models[b] = model.eval()
+    if models is None:
+        models = {"B": dec.eval()}
+        for b in ("E", "F"):
+            ck = torch.load(OUT / f"{b}_best.pt", map_location="cpu", weights_only=True)
+            assert all(torch.equal(v.cpu(), ck["encoder"][k]) for k, v in enc.state_dict().items())
+            model = copy.deepcopy(dec)
+            model.load_state_dict(ck["decoder"])
+            models[b] = model.eval()
     episodes = []
     for i, ep in enumerate(test["episode"]):
         d = {
@@ -455,6 +456,12 @@ def evaluate(ctx):
         for b, model in models.items():
             base = {"model": b, "dataset": dataset, "episode": seed}
             # Preserve the exact eight-way inference shape, independently batch diagnostic starts.
+            raw = []
+            hook = (
+                model.head.register_forward_hook(lambda _, __, x, raw=raw: raw.append(x.cpu().numpy()))
+                if trace
+                else None
+            )
             coarse, ok = passes(r, model, mem, d, 0, starts[:k], masks[:k])
             coarse = np.stack([v.cpu().numpy() for v in coarse])
             w, o, cost = select(coarse, ok, scorer, gt, tcp)
@@ -465,6 +472,14 @@ def evaluate(ctx):
                 valid = np.concatenate((ok, valid_aux), axis=1) & initial[None, :]
             else:
                 full, valid = coarse, ok
+            if hook is not None:
+                hook.remove()
+                updates = (
+                    np.stack(raw[:2])
+                    if len(raw) == 2
+                    else np.concatenate((np.stack(raw[:2]), np.stack(raw[2:])), axis=1)
+                )
+                trace(base, gt, full, valid, kinds, ids, updates)
             for j, idx in enumerate(ids):
                 for row in records(full[:, j : j + 1], gt, tcp, [idx], valid[:, j : j + 1]):
                     candidates.append(
@@ -500,10 +515,28 @@ def evaluate(ctx):
                 prior = None if w < 0 else torch.tensor(coarse[2, w : w + 1], device="cuda")
                 prev = None
                 status = "ok" if w >= 0 else "initial_illegal"
+                previous_update = None
                 for t, g in enumerate(d["label_pose"]):
+                    update = []
                     if t and status == "ok":
-                        prior, status = advance(r, enc, model, d, t, prior, features, c.history)
+                        if trace:
+                            with model.head.register_forward_hook(
+                                lambda _, __, x, dest=update: dest.append(x[0].cpu().numpy())
+                            ):
+                                prior, status = advance(r, enc, model, d, t, prior, features, c.history)
+                        else:
+                            prior, status = advance(r, enc, model, d, t, prior, features, c.history)
                     row = dict(**base, frame=t + 1, status=status)
+                    if update:
+                        row.update(
+                            {
+                                f"raw_{axis}": v
+                                for axis, v in zip(("x", "y", "z", "rx", "ry", "rz"), update[0])
+                            }
+                        )
+                        if previous_update is not None:
+                            row["raw_change_norm"] = np.linalg.norm(update[0] - previous_update)
+                        previous_update = update[0]
                     tracks.append(row)
                     if status != "ok":
                         status = "after_loss"
@@ -521,7 +554,7 @@ def evaluate(ctx):
                     prev = dp, dr
         print("evaluated", dataset, seed, flush=True)
     for name, rows in (("candidates", candidates), ("selected", outcomes), ("tracking", tracks)):
-        write(OUT / f"{name}.csv", rows)
+        write(output / f"{name}.csv", rows)
 
 
 if __name__ == "__main__":

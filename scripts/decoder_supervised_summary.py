@@ -70,7 +70,7 @@ def summarize(d):
     rows = read(d, "selected")
     out = []
     for ds in sorted({r["dataset"] for r in rows}):
-        for b in "BEF":
+        for b in sorted({r["model"] for r in rows}):
             for select in ("rgb", "oracle"):
                 q = [r for r in rows if (r["dataset"], r["model"], r["selection"]) == (ds, b, select)]
                 v = [r for r in q if r["valid"] == "True"]
@@ -90,7 +90,7 @@ def summarize(d):
     write(d / "selection_summary.csv", out)
     rows = read(d, "tracking")
     out = []
-    for b in "BEF":
+    for b in sorted({r["model"] for r in rows}):
         model = [r for r in rows if r["model"] == b]
         assert len(model) == 186
         for seed in ["all", *sorted({r["episode"] for r in model})]:
