@@ -54,7 +54,7 @@ def main():
     mode.add_argument('--joint-ppo', choices=('check', 'train', 'evaluate', 'slip-check', 'slip-recheck', 'continue', 'continue-eval', 'contact-timing', 'reach', 'reset-check', 'reward-check', 'hybrid-check', 'hybrid-train', 'hybrid-continue', 'hybrid-evaluate', 'hybrid-v2-train', 'hybrid-v2-continue', 'hybrid-v2-evaluate', 'near-hole-check', 'near-hole-train', 'near-hole-continue', 'near-hole-evaluate', 'near-hole-progress-check', 'near-hole-zero-hold', 'payload-motion-check', 'fast-reset-bench', 'near-hole-parallel-train', 'near-hole-parallel-evaluate', 'infra-original', 'infra-single', 'infra-initial', 'infra-trained', 'infra-double', 'infra-four', 'infra-regression', 'infra-activity'),
                       help='Check effort control, train the joint policy, or execute four fixed evaluation resets.')
     mode.add_argument('--sequences', action='store_true', help='Collect the fixed stage-B 12/4/4 physical resets.')
-    mode.add_argument('--reset-frames', nargs='?', const='original', choices=['original','expanded'], help='Record first perception frames after independent grasp preparations.')
+    mode.add_argument('--reset-frames', nargs='?', const='original', choices=['original','expanded','signed-grasp'], help='Record first perception frames after independent grasp preparations.')
     mode.add_argument('--mask-clip', choices=('calibration', 'holdout'), help='Record a synchronized RGB mask clip.')
     mode.add_argument('--observe-rgb', action='store_true', help='Observe compliant WS pads with GelSight proxy RGB.')
     mode.add_argument('--observe', action='store_true', help='Capture paired WS depth during grasp and release.')

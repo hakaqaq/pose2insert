@@ -315,6 +315,9 @@ def run_scene(app, steps, device, *, action_profile="tcp-centric", xense=False, 
                 demonstrate(app,sim_ctx,robot,socket,plug,steps,faces,observation=observation,
                             sequence=records,episode=episode)
             return
+        if reset_frames == 'signed-grasp':
+            from .signed_grasp import collect
+            return collect(app, sim_ctx, robot, socket, plug, steps, faces, observation)
         if reset_frames:
             from .ws_observation import FirstFrames
             records = FirstFrames(expanded=(reset_frames == 'expanded'))

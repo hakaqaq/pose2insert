@@ -203,3 +203,5 @@ alignment 第十轮的反馈归因已完成。离线入口为 `scripts/feedback_
 Decoder 监督根因消融已在两个种子、G/H/I/J 各 480 步后结束，保持冻结 B 为感知基准。入口为 `scripts/decoder_root_cause.py` 与 `scripts/decoder_root_summary.py`，完整档案在 18D 实验的 `decoder-root-cause-v2/`。原 E 批次、validation 选模、两次 raw 输出及左乘残差标签均按 README 约定。降低学习率改善近 GT 保持；两次位姿监督、显式残差标签与移除 SDF 均未使 Bridge 或 test 的实际 Top-8 产生严格达标终点。七条自主跟踪轨迹的新组均合法 186/186、达标 0/186。完整配对数据与九项归因见 README。
 
 00015 抓持先验与混合估计离线消融已完成，复现入口为 `python scripts/grasp_prior_hybrid.py`。48 个原 train 回合各贡献一份稳定手内 GT 用于固定标定，Bridge 七首帧、test 八首帧、七条 GT 轨迹的 186 个动作前状态分别评估。A/B/C/D/E 的含义、误差坐标及统计分母见 README。采用标定旋转后 Bridge 平均转角误差 0.980→0.347°，但七首帧和八个 test 首帧的 ADD 均变大；同帧旋转动作更接近 GT 策略，装配成功率未重新测量。结果独立保存在 18D 实验的 `grasp-prior-hybrid-ablation-v1/`。
+
+正负真实抓持方向诊断已在 27/27 次稳定抓持后完成，物理入口 `--reset-frames signed-grasp`，仅采独立首帧。三个固定基础组、27 个条件及全部尝试记录位于 18D 目录的 `signed-grasp-observability-v1/`，分析使用 `scripts/signed_grasp_model.py`、`scripts/signed_grasp_results.py`。同组中心为实际方向参考；局部 Ry 须换算到 TCP，并与绕 CAD 抓持点产生的原点 X 位移同时报告。冻结 B 实选与事后 Oracle 均为严格达标 0/27。RGB 判号及 Memory 干预、候选排名和原始残差的解释边界见 README。

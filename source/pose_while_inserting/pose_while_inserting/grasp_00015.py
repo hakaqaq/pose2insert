@@ -250,6 +250,8 @@ def demonstrate(app, ctx, robot, socket, plug, steps, faces, insertion=None, tou
                     data.joint_pos[0,arm])
         if first_frames is not None:
             frame = observation.sample(ctx, joints, gap, set_reference=(phase == 'no_contact'))
+            if phase == 'no_contact' and hasattr(first_frames, 'background'):
+                first_frames.background = frame['rgb'].copy()
             if phase == 'stable':
                 fixture_tcp = subtract_frame_transforms(socket.data.root_link_pos_w, socket.data.root_link_quat_w, *tcp_pose())
                 first_frames.append(episode, frame, data.joint_pos[0, arm], fixture_tcp, (pos, quat))
@@ -397,6 +399,13 @@ def demonstrate(app, ctx, robot, socket, plug, steps, faces, insertion=None, tou
                 sequence.run(episode,ctx,robot,socket,plug,observation,tcp_pose,relative,
                              lambda p,q: drive(closed,p,q), lambda: capture('sample'), contacts)
                 return
+            if hasattr(first_frames, 'hold_state'):
+                first_frames.hold_state = dict(
+                    normal_n=stats[-1,:2], hold_samples=stats, hold_s=count*dt,
+                    joint_q=data.joint_pos[0], joint_v=data.joint_vel[0],
+                    plug_state=plug.data.root_state_w[0], fixture_state=socket.data.root_state_w[0],
+                    robot_root=data.root_state_w[0], total_pair_force_w=pair_vectors[-1],
+                    initial_plug_state=plug.data.default_root_state[0], initial_tcp=torch.cat((start,start_q),dim=1)[0])
             capture('stable')
             if first_frames is not None:
                 return
