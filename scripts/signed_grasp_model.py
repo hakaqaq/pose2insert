@@ -11,7 +11,7 @@ from decoder_supervised import context
 from rgb_cad_retrieval import FrameScore
 
 
-def load_frame(path):
+def load_frame(path, device="cuda"):
     with np.load(path) as f:
         d = {
             k: f[k][None]
@@ -29,7 +29,7 @@ def load_frame(path):
         d["images"] = torch.from_numpy(f["rgb"][None])
         d["low"] = torch.as_tensor(
             np.r_[f["arm_q"], f["tcp_in_fixture"], f["opening_m"], f["previous_action"]][None],
-            device="cuda",
+            device=device,
             dtype=torch.float32,
         )
         return d, f["background"]

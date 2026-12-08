@@ -16,12 +16,12 @@ STEPS = 480
 SEED = 1483
 
 
-def context():
+def context(device="cuda"):
     from pose_while_inserting import joint_ppo as p
     from pose_while_inserting.contact_masks import RGBSupport
 
     model = torch.load(SOURCE, map_location="cpu", weights_only=True)
-    cfg, enc, dec = p.load_model(p.DIRECTORY, "stability_temporal_best.pt", "cuda")
+    cfg, enc, dec = p.load_model(p.DIRECTORY, "stability_temporal_best.pt", device)
     for module, key in ((enc, "encoder"), (dec, "decoder")):
         module.load_state_dict(model[key])
         module.eval()
@@ -30,7 +30,7 @@ def context():
         bg = f["rgb"]
     with np.load(Path(p.__file__).with_name("data") / "inhand_00015.npz") as f:
         library = f["poses"]
-    return cfg, enc, dec, p.CandidateRenderer("cuda"), RGBSupport(), bg, library
+    return cfg, enc, dec, p.CandidateRenderer(device), RGBSupport(), bg, library
 
 
 def bridge(seed, source, r, lib):
@@ -101,7 +101,7 @@ def records(path, gt, tcp, ids, legal):
 def passes(r, dec, m, d, i, start, mask):
     from pose_while_inserting.first_frame_training import as_tensor, two_passes
 
-    path, score, ok = two_passes(r, dec, m, d, i, as_tensor(start, "cuda"), mask)
+    path, score, ok = two_passes(r, dec, m, d, i, as_tensor(start, m.device), mask)
     flags = np.stack((np.ones(len(start), bool), ok, np.isfinite(score["cost"])))
     return path, flags
 

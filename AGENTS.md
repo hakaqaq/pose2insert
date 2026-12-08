@@ -205,3 +205,5 @@ Decoder 监督根因消融已在两个种子、G/H/I/J 各 480 步后结束，�
 00015 抓持先验与混合估计离线消融已完成，复现入口为 `python scripts/grasp_prior_hybrid.py`。48 个原 train 回合各贡献一份稳定手内 GT 用于固定标定，Bridge 七首帧、test 八首帧、七条 GT 轨迹的 186 个动作前状态分别评估。A/B/C/D/E 的含义、误差坐标及统计分母见 README。采用标定旋转后 Bridge 平均转角误差 0.980→0.347°，但七首帧和八个 test 首帧的 ADD 均变大；同帧旋转动作更接近 GT 策略，装配成功率未重新测量。结果独立保存在 18D 实验的 `grasp-prior-hybrid-ablation-v1/`。
 
 正负真实抓持方向诊断已在 27/27 次稳定抓持后完成，物理入口 `--reset-frames signed-grasp`，仅采独立首帧。三个固定基础组、27 个条件及全部尝试记录位于 18D 目录的 `signed-grasp-observability-v1/`，分析使用 `scripts/signed_grasp_model.py`、`scripts/signed_grasp_results.py`。同组中心为实际方向参考；局部 Ry 须换算到 TCP，并与绕 CAD 抓持点产生的原点 X 位移同时报告。冻结 B 实选与事后 Oracle 均为严格达标 0/27。RGB 判号及 Memory 干预、候选排名和原始残差的解释边界见 README。
+
+00015 冻结 Decoder 有符号 X 纠偏场诊断已完成。复用 signed-grasp 的三组物理档案，在每帧实测开度渲染组中心、GT 两侧和真实 Top-1。入口为 `scripts/decoder_signed_response.py` 与 `scripts/decoder_signed_summary.py`，目录为 18D 实验的 `decoder-signed-response-v1/`。GT 构造的候选限离线诊断；实际 Top-8 及其选中结果单列。判向死区为 1 µm，同组配对须两侧均判对。对称邻域 difference 可判号，Decoder 两轮的幅度与换向仍不足。重放设备、分母、中间激活、舍入差异与解释边界见 README。历史推理入口仍默认 CUDA。
