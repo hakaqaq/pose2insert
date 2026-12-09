@@ -125,7 +125,7 @@ def paired_contrasts(ctx, model):
 
 
 @torch.no_grad()
-def coarse_counterfactual(ctx, d, model):
+def coarse_counterfactual(ctx, d, model, folder=OUT):
     """Cross X with the other five pose components without changing the image."""
     from pose_while_inserting.first_frame_training import render_masks
 
@@ -169,7 +169,7 @@ def coarse_counterfactual(ctx, d, model):
                         first_um=u,
                     )
                 )
-    write(OUT / "coarse_counterfactual.csv", rows)
+    write(folder / "coarse_counterfactual.csv", rows)
 
 
 @torch.no_grad()
@@ -192,6 +192,56 @@ def fixed_first(ctx, model):
 
 
 @torch.no_grad()
+def seen_zero_x(ctx, d, folder, dest):
+    """Replay the actual zero-X, nuisance-bearing starts provided to the paired arm."""
+    from pose_while_inserting.first_frame_training import render_masks
+
+    by_ep = {}
+    with (folder / "pairing.csv").open() as f:
+        for row in csv.DictReader(f):
+            if row["condition"] == "crossed":
+                by_ep.setdefault(int(row["episode"]), []).append(
+                    ast.literal_eval(row["indices"])[3] - 6
+                )
+    rows = []
+    for name, src in (("control", SOURCE_DIR / "delta_signed"), ("paired", folder)):
+        ck = torch.load(src / "step_0192.pt", map_location=DEVICE, weights_only=True)
+        ctx[1].load_state_dict(ck["encoder"])
+        model = XUpdate(ctx, "delta_signed", data_frame(d, 0))
+        model.head.load_state_dict(ck["x_head"])
+        for i in np.flatnonzero(d["split"] == "train"):
+            e = int(d["episode"][i])
+            inds = by_ep[e]
+            f = data_frame(d, i)
+            poses = d["initial_pose"][i, inds].copy()
+            poses[:, 0] = f["label_pose"][0, 0]
+            masks, ok = render_masks(ctx[3], poses, f, 0)
+            assert ok.all()
+            path, legal, raw = model.predict(f, poses, masks, ok)
+            for k, j in enumerate(inds):
+                rows.append(
+                    dict(
+                        arm=name,
+                        episode=e,
+                        library_slot=j,
+                        legal=int(legal[-1][k]),
+                        first_um=ctx[0].s_p * 1e6 * raw[0][k].item(),
+                        total_um=1e6 * (path[2][k, 0].item() - poses[k, 0]),
+                    )
+                )
+    write(dest / "seen_zero_x.csv", rows)
+
+
+def read_exposures(src):
+    exposure = Counter()
+    with (src / "training.csv").open() as f:
+        for row in csv.DictReader(f):
+            for ep, ids in ast.literal_eval(row["exposures"]):
+                exposure.update((ep, j) for j in ids)
+    return exposure
+
+
+@torch.no_grad()
 def run():
     src = SOURCE_DIR / "delta_signed"
     ctx = context(DEVICE)
@@ -207,11 +257,7 @@ def run():
     model.head.load_state_dict(ck["x_head"])
     for mod in (ctx[1], ctx[2], model.head):
         mod.eval().requires_grad_(False)
-    exposure = Counter()
-    with (src / "training.csv").open() as f:
-        for row in csv.DictReader(f):
-            for ep, ids in ast.literal_eval(row["exposures"]):
-                exposure.update((ep, j) for j in ids)
+    exposure = read_exposures(src)
     OUT.mkdir(exist_ok=False)
     fixed_first(ctx, model)
     paired_contrasts(ctx, model)

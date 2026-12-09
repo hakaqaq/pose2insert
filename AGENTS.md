@@ -251,3 +251,5 @@ Encoder 有限训练预算验收入口为 `scripts/memory_qualification.py`，�
 首帧 X 通路与逐步监督的四组等预算消融已完成，入口 scripts/signed_x_replacement.py，缓存 joint-signed-x-replacement-v1/。仅空间 Memory 差直接读出加逐步 X 监督在 192 步取得固定候选三组真实正负抓持 3/3 换向，错配 Memory 后为 0/3，中位正确增益仅 0.0465。实选 D 在 validation 改善、test 恶化，八终点无严格合格位姿。保留独立的替换与权重重放入口，默认估计器沿用原冻结 B。训练清单、选中候选变化及适用范围见 README。
 
 首帧 X 读出的幅度和混合自由度诊断已完成。入口 scripts/signed_x_gain.py，缓存 signed-x-amplitude-v1/。只用 48 个 train 抓持的原曝光标定系数 8.4592。test 局部 ±150 µm 剩余 X 误差由 129.8 降到 49.0 µm，但三个固定候选真实配对的两轮双向正确由 3/3 降为 0/3。保持相同 X 偏差、消除其他候选位姿误差后，test 原头首步方向正确由 34/64 升为 63/64。训练、标定、同帧离线反事实与实际排序须分别解释。未替换默认推理。
+
+X 与其他五个自由度的候选交叉配对训练已完成。入口 scripts/signed_x_replacement.py delta_signed --cross-x-nuisance；末次重放和汇总 scripts/signed_x_pair_results.py 见 README，缓存 signed-x-paired-nuisance-v1/。192 步、1,536 次曝光与历史对照相同。test 粗候选首步错向从 28/64 到 31/64；X 已准而其余轴仍偏时首步绝对误修正中位数从 37.8 增至 112.0 µm。在训练实际见过的 192 个零 X 混合起点上也从 35.8 增至 74.8 µm。默认估计器沿用原权重，未执行物理控制。

@@ -271,6 +271,11 @@ def evaluate(model, ctx, d, stage, folder, final, *, record_x=False):
                     cmd=cmd,
                     condition=cond,
                     legal=int(flags[-1][0]),
+                    **(
+                        {"first_um": 1e6 * (path[1][0, 0].item() - float(p[0, 0]))}
+                        if record_x
+                        else {}
+                    ),
                     target_um=1e6 * (float(fr.d["label_pose"][0, 0]) - float(p[0, 0])),
                     u_um=1e6 * (float(path[-1][0, 0]) - float(p[0, 0])),
                 )
@@ -279,25 +284,55 @@ def evaluate(model, ctx, d, stage, folder, final, *, record_x=False):
         write(folder / f"{name}_{stage}.csv", data)
 
 
-def run(arm, replay):
+def crossed_quartet(ctx, f, ps, masks, epoch):
+    from pose_while_inserting.first_frame_training import render_masks
+
+    # Each local X offset occurs once in each condition over the eight epochs.
+    planned = (epoch + epoch // 4) % 2 == 1
+    if not planned:
+        return ps, masks, "original"
+    assert len(ps) == 4
+    swapped = ps.copy()
+    swapped[:, 1:] = ps[[1, 3, 0, 2], 1:]
+    new_masks, ok = render_masks(ctx[3], swapped, f, 0)
+    if not ok.all():
+        return ps, masks, "fallback_illegal"
+    return swapped, new_masks, "crossed"
+
+
+def run(arm, replay, cross_x=False):
     from pose_while_inserting.first_frame_training import FixtureSDF, terms
 
     ctx = context(DEVICE)
     c, enc, dec = ctx[:3]
     _, d = raw_pool()
-    folder = OUT / arm
+    folder = OUT.parent / "signed-x-paired-nuisance-v1" if cross_x else OUT / arm
     if replay:
         ck = torch.load(
             folder / f"step_{replay:04d}.pt", map_location=DEVICE, weights_only=True
         )
-        if ck["arm"] != arm or ck["step"] != replay or ck["source"] != str(SOURCE):
+        if (
+            ck["arm"] != arm
+            or ck["step"] != replay
+            or ck["source"] != str(SOURCE)
+            or ck.get("cross_x", False) != cross_x
+        ):
             raise ValueError("Incompatible X readout checkpoint")
         enc.load_state_dict(ck["encoder"])
         model = XUpdate(ctx, arm, data_frame(d, 0))
         model.head.load_state_dict(ck["x_head"])
         dest = folder / f"replay_{replay:04d}"
         dest.mkdir(exist_ok=False)
-        evaluate(model, ctx, d, replay, dest, replay == 192)
+        evaluate(model, ctx, d, replay, dest, replay == 192, record_x=cross_x)
+        if cross_x and replay == 192:
+            from signed_x_gain import read_exposures, training_predictions, seen_zero_x
+
+            exposure = read_exposures(OUT / arm)
+            write(
+                dest / "original_train_candidates.csv",
+                training_predictions(ctx, d, model, exposure),
+            )
+            seen_zero_x(ctx, d, folder, dest)
         return
     folder.mkdir(parents=True, exist_ok=False)
     if arm == "original":
@@ -318,6 +353,7 @@ def run(arm, replay):
         [c.translation_weight, c.rotation_weight, c.sdf_weight], device=DEVICE
     )
     train = []
+    pair_log = []
     step = 0
     for epoch in range(EPOCHS):
         for pair_idx in rng.permutation(len(records)):
@@ -331,9 +367,26 @@ def run(arm, replay):
                 which = which[ok[which]]
                 assert len(which)
                 ps = starts[which]
+                batch_masks = masks[which]
+                if cross_x:
+                    ps, batch_masks, condition = crossed_quartet(
+                        ctx, f, ps, batch_masks, epoch
+                    )
                 path, legal, raw = model.predict(
-                    f, ps, masks[which], np.ones(len(ps), bool)
+                    f, ps, batch_masks, np.ones(len(ps), bool)
                 )
+                if cross_x:
+                    pair_log.append(
+                        dict(
+                            step=step,
+                            epoch=epoch + 1,
+                            episode=int(d["episode"][i]),
+                            indices=str(which.tolist()),
+                            condition=condition,
+                            legal_t1=int(legal[1].sum()),
+                            legal_t2=int(legal[2].sum()),
+                        )
+                    )
                 assert legal[1].any()
                 base = terms(sdf, d, i, path[-1][legal[1]], c) @ weights
                 per = []
@@ -374,7 +427,13 @@ def run(arm, replay):
         write(folder / "training.csv", train)
         print(arm, step, flush=True)
         if epoch in (3, 7):
-            evaluate(model, ctx, d, step, folder, epoch == 7)
+            evaluate(model, ctx, d, step, folder, epoch == 7, record_x=cross_x)
+            if cross_x:
+                write(folder / "pairing.csv", pair_log)
+                if epoch == 7:
+                    from signed_x_gain import coarse_counterfactual
+
+                    coarse_counterfactual(ctx, d, model, folder)
             ck = dict(
                 source=str(SOURCE),
                 arm=arm,
@@ -385,6 +444,8 @@ def run(arm, replay):
                 torch_rng=torch.get_rng_state(),
                 seed=SEED,
             )
+            if cross_x:
+                ck["cross_x"] = True
             tmp = folder / "checkpoint.tmp"
             torch.save(ck, tmp)
             assert (
@@ -400,7 +461,10 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("arm", choices=("original", *ARMS))
     p.add_argument("--replay", type=int, choices=(96, 192))
+    p.add_argument("--cross-x-nuisance", action="store_true")
     args = p.parse_args()
+    if args.cross_x_nuisance and args.arm != "delta_signed":
+        p.error("Crossed training requires the signed spatial memory X head")
     if args.replay and args.arm == "original":
         p.error("Original baseline has no trained X checkpoint")
     from isaaclab.app import AppLauncher
@@ -413,5 +477,5 @@ if __name__ == "__main__":
     ).app
     torch.backends.mha.set_fastpath_enabled(False)
     torch.manual_seed(SEED)
-    run(args.arm, args.replay)
+    run(args.arm, args.replay, args.cross_x_nuisance)
     app.close()
