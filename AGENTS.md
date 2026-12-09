@@ -225,3 +225,5 @@ X 比较图零点定位已完成。入口为 `scripts/decoder_x_mask_origin.py`�
 exact GT 空间误报定位已完成。入口 `scripts/decoder_x_spatial_origin.py`，18D 缓存 `decoder-x-spatial-origin-v1/`。固定八个 test 抓持、原 CNN 和零截距 X 探针；几何候选与 RGBSupport 观测的口径差可在同 GT 的纯渲染输入上复现，统一 RGBSupport 后平均绝对零点误报从 95.71 降到 1.48 µm。逐侧精确分解、象限修复、八个抓持和证据边界见 README。该结论不能替代非零位移纠偏评价。
 
 同口径非零 X 验证入口为 `scripts/decoder_x_matched_response.py`，缓存 `decoder-x-matched-response-v1/`。同口径指实测 RGB 和候选渲染 RGB 同经冻结 RGBSupport，候选 Mask 同时用于 comparison 与自参照。几何候选仅在明确标注的旧口径分支比较。八个 test 抓持上 ±50/150/300 µm 双向正确为 5/8、8/8、8/8；精度、幅度与适用范围见 README。
+
+冻结原六维 Decoder 两轮的 comparison 口径对照入口为 `scripts/decoder_matched_two_pass.py`，输出位于 18D 实验的 `decoder-matched-two-pass-v1/`。原 test 八帧和 Bridge 七个合法首帧分别报告；固定原 Top-8、Memory、开度和 RGB 终点排序，两组在每轮都重渲染自己的当前候选。exact GT 与六轴扰动仅做诊断，不进入 Top-8。实际结果与旧基线重放误差见 README，默认推理和训练未改动。

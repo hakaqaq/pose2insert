@@ -3679,3 +3679,20 @@ exact GT 漂移在 8/8 抓持上减小；±150 µm 的剩余误差在 7/8 抓持
 双向正确要求同抓持两侧均向 GT 修正且超过 1 µm；逐侧独立核对两侧误差均缩小的抓持数，在同口径下分别为 5、8、8。±50 µm 未通过的是 60、61、65，65 的成对增益为 −0.117。统一口径改善 X 零点及换向可靠性，±300 µm 的平均剩余误差仍略有上升。结果限于冻结的单轴自参照读出一次更新。旧 Decoder 按原训练口径的重放与本次同口径诊断分开保存。
 
 复现：在 pose2insert 环境运行 `POSE_DIAGNOSTIC_DEVICE=cpu OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=2 python scripts/decoder_x_matched_response.py`。18D 缓存 `decoder-x-matched-response-v1/` 中 `candidates.csv` 保存有符号输出，`pairs.csv` 保存逐抓持方向、幅度和剩余误差。本轮无训练和物理采集。
+
+### 原六维 Decoder 的两轮 RGB 同口径精化（decoder-matched-two-pass-v1）
+
+冻结 18D 第十轮 checkpoint 中的原 Encoder 和六维 Decoder，在 CPU 上配对重放原 test 8 个首帧、Bridge 预测控制归档中 7 个合法首帧（36081 保留原 reset 失败）。每帧复用原几何检索的同一组 Top-8 候选及顺序、首帧真实触觉 Memory 和开度。旧比较输入为实测 RGBSupport 与几何接触 Mask，新输入将每个候选渲染成双侧触觉 RGB，与实测使用相同的冻结 RGBSupport、背景和有效域。两组都在第一轮更新后按各自实际位姿重新渲染；原几何合法性门限逐轮累积，最终统一以 RGB Mask 评分从原八个终点选一个。另对 exact GT 与单轴对称初值做两轮诊断，这些候选始终在排名之外。全部是离线推理，无物理采集及权重更新。
+
+两轮后实际 RGB 排序选中终点的中位误差与严格达标如下。历史分支在 15/15 帧重放同一候选 ID，与已有冻结 B 记录的最大误差差值为 0.000012 mm、0.000005°。每种口径的 120 个库候选及 255 个诊断起点均合法至第二轮结束。严格估计容差沿用 Fixture 横向 <0.15 mm、轴向绝对值 <0.20 mm、完整旋转 <0.25°。
+
+| 集合 | 旧平移 / 旋转 | 同口径平移 / 旋转 | 严格达标，旧 → 同口径 |
+|---|---:|---:|---:|
+| test，8 帧 | 1.160 mm / 1.721° | 1.102 mm / 1.539° | 0/8 → 0/8 |
+| Bridge，7 帧 | 0.408 mm / 1.048° | 0.409 mm / 1.036° | 0/7 → 0/7 |
+
+同口径下两组各帧的八个终点中也无严格达标者。test 有 2/8 帧更换获选 ID；逐帧看平移仅 4/8 改善，旋转 3/8 改善。Bridge 获选 ID 全部相同。exact GT 初值经过同口径第一轮 / 第二轮后的平移漂移中位数为 test 56.01 / 20.65 µm、Bridge 58.94 / 45.19 µm；旧口径对应为 41.03 / 30.53、18.24 / 33.48 µm。前一项线性 X 读出的 1.48 µm 与这里原 Decoder 的三维漂移须分开解读。
+
+两轮累计的双向修正要求两端都朝 GT，平移输出超 1 µm、旋转输出超 0.001°；仅考察所扰动轴，有效增益理想值为 1。按 X/Y=±0.15 mm、Z=±0.20 mm、Rx/Ry/Rz=±0.25° 顺序，test 的旧/新正确抓持数为 [0,2,6,3,1,0] / [0,1,8,2,1,1]（各分母 8），Bridge 为 [0,0,6,1,1,0] / [1,0,7,0,2,1]（各分母 7）。同口径的平均 Z 增益为 test 0.689、Bridge 0.806；X 对应为 −0.009、0.010。统一输入口径后，冻结旧权重主要沿 Z 作出有效修正；原网络训练时使用几何 comparison，本轮未检验按新口径学习的上限。
+
+复现命令：在项目根目录的 pose2insert 环境运行 `POSE_DIAGNOSTIC_DEVICE=cpu OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=2 python scripts/decoder_matched_two_pass.py`。18D 缓存 `decoder-matched-two-pass-v1/` 中 `states.csv` 保存所有候选每轮位姿误差，`ranking.csv`、`direction_pairs.csv`、`replay.csv` 分别保存排序、成对响应和历史重放，NPZ 保存完整路径及合法性。默认模型和在线路径未改动。
