@@ -3608,3 +3608,20 @@ POSE_DIAGNOSTIC_DEVICE=cpu OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=2 python scrip
 用每个抓持自身的 exact GT 输出扣除偏置后，CNN 双向正确升至 8/8，剩余误差降至 32.81 µm；query 为 3/8、146.04 µm；原 B 为 1/8、150.29 µm。该诊断需要知道 GT，不能作为可部署校准。它支持两个可区分的问题：空间读出的跨抓持零点不稳，而经过 query 后即使事后给出正确零点，图像变化的有效读出仍不足。后续优先比较能够保留双侧空间响应、同时从实际观测确定零点的残差读出。结论限于局部单轴、冻结权重和该组探针，不排除 query 仍含可被其他方式读出的信息。
 
 复现命令：在项目根目录的 pose2insert 环境运行 `POSE_DIAGNOSTIC_DEVICE=cpu OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=2 python scripts/decoder_x_path_response.py`。18D 缓存的 `decoder-x-path-response-v1/` 内，`cells.csv` 保存所有匹配与错配输出，`episodes.csv` 保存逐抓持响应与零点对照，`fixed_observation_pairs.csv` 保留跨物理观测的独立对照。
+
+### 不依赖测试 GT 的候选自参照 X 读出（decoder-x-self-reference-v1）
+
+用冻结 B 的同一双侧 CNN 计算两个空间特征：原生实测/渲染 comparison，以及同一候选的几何 Mask 与自身比较得到的 comparison（两个相同的 Mask 通道及一个零 difference 通道）。保留空间排列，以两者之差拟合单次 TCP 系 X 修正。候选自参照只使用当前候选的几何渲染，不使用该抓持的真实位姿或 exact GT 时的输出。GT 用于构造评测候选、提供训练标签及评价。比较图数据、抓持划分、Ridge 截距、整体 RMS 标准化、抓持和幅度权重、五档正则网格均沿用原空间探针；原网络始终冻结。特征差为零时，含截距的线性读出仍可输出常量，本次为 +43.28 µm。真实 exact GT 的两种 Mask 也并非强制相同。
+
+48 个 train 抓持拟合、8 个 validation 抓持按预设 MAE 选模，仅用 0、±50、±300 µm，±150 µm 留作插值。下表为原 8 个 test 抓持，合法配对均为 8/8。数字为等权平均绝对剩余 X 误差（µm），括号内为两侧均朝 GT 且超过 1 µm 的抓持数。第零列为真值候选的绝对漂移。
+
+| 读出 | exact GT | ±50 µm | ±150 µm | ±300 µm |
+|---|---:|---:|---:|---:|
+| 原 CNN 空间 Ridge | 222.17 | 210.35（0/8） | 216.51（2/8） | 190.48（5/8） |
+| 候选自参照 Ridge | 99.01 | 99.54（0/8） | 110.35（3/8） | 175.87（6/8） |
+
+exact GT 漂移在 8/8 抓持上减小；±150 µm 的剩余误差在 7/8 抓持上减小。±150 µm 的 test 增益从 0.852 降到 0.457。新读出在 train / validation / test 的 ±150 µm 双向正确分别为 48/48、5/8、3/8。另取三组实际正负观测，固定每对候选及开度；新读出的 ±150 µm 观测响应增益为 0.30–0.31，双向 0/3；±300 µm 增益为 0.27–0.29，双向 3/3，原空间读出为 0/3。它可以跟随部分观测变化，但在小偏差时仍容易受偏置支配。
+
+两组 validation 各自选中的 λ 不同：原空间读出为 1e−6，自参照为 100。固定同一 λ 并读取已经拟合的系数，原空间 / 自参照的 test 结果为：λ=1e−6 时 exact GT 漂移 222.17 / 176.49 µm，±150 µm 剩余误差 216.51 / 176.05 µm；λ=100 时分别为 93.71 / 99.01 µm 和 118.04 / 110.35 µm。因此原空间读出仅加强正则也能大幅降低漂移；自参照在两档配对下均改善了 ±150 µm 的平均误差，但在强正则下没有零点优势。该核对未用于重选模型。当前精度不足以接入六维精化或闭环控制。
+
+复现命令：在项目根目录的 pose2insert 环境运行 `POSE_DIAGNOSTIC_DEVICE=cpu OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=2 python scripts/decoder_x_self_reference.py`。18D 缓存目录 `decoder-x-self-reference-v1/` 保存所选线性读出、五档验证分数、逐候选预测、逐抓持与固定候选对照、同正则配对数据。物理采集、Encoder/Decoder 和 PPO 更新均为零。
