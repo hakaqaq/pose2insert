@@ -3664,3 +3664,18 @@ exact GT 漂移在 8/8 抓持上减小；±150 µm 的剩余误差在 7/8 抓持
 证据将这一组 **exact GT 的 X 读出偏置** 定位到混用 RGB 提取与几何接触两种 Mask 后，遗留的空间差异被读出为位移。结论限定于仿真、该自参照线性读出和八个 GT 候选。冻结 B 原 Decoder 的动作、偏离 GT 时的增益、旋转、实际装配均未在本轮评价。此前九个 signed-grasp 原 Decoder 单步对照也显示，仅对齐口径不能自动恢复双向纠偏。下一步应在冻结权重、同八个抓持的非零偏差上验证 RGB 同口径是否同时保留方向和幅度。
 
 复现：在项目根目录、pose2insert 环境执行 `POSE_DIAGNOSTIC_DEVICE=cpu OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=2 python scripts/decoder_x_spatial_origin.py`。18D 实验缓存 `decoder-x-spatial-origin-v1/` 保存逐抓持、逐侧和逐象限 CSV、八份空间贡献与 Mask 的 NPZ，以及统一色标的 `spatial.png`。无新增物理采集、模型或探针更新。
+
+### 同一 RGBSupport 口径下的非零 X 修正
+
+在原 test 八个抓持上比较两条独立标记的离线路径。两者的观测 Mask 均由冻结 RGBSupport 提取。`rgb_matched` 把每个候选渲染为双侧 RGB，使用与实测相同的提取器、背景、有效域、传感器可用状态，再将同一候选 Mask 用于 comparison 和自参照。`legacy` 仅作历史对照，候选采用几何接触 Mask。CNN、零截距 Ridge 系数和归一化尺度完全冻结（权重沿用旧口径拟合结果）。GT 仅用于构造/评价候选，56 个候选全部合法，两组共 112 个单步输出。所有旧口径输出及同口径的八个零点与上轮归档相差小于 0.003 µm。
+
+| 初始 X 偏差 | 双向正确，旧 → 同口径 | 更新后平均剩余绝对误差（µm），旧 → 同口径 | 同口径平均增益 |
+|---|---:|---:|---:|
+| exact GT | — | 95.71 → 1.48 | — |
+| ±50 µm | 1/8 → 5/8 | 96.38 → 31.98 | 0.378 |
+| ±150 µm | 3/8 → 8/8 | 110.20 → 79.37 | 0.471 |
+| ±300 µm | 6/8 → 8/8 | 176.57 → 179.89 | 0.400 |
+
+双向正确要求同抓持两侧均向 GT 修正且超过 1 µm；逐侧独立核对两侧误差均缩小的抓持数，在同口径下分别为 5、8、8。±50 µm 未通过的是 60、61、65，65 的成对增益为 −0.117。统一口径改善 X 零点及换向可靠性，±300 µm 的平均剩余误差仍略有上升。结果限于冻结的单轴自参照读出一次更新。旧 Decoder 按原训练口径的重放与本次同口径诊断分开保存。
+
+复现：在 pose2insert 环境运行 `POSE_DIAGNOSTIC_DEVICE=cpu OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=2 python scripts/decoder_x_matched_response.py`。18D 缓存 `decoder-x-matched-response-v1/` 中 `candidates.csv` 保存有符号输出，`pairs.csv` 保存逐抓持方向、幅度和剩余误差。本轮无训练和物理采集。
