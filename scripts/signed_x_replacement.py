@@ -300,13 +300,15 @@ def crossed_quartet(ctx, f, ps, masks, epoch):
     return swapped, new_masks, "crossed"
 
 
-def run(arm, replay, cross_x=False):
+def run(arm, replay, cross_x=False, *, trace_folder=None, observe_step=None):
     from pose_while_inserting.first_frame_training import FixtureSDF, terms
 
     ctx = context(DEVICE)
     c, enc, dec = ctx[:3]
     _, d = raw_pool()
     folder = OUT.parent / "signed-x-paired-nuisance-v1" if cross_x else OUT / arm
+    if trace_folder is not None:
+        folder = trace_folder
     if replay:
         ck = torch.load(
             folder / f"step_{replay:04d}.pt", map_location=DEVICE, weights_only=True
@@ -415,6 +417,8 @@ def run(arm, replay, cross_x=False):
                 error_if_nonfinite=True,
             )
             opt.step()
+            if observe_step is not None:
+                observe_step(step, model, opt, grad)
             train.append(
                 dict(
                     step=step,
