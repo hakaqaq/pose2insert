@@ -3437,3 +3437,68 @@ cd ~/pose_while_inserting
 POSE_DIAGNOSTIC_DEVICE=cpu OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 python scripts/decoder_signed_response.py
 python scripts/decoder_signed_summary.py
 ```
+
+## 冻结 Decoder 的 X 线性读出（decoder-x-readout-probe-v1）
+
+基于 `a9e856e` 的冻结 B，只研究 T0 的一次更新。原始 difference 曾在按距离分层的判号任务中得到 72/72；本次探针必须从单个候选预测连续的有符号修正，输入中没有距离档、配对号或 GT 标签。保持真实双侧 RGB、实测夹持和原 CAD comparison。仅拟合六组带截距的线性 Ridge，原始第一轮输出和零更新为参照。
+
+### 数据和拟合
+
+原 train 48 抓持、validation 8 抓持分别构造 240/240、40/40 个合法拟合/选模候选（每帧 0、±50、±300 µm）。六组权重锁定后才计算 train、validation 的 ±150 µm（96/96、16/16 合法）以及原 test 八帧全部七个候选（56/56 合法）。扰动沿 TCP X 轴移动 CAD 原点，其余五轴固定为该帧 GT。另有三个 signed-grasp 基础组、六对独立于原 split 的真实正负条件，12/12 个中心候选合法。七个 Bridge seed 未进入本次实验。每次前向的 hook 与无 hook 位姿输出逐元素相同。使用项目 pose2insert 环境、Isaac Sim 5.1、Isaac Lab v2.3.2、CPU 离线 Warp 与 PyTorch，没有新物理采集。
+
+各组保留空间排列，按 train 加权均值中心化，再除以整组一个加权元素 RMS。各抓持等权，每抓持三档等权，同档两侧各半。求解归一化 X 标签上的加权平均平方误差加 λ‖w‖²，截距不惩罚；五个 λ 为 1e−6、1e−4、1e−2、1、100，按 validation 同权三档 MAE 最小选择，同分选较大者。输入维数不同，λ 和斜率只在本协议下比较。预测后没有再次标定。
+
+| 输入取点 | 维数 | 选中 λ | 拟合三档 train / validation MAE，µm |
+|---|---:|---:|---:|
+| 双侧 observed − rendered 差分 | 24,192 | 100 | 100.79 / 105.10 |
+| 完整双侧三通道 comparison | 72,576 | 100 | 84.19 / 103.72 |
+| comparison CNN 最后一块输出，加入位置和侧别前 | 50,688 | 1e−6 | <0.01 / 86.74 |
+| 最终 query，head 首层 LayerNorm 前 | 128 | 0.01 | 91.32 / 116.36 |
+| 同一 query，LayerNorm 后 | 128 | 0.01 | 90.55 / 114.83 |
+| 条件 MLP 的 10 维输入及 128 维输出，只含候选和开度 | 138 | 0.01 | 122.29 / 117.41 |
+
+### 留出抓持与未见幅度
+
+一次更新的预测 MAE 等于更新后的真实绝对 X 残差。表中按独立抓持汇总，误差单位为 µm。gain=1 表示两侧的预测差完整反映了目标差，双向正确还要求两侧各自越过 1 µm 死区且指向 GT。零更新统计中，相等的误差不计作缩小。
+
+| 输入或参照 | ±150 MAE，train / val / test | test exact GT 平均漂移 | test ±50 / ±300 MAE | test ±150 增益 | test ±150 双向正确 | test ±150 实际缩小 |
+|---|---:|---:|---:|---:|---:|---:|
+| difference | 119.3 / 118.7 / 128.9 | 47.5 | 61.4 / 249.4 | 0.181 | 3/8 | 11/16 |
+| comparison | 98.4 / 106.4 / 125.1 | 85.7 | 90.4 / 221.9 | 0.301 | 1/8 | 8/16 |
+| cnn_spatial | 27.3 / 96.8 / 216.5 | 222.2 | 210.3 / 190.5 | 0.852 | 2/8 | 5/16 |
+| query_pre_ln | 91.0 / 95.1 / 155.5 | 115.1 | 115.7 / 262.1 | 0.162 | 1/8 | 8/16 |
+| query_post_ln | 91.2 / 93.7 / 156.9 | 120.4 | 120.8 / 267.5 | 0.169 | 1/8 | 8/16 |
+| candidate_only | 141.4 / 141.2 / 141.1 | 26.3 | 50.7 / 282.2 | 0.059 | 2/8 | 10/16 |
+| 原冻结 B | 149.4 / 150.1 / 150.3 | 4.3 | 49.6 / 299.7 | −0.002 | 0/8 | 7/16 |
+| 零更新 | 150 / 150 / 150 | 0 | 50 / 300 | 0 | 0/8 | 0/16 |
+
+CNN 展平读出在 train 新幅度双向正确 48/48，validation 为 7/8，test 为 2/8。test 的成对增益仍达 0.852，但 ±150 的组内偏置绝对值平均 216.5 µm；exact GT 的最大漂移达 448.0 µm。候选移位可读，同一抓持的两侧也可以一起被推偏。query 汇总后的增益明显变小，绝对误差却没有沿网络逐层单调恶化。pre/post LN 的 test 双向数在三档均相同（1/8、1/8、2/8）。按相同规则看不到 LayerNorm 造成突发损失。原 B 的 exact GT 保持比六个 Ridge 探针好，增大响应伴随了实际的保持代价。
+
+### 固定候选，改变真实触觉
+
+沿用三组各自的实测中心 GT 作为诊断候选。同对使用平均开度作为 Decoder 条件，CAD 按各观测的实测关节位置渲染。Encoder 使用组中心 low 与各自实际 RGB。按两份真实 GT 算目标差，约为 300 或 600 µm。表中增益为六个配对各自预测差/真实目标差的平均。真实单帧目标的正负和各轴几何的精确数值可由归档追溯。
+
+| 输入或参照 | 正负预测排序正确 | 两侧均正确 | 平均增益 |
+|---|---:|---:|---:|
+| difference | 6/6 | 0/6 | 0.029 |
+| comparison | 6/6 | 0/6 | 0.057 |
+| cnn_spatial | 6/6 | 0/6 | 0.285 |
+| query_pre_ln | 6/6 | 5/6 | 0.515 |
+| query_post_ln | 6/6 | 4/6 | 0.497 |
+| candidate_only | 0/6（全平） | 0/6 | 0 |
+| 原冻结 B | 6/6 | 4/6 | 0.015 |
+| 零更新 | 0/6（全平） | 0/6 | 0 |
+
+错配敏感性对照进一步将每对的 Memory 固定为组中心 Memory，此时只让真实 comparison 改变。两个 query 探针仍为 5/6、4/6，整对预测差相对正常条件最多改变 0.0062、0.0071 µm。固定候选下观察到的 query 响应可由这批 comparison 变化解释；跨抓持时并不能据此假设 query 只使用触觉。候选单独在留出 test 有约 0.059 的增益，也证实只改变候选时可利用几何先验取得部分分数。
+
+### 归因、复现和归档
+
+优先检查 comparison 空间特征汇总到 query 时，**随候选位移变化的增益**与**不同抓持下的零点偏置**如何分别被保留。现有空间特征在留出抓持内有很强的差分响应，但不能给出可靠的绝对残差。下一步若检查汇总路径，应同时看配对增益和 exact GT 保持；只把头换成幅度更大的回归器，同样可能推坏精确初值。对于固定候选、更换真实观测的子任务，原 head 对 query 的现成方向信号确实读得偏弱。对于留出抓持的候选精化，post-LN 线性头仍未做到可靠纠偏；整个故障不能定位到原 head。CNN 与 query 的维数、信息来源不同，本实验衡量线性可读性，不证明某层不可逆地丢失信息。八个 test 抓持与三个固定基础组分别计数。结果只针对 T0 单次 X 更新，不评价实际 Top-8、多轴或闭环性能。
+
+```bash
+cd ~/pose_while_inserting
+conda activate pose2insert
+POSE_DIAGNOSTIC_DEVICE=cpu OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=2 python scripts/decoder_x_readout.py
+```
+
+独立目录为 18D 实验下的 `decoder-x-readout-probe-v1/`。其中 `candidates.csv` 与 `features/` 以文件名和行号一一对应，`feature_sites.csv` 记录维数和取点。各组 `*_ridge.npz` 保存训练均值、RMS、截距、全部 λ 的系数和选中行。`regularization.csv` 保存全部 30 次拟合和验证分数，`predictions.csv`、`episode_metrics.csv`、`episode_slopes.csv`、`split_metrics.csv`、`exact_gt.csv` 给出候选、抓持与误差档位明细。正常与固定 Memory 的配对数据分开，三张 test 图分别显示预测与目标、组内增益和 exact GT 漂移。

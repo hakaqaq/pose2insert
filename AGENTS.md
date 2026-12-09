@@ -207,3 +207,5 @@ Decoder 监督根因消融已在两个种子、G/H/I/J 各 480 步后结束，�
 正负真实抓持方向诊断已在 27/27 次稳定抓持后完成，物理入口 `--reset-frames signed-grasp`，仅采独立首帧。三个固定基础组、27 个条件及全部尝试记录位于 18D 目录的 `signed-grasp-observability-v1/`，分析使用 `scripts/signed_grasp_model.py`、`scripts/signed_grasp_results.py`。同组中心为实际方向参考；局部 Ry 须换算到 TCP，并与绕 CAD 抓持点产生的原点 X 位移同时报告。冻结 B 实选与事后 Oracle 均为严格达标 0/27。RGB 判号及 Memory 干预、候选排名和原始残差的解释边界见 README。
 
 00015 冻结 Decoder 有符号 X 纠偏场诊断已完成。复用 signed-grasp 的三组物理档案，在每帧实测开度渲染组中心、GT 两侧和真实 Top-1。入口为 `scripts/decoder_signed_response.py` 与 `scripts/decoder_signed_summary.py`，目录为 18D 实验的 `decoder-signed-response-v1/`。GT 构造的候选限离线诊断；实际 Top-8 及其选中结果单列。判向死区为 1 µm，同组配对须两侧均判对。对称邻域 difference 可判号，Decoder 两轮的幅度与换向仍不足。重放设备、分母、中间激活、舍入差异与解释边界见 README。历史推理入口仍默认 CUDA。
+
+冻结 Decoder 的 T0 单次 X 线性探针已完成。入口 `scripts/decoder_x_readout.py`，归档于 18D 目录的 `decoder-x-readout-probe-v1/`。原 train 48 抓持只用 0、±50、±300 µm 拟合，validation 八抓持同三档选 λ，±150 µm、test 八帧及 signed-grasp 固定中心候选均在锁定探针后评价。六组读出共用合法候选和预处理规则。空间特征有较高的组内位移增益及较大跨抓持偏置；query 汇总后的增益下降，head LayerNorm 前后接近。固定候选换观测时 query 仍能读出方向。后续解释需区分成对增益、绝对误差、exact GT 保持和真实触觉对照，详见 README。探针独立于部署、控制和训练路径。
