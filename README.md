@@ -3722,3 +3722,20 @@ exact GT 漂移在 8/8 抓持上减小；±150 µm 的剩余误差在 7/8 抓持
 - RGB 同口径下，±150 µm X 探针的累计 X 修正在 test 16/16、Bridge 14/14 个端点均为正且超过死区，所需方向各半。修正绝对值中位数分别为 37.6、47.9 µm。说明即使训练与推理一致，当前读出依然会对 X 两侧施加同向偏移。尚不能区分训练集本身未拟合双向关系与跨抓持泛化不足。
 
 复现：在项目根目录的 pose2insert 环境执行 `POSE_DIAGNOSTIC_DEVICE=cpu OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=2 python scripts/decoder_matched_training.py`。新实验目录为 18D 实验下的 `decoder-matched-supervision-v1/`，保存 legacy / rgb_matched 的 best、last 诊断 checkpoint、逐步训练/验证 CSV、逐帧 ranking、states、direction_pairs 和完整两轮路径。归档与冻结评估共用入口；从头复现实验应使用独立的空输出目录。新权重未接入 Actor、在线跟踪或物理控制。无新增物理采集及 PPO。
+
+### 冻结监督后 Decoder，核对训练抓持上的 X 双向响应
+
+使用 `decoder-matched-supervision-v1` 已由 validation 选出的两个第 480 步 best，冻结原 Encoder 及两个 Decoder。在原 train 48、validation 8 个独立抓持的真实首帧上，分别构造 TCP 系 CAD 原点 X 为 GT−150 µm、exact GT、GT+150 µm 的候选。其余自由度取该帧 GT。两轮推理各用原生开度、触觉 Memory 和对应分支的渲染比较。每个分支 168 个起点全部合法到终点。GT 构造的局部候选用于诊断；没有重新评估 Top-8，也没有新增物理采集或参数更新。
+
+两轮累计结果如下。双向正确要求两侧分别指向 GT 且超过 1 µm。成对增益 = (左侧修正 − 右侧修正)/300 µm，理想值为 1。成对偏置取两侧修正的均值，exact GT 漂移取第三个独立前向结果。后三列均按抓持取中位数。
+
+| 口径 | 抓持 | 双向正确 | 两侧误差均缩小 | 增益 | 成对偏置 µm | exact GT 绝对 X 漂移 µm |
+|---|---|---:|---:|---:|---:|---:|
+| 原几何 | train | 0/48 | 0/48 | −0.0076 | +65.3 | 86.4 |
+| 原几何 | validation | 0/8 | 0/8 | −0.0134 | +72.4 | 80.8 |
+| RGB 同口径 | train | 0/48 | 0/48 | +0.0174 | +42.8 | 39.5 |
+| RGB 同口径 | validation | 0/8 | 0/8 | −0.0345 | +40.6 | 41.9 |
+
+同口径训练集 96 个非零端点中，两轮后 93 个输出大于 +1 µm，2 个小于 −1 µm，1 个落在死区；验证集 16/16 均输出正向。两组只看第一轮也均为 train 0/48、validation 0/8 双向正确。此前同口径 test 0/8、Bridge 0/7 的现象在训练观测上已可复现。训练集在此指已见抓持，独立构造的对称候选未必在训练批次原样出现。这项结果将问题收窄到已学到的局部 X 响应；监督样本覆盖、末态损失与网络读出各自的作用仍待区分。
+
+复现命令（项目根目录，pose2insert 环境）：`POSE_DIAGNOSTIC_DEVICE=cpu OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=2 python scripts/decoder_matched_x_fit.py`。两组冻结权重所在目录下的 `frozen-x-fit/{states,pairs,summary}.csv` 分别保存各阶段实际位置、成对输出和汇总。
