@@ -220,7 +220,60 @@ def refine(net, view, starts, obs=None):
     return np.stack(path), logp
 
 
-def train(net, data, renderer):
+def validation_x(net, views, data, indices, renderer, step):
+    """Frozen probes on the same eight validation grasps; no model selection on these metrics."""
+    rows = []
+    for n, i in enumerate(indices):
+        gt = data["label_pose"][i].astype(float)
+        donor = indices[(n + 1) % len(indices)]
+        starts = np.stack(
+            [
+                perturb(gt, [-0.15, 0, 0], [0, 0, 0]),
+                gt,
+                perturb(gt, [0.15, 0, 0], [0, 0, 0]),
+            ]
+        )
+        ps = data["initial_pose"][i, data["library_index"][i] >= 0]
+        path, _ = refine(net, views[i], np.concatenate((starts, ps)))
+        swapped, _ = refine(net, views[i], ps, views[donor].tactile)
+        legal = np.ones(3, bool)
+        for stage in path:
+            for j in np.flatnonzero(legal):
+                legal[j] = renderer.render_contact(
+                    stage[j],
+                    data["joint_position_m"][i],
+                    data["reference_m"][i],
+                    data["valid"][i],
+                )["candidate_valid"]
+        left, exact, right = (path[-1, :3, 0] - starts[:, 0]) * 1e6
+        rows.append(
+            dict(
+                step=step,
+                episode=int(data["episode"][i]),
+                left_um=left,
+                right_um=right,
+                exact_um=exact,
+                left_ok=int(legal[0]),
+                right_ok=int(legal[2]),
+                exact_ok=int(legal[1]),
+                both=int(legal[0] and legal[2] and left > 1 and right < -1),
+                both_shrink=int(
+                    legal[0]
+                    and legal[2]
+                    and abs(left - 150) < 150
+                    and abs(right + 150) < 150
+                ),
+                gain=(left - right) / 300,
+                bias_um=(left + right) / 2,
+                donor=int(data["episode"][donor]),
+                rgb_change_um=1e6
+                * np.linalg.norm(path[-1, 3:, :3] - swapped[-1, :, :3], axis=1).mean(),
+            )
+        )
+    return rows
+
+
+def train(net, data, renderer, out=OUT, repeats=1):
     from pose_while_inserting.inhand_library import pose_errors
     from pose_while_inserting.grasp_00015 import GRIP_Z
 
@@ -237,7 +290,9 @@ def train(net, data, renderer):
     rng = torch.Generator().manual_seed(SEED)
     best = float("inf")
     log = []
-    for step, row in enumerate(schedule, 1):
+    probes = []
+    assert len(schedule) == 480 and repeats in (1, 4)
+    for step, row in enumerate(schedule * repeats, 1):
         i = lookup[int(row["episode"])]
         n = int(row["used"])
         gt = pack(data["label_pose"][i : i + 1])
@@ -265,8 +320,53 @@ def train(net, data, renderer):
                 best = metric
                 torch.save(
                     dict(model=net.state_dict(), step=step, D_mm=best, seed=SEED),
-                    OUT / "best.pt",
+                    out / "best.pt",
                 )
+            if repeats == 4 and step in (480, 960, 1920):
+                if step == 480:
+                    old = torch.load(
+                        OUT / "best.pt", weights_only=True, map_location="cpu"
+                    )
+                    assert old["step"] == step
+                    diffs = [
+                        float((v - old["model"][k]).abs().max())
+                        for k, v in net.state_dict().items()
+                    ]
+                    with (OUT / "training.csv").open() as f:
+                        historical = list(csv.DictReader(f))
+                    losses = [r["loss"] for r in log] + [loss.item()]
+                    loss_delta = np.max(
+                        np.abs(
+                            np.array(losses) - [float(r["loss"]) for r in historical]
+                        )
+                    )
+                    write(
+                        out / "replay.csv",
+                        [
+                            dict(
+                                max_parameter_delta=max(diffs),
+                                max_loss_delta=loss_delta,
+                                validation_delta=metric - old["D_mm"],
+                            )
+                        ],
+                    )
+                    np.testing.assert_allclose(
+                        [max(diffs), loss_delta, metric - old["D_mm"]], 0, atol=1e-6
+                    )
+                torch.save(
+                    dict(
+                        model=net.state_dict(),
+                        optimizer=opt.state_dict(),
+                        noise_rng=rng.get_state(),
+                        torch_rng=torch.get_rng_state(),
+                        seed=SEED,
+                        step=step,
+                        D_mm=metric,
+                    ),
+                    out / f"step_{step:04d}.pt",
+                )
+                probes.extend(validation_x(net, views, data, va, renderer, step))
+                write(out / "validation_x.csv", probes)
             net.train()
         log.append(
             dict(
@@ -278,11 +378,11 @@ def train(net, data, renderer):
                 validation_D_mm=metric,
             )
         )
-    assert len(log) == 480 and sum(r["n"] for r in log) == 1870
-    write(OUT / "training.csv", log)
+    assert len(log) == repeats * 480 and sum(r["n"] for r in log) == repeats * 1870
+    write(out / "training.csv", log)
 
 
-def evaluate(net, renderer, extractor, bg, library):
+def evaluate(net, renderer, extractor, bg, library, out=OUT):
     results, pairs = [], []
     from decoder_matched_two_pass import load_rows
 
@@ -363,15 +463,15 @@ def evaluate(net, renderer, extractor, bg, library):
             )
         )
         np.savez_compressed(
-            OUT / f"{split}_{ep}.npz",
+            out / f"{split}_{ep}.npz",
             ids=ids,
             path=path,
             logp=logp,
             legal=legal,
             rgb_cost=costs,
         )
-    write(OUT / "ranking.csv", results)
-    write(OUT / "x_pairs.csv", pairs)
+    write(out / "ranking.csv", results)
+    write(out / "x_pairs.csv", pairs)
 
 
 def diagnostics(net, renderer, ext, bg, lib, data):
@@ -498,7 +598,7 @@ def diagnostics(net, renderer, ext, bg, lib, data):
     write(OUT / "score_check.csv", checks)
 
 
-def summarize_results():
+def summarize_results(out=OUT):
     from scipy.spatial.transform import Rotation
 
     base = ROOT / "decoder-matched-supervision-v1"
@@ -509,11 +609,12 @@ def summarize_results():
     def transform(p):
         return Rotation.from_quat(p[[4, 5, 6, 3]]).apply(points) + 1000 * p[:3]
 
-    for filename, folder in (
-        ("ranking", base),
-        ("ranking", OUT),
-        ("full_library", OUT),
-    ):
+    files = [("ranking", base), ("ranking", OUT)]
+    if out == OUT:
+        files.append(("full_library", OUT))
+    else:
+        files.append(("ranking", out))
+    for filename, folder in files:
         with (folder / f"{filename}.csv").open() as f:
             records = list(csv.DictReader(f))
         for r in records:
@@ -531,7 +632,9 @@ def summarize_results():
                 file, key = OUT / f"full_{name}.npz", "top"
             else:
                 method = "energy_top8_" + r["ranking"]
-                file, key = OUT / f"{name}.npz", "ids"
+                file, key = folder / f"{name}.npz", "ids"
+                if out != OUT:
+                    method += "_480" if folder == OUT else "_1920"
             with np.load(file) as f:
                 idx = np.flatnonzero(f[key] == int(r["winner"]))
                 add = np.nan
@@ -556,14 +659,15 @@ def summarize_results():
                     strict_any=int(r["any_strict"]),
                 )
             )
-    write(OUT / "comparison.csv", rows)
+    write(out / "comparison.csv", rows)
 
 
-def run(extra_only=False):
+def run(extra_only=False, budget=False):
+    out = ROOT / "unitac2pose-budget1920-v1" if budget else OUT
     torch.manual_seed(SEED)
     torch.set_num_threads(4)
     if not extra_only:
-        OUT.mkdir(exist_ok=False)
+        out.mkdir(exist_ok=False)
     _, _, _, renderer, ext, bg, lib = context("cpu")
     _, data = raw_pool()
     frame = CADView(renderer, data, 0)
@@ -585,7 +689,14 @@ def run(extra_only=False):
         flush=True,
     )
     if not extra_only:
-        train(net, data, renderer)
+        train(net, data, renderer, out, repeats=4 if budget else 1)
+    if budget:
+        final = torch.load(out / "step_1920.pt", weights_only=True, map_location="cpu")
+        net.load_state_dict(final["model"])
+        net.eval().requires_grad_(False)
+        evaluate(net, renderer, ext, bg, lib, out)
+        summarize_results(out)
+        return
     ck = torch.load(OUT / "best.pt", weights_only=True, map_location="cpu")
     net.load_state_dict(ck["model"])
     net.eval().requires_grad_(False)
@@ -608,6 +719,9 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--diagnostics-only", action="store_true")
-    run(parser.parse_args().diagnostics_only)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--diagnostics-only", action="store_true")
+    group.add_argument("--budget-1920", action="store_true")
+    args = parser.parse_args()
+    run(args.diagnostics_only, args.budget_1920)
     app.close()

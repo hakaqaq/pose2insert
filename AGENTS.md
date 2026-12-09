@@ -235,3 +235,5 @@ exact GT 空间误报定位已完成。入口 `scripts/decoder_x_spatial_origin.
 480 个实际监督批次的冻结 X 梯度核对已完成，复现入口 `scripts/decoder_x_schedule.py`，缓存 `decoder-matched-supervision-v1/frozen-x-schedule/`。48 抓持均见过两种 X 方向，同口径 best 末次 raw X 的损失下降方向有 1,793/1,870 次朝 GT，但实际训练用多轴镜像对的累计 X 双向正确仅 24/192。初始与 best 的冻结梯度场和历史各步的 Adam 更新应分开解释。
 
 UniTac2Pose 核心架构的本地离线对照已完成，入口 `scripts/unitac_pose.py`，产物在 18D 缓存 `unitac2pose-local-v1/`。双 RGB 分支、标量能量 score matching 与概率流精化在原 48/8/8 split 上训练/选模/测试，另评估七个 Bridge 首帧。共同 Top-8 与全库路径分开报告。严格达标均为 test 0/8、Bridge 0/7；本地实现和官方模型、装配成功率须分别解释。README 记录了配对误差、梯度边界和复现命令。
+
+UniTac2Pose 本地实现的单变量预算实验已在 1,920 步停止。入口 `scripts/unitac_pose.py --budget-1920`，独立缓存 `unitac2pose-budget1920-v1/`。480 步逐项复现；同七个合法验证抓持的 X 双向正确为 4→0→3，最终 test 和 Bridge 的共同 Top-8 严格达标为 0/8、0/7。验证 D_mm 的下降、exact GT 漂移、RGB 置换与两种排序的结果应分别解读。复现命令和档案见 README。
