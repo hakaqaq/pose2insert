@@ -3546,3 +3546,31 @@ POSE_DIAGNOSTIC_DEVICE=cpu OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=2 python scrip
 ```
 
 数据位于 18D 实验的 `decoder-x-crossed-response-v1/`。`frames.csv`、`states.csv`、`sources.csv` 保存来源与输入条件，`states.csv` 中方法列均为预测 µm，六轴 `target_*_raw` 为原 Decoder 单位（分别对应 1 mm、1°）。三个按组命名的 NPZ 保留共享候选 [x,y,z,w,qx,qy,qz]、标签、合法性、预测/误差矩阵、实际特征和渲染 mask；矩阵按观测行、候选列排列。每组三行热图分别显示目标、预测、预测减目标，三组共用同一对称 µm 色标。`geometry.csv` 为固定列跨行的几何差，`lines.csv` 保留各行列原始三点、斜率与截距，`center_pairs.csv`、`swaps.csv`、`diagonal.csv`、`summary.csv` 分开报告各分母。
+
+### 冻结 Decoder 的历史 Memory 对 X 纠偏的影响
+
+`decoder-x-history-memory-v1` 在同一动作前状态上比较原 Encoder 的两种输入窗口。单帧组只保留当前帧；历史组使用回合内至多 30 帧的真实双侧 RGB 和机器人状态。两组共享当前帧的 Encoder tokens、真实开度、候选、CAD 渲染和 comparison。权重来自 18D 的 `round_10.pt`。每帧以手内 GT 及 TCP 系 CAD 原点 X 偏移 ±150 µm 为三个诊断初值，各自只执行一次冻结 B 的原 Decoder 更新。候选按帧独立构造，输出不递推。
+
+数据来自 `perception-ablation/gt` 已归档的八个 Bridge reset。36081 交接失败，七条 GT 控制轨迹共有 186 个动作前观测，排除末动作之后的 terminal observation。558 个候选全部合法，两个分支共 1,116 次候选输出。七个首帧的 Memory 和输出均逐项一致。其余 179 帧用于历史效果比较，其中 58 帧具有完整 30 帧窗口。新增物理数据、reset 和参数更新均为零。
+
+| Seed | 有历史的帧数 | 单帧 / 历史的双向正确帧 | 单帧 / 历史的更新后绝对 X 误差均值（µm） |
+|---|---:|---:|---:|
+| 36082 | 10 | 0 / 0 | 149.7484 / 149.7484 |
+| 36083 | 9 | 0 / 0 | 151.0013 / 151.0015 |
+| 36084 | 45 | 0 / 0 | 151.1950 / 151.1950 |
+| 36085 | 49 | 0 / 0 | 151.0768 / 151.0771 |
+| 36086 | 8 | 0 / 0 | 149.5610 / 149.5608 |
+| 36087 | 48 | 0 / 0 | 150.4517 / 150.4521 |
+| 36090 | 10 | 0 / 0 | 150.7456 / 150.7458 |
+
+双向正确要求两侧各自朝 GT 且输出超过 1 µm。两组均为 0/179；逐侧计算，均有 170/358 次更新使误差缩小。七条轨迹等权时，单帧 / 历史的平均剩余误差为 150.5400 / 150.5401 µm，成对增益为 −0.003600 / −0.003601（理想值 1），exact GT 初值的平均绝对漂移为 3.3449 / 3.3463 µm。加入历史后，Memory 的相对 L2 变化按轨迹等权为 0.0948%；在 179×3 个配对候选上，X 输出变化绝对值的中位数为 0.00186 µm，最大值为 0.00334 µm。
+
+这些轨迹的手内相对运动很小。历史确实进入了模型，但在这组输入上没有改善原输出头的单步 X 双向纠偏。结果不能区分过去帧提供的额外线索本来很少，还是 Decoder 对这些线索响应很弱，也不能推断发生明显滑移时历史的作用。对 X 后续优先检查原生观测与候选匹配时的 comparison 和读出零点。
+
+在项目根目录、`pose2insert` 环境中运行：
+
+```bash
+POSE_DIAGNOSTIC_DEVICE=cpu OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=2 python scripts/decoder_x_history.py
+```
+
+结果写入 `~/.cache/pose_while_inserting/joint-ppo/oracle-bridge-task-relative18-v1/decoder-x-history-memory-v1/`。`coverage.csv` 保留 reset 分母；`candidates.csv` 保存实际目标、合法性和两组有符号输出；`frames.csv`、`per_seed.csv`、`seed_equal.csv` 分别给出逐帧、逐轨迹和等权汇总。

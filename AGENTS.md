@@ -211,3 +211,5 @@ Decoder 监督根因消融已在两个种子、G/H/I/J 各 480 步后结束，�
 冻结 Decoder 的 T0 单次 X 线性探针已完成。入口 `scripts/decoder_x_readout.py`，归档于 18D 目录的 `decoder-x-readout-probe-v1/`。原 train 48 抓持只用 0、±50、±300 µm 拟合，validation 八抓持同三档选 λ，±150 µm、test 八帧及 signed-grasp 固定中心候选均在锁定探针后评价。六组读出共用合法候选和预处理规则。空间特征有较高的组内位移增益及较大跨抓持偏置；query 汇总后的增益下降，head LayerNorm 前后接近。固定候选换观测时 query 仍能读出方向。后续解释需区分成对增益、绝对误差、exact GT 保持和真实触觉对照，详见 README。探针独立于部署、控制和训练路径。
 
 冻结 Decoder 的 X 交叉响应诊断已完成。入口为 `scripts/decoder_x_crossed.py`，输出位于 18D 实验的 `decoder-x-crossed-response-v1/`。三个基础组九张既有观测构成 27 个共享完整 GT 候选主单元与 9 个原生对角，全部合法；新物理数据、网络更新与探针更新均为零。复用已保存的 CNN、post-LN query 与 candidate_only Ridge。解释时分开报告中心行、中心列、交换配对和实际对角漂移。统一条件不足以解释 CNN 的正偏置，query 的候选响应跨组不稳定；原生匹配点零点诊断的建议和复现命令见 README。
+
+冻结 B 的真实历史与仅当前帧 Memory 对照已完成。入口为 `scripts/decoder_x_history.py`，结果在 18D 实验的 `decoder-x-history-memory-v1/`。七条归档 GT 控制轨迹、186 个动作前观测、558 个合法候选；物理采集和参数更新均为零。七个首帧用于一致性检查，其余 179 帧比较历史效果。两种窗口均为 0/179 帧实现 ±150 µm 候选的双向 X 纠偏。解释仅限这些稳定抓持条件下原 Decoder 的单次更新。分母、增益、输出变化和复现命令见 README。
