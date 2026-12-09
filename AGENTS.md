@@ -237,3 +237,5 @@ exact GT 空间误报定位已完成。入口 `scripts/decoder_x_spatial_origin.
 UniTac2Pose 核心架构的本地离线对照已完成，入口 `scripts/unitac_pose.py`，产物在 18D 缓存 `unitac2pose-local-v1/`。双 RGB 分支、标量能量 score matching 与概率流精化在原 48/8/8 split 上训练/选模/测试，另评估七个 Bridge 首帧。共同 Top-8 与全库路径分开报告。严格达标均为 test 0/8、Bridge 0/7；本地实现和官方模型、装配成功率须分别解释。README 记录了配对误差、梯度边界和复现命令。
 
 UniTac2Pose 本地实现的单变量预算实验已在 1,920 步停止。入口 `scripts/unitac_pose.py --budget-1920`，独立缓存 `unitac2pose-budget1920-v1/`。480 步逐项复现；同七个合法验证抓持的 X 双向正确为 4→0→3，最终 test 和 Bridge 的共同 Top-8 严格达标为 0/8、0/7。验证 D_mm 的下降、exact GT 漂移、RGB 置换与两种排序的结果应分别解读。复现命令和档案见 README。
+
+冻结位姿精化路线诊断已完成。入口 `scripts/pose_refinement_routes.py`，18D 缓存 `pose-refinement-routes-v1/`。在七个 Bridge 合法首帧，仅沿 X 直接匹配原始 RGB 的 ±150 µm 双向正确 7/7；从实际 Top-8 做六轴顺序搜索，原 Mask 排序的中位 ADD 从 0.326 降至 0.165 mm，但七帧均无严格合格终点。test 有一帧的合格终点可由像素成本选中。局部 X、实际粗候选、半像素鲁棒性和仿真光学适用范围分别见 README。未执行网络更新或物理控制。
