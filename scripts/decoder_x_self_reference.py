@@ -37,7 +37,7 @@ def feature_rows(rows, cnn, hw):
     return np.stack([arrays[r["cache"]][int(r["index"])] for r in rows]).astype(float)
 
 
-def summarize(pred):
+def summarize(pred, out=OUT):
     episodes, fixed = [], []
     for (split, ep, amp, model), g in group_rows(pred):
         p = np.array([v["pred_um"] for v in g])
@@ -59,8 +59,8 @@ def summarize(pred):
             mean_output_um=p.mean(),
         )
         (fixed if split == "fixed" else episodes).append(row)
-    write(OUT / "episodes.csv", episodes)
-    write(OUT / "fixed_pairs.csv", fixed)
+    write(out / "episodes.csv", episodes)
+    write(out / "fixed_pairs.csv", fixed)
 
 
 def group_rows(pred):

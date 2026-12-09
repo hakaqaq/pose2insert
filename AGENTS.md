@@ -219,3 +219,5 @@ X 比较图零点定位已完成。入口为 `scripts/decoder_x_mask_origin.py`�
 独立抓持上的比较图与候选 X 坐标交叉干预已完成，入口 `scripts/decoder_x_path_response.py`，18D 缓存目录 `decoder-x-path-response-v1/`。8 个原 test 抓持 × 5 种输入，使用冻结读出，不新增采集和训练。逐抓持区分比较图、坐标和原生总增益；基于同抓持 exact GT 的偏置扣除仅用于离线归因。原生 CNN 的相对增益强而绝对零点差，query 的比较图响应跨抓持符号不稳。完整结果、固定候选对照及命令见 README。
 
 候选自参照 X 线性读出已完成，入口 `scripts/decoder_x_self_reference.py`，18D 缓存 `decoder-x-self-reference-v1/`。以同候选的几何 Mask 自比较作为空间特征参照，沿用原 train/validation/test 与 ±150 µm 留幅度协议。选模后的 test 双向正确为 3/8、exact GT 漂移 99.01 µm；固定 λ=100 时原空间读出的漂移更低，归因须使用 README 的同正则对照。仅拟合离线线性探针，未接入控制或默认推理。
+
+已完成候选自参照读出的严格零点约束，入口 `scripts/decoder_x_zero_origin.py`，缓存 `decoder-x-zero-origin-v1/`。固定 λ=100，仅拟合新的线性探针并复核原读出；同特征输出严格为零，但原 test 八抓持的真实 GT 平均漂移仍为 95.71 µm，±50 µm 双向正确 1/8。固定候选的三个正负观测配对单独统计。复现与解释边界见 README。
