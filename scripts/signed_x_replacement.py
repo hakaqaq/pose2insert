@@ -156,7 +156,7 @@ def setup_train(ctx, d):
 
 
 @torch.no_grad()
-def evaluate(model, ctx, d, stage, folder, final):
+def evaluate(model, ctx, d, stage, folder, final, *, record_x=False):
     from pose_while_inserting.first_frame_training import render_masks
 
     r, ext, bg = ctx[3:6]
@@ -230,6 +230,12 @@ def evaluate(model, ctx, d, stage, folder, final):
                 D_mm=np.hypot(e["mm"], 39.5 * np.deg2rad(e["deg"])),
                 strict=int(ok and e["within"]),
             )
+            if record_x:
+                row.update(
+                    target_um=1e6 * (gt[0] - path[0][i, 0].item()),
+                    first_um=1e6 * (path[1][i, 0].item() - path[0][i, 0].item()),
+                    total_um=1e6 * (p[0] - path[0][i, 0].item()),
+                )
             if i < 8:
                 rows.append(
                     dict(

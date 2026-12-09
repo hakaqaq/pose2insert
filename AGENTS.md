@@ -249,3 +249,5 @@ Encoder 有限训练预算验收入口为 `scripts/memory_qualification.py`，�
 固定同一原 Decoder 的 Encoder 更新/冻结配对实验已在 480 步停止。入口 `scripts/encoder_fixed_decoder_pair.py`，结果在 `encoder-fixed-decoder-pair-v1/`。两组共享 1,870 次有效曝光；更新使真实正负配对从 0/3 到 2/3，但末次增益仅 0.096，错配 Memory 后最大 X 变化 0.0073 µm。八帧 validation 实选 D 从冻结的 1.395 经第 360 步的 1.274 到第 480 步的 1.490 mm，严格达标均为零。按预定的同时、持续改善标准未通过。未启动插入 PPO。
 
 首帧 X 通路与逐步监督的四组等预算消融已完成，入口 scripts/signed_x_replacement.py，缓存 joint-signed-x-replacement-v1/。仅空间 Memory 差直接读出加逐步 X 监督在 192 步取得固定候选三组真实正负抓持 3/3 换向，错配 Memory 后为 0/3，中位正确增益仅 0.0465。实选 D 在 validation 改善、test 恶化，八终点无严格合格位姿。保留独立的替换与权重重放入口，默认估计器沿用原冻结 B。训练清单、选中候选变化及适用范围见 README。
+
+首帧 X 读出的幅度和混合自由度诊断已完成。入口 scripts/signed_x_gain.py，缓存 signed-x-amplitude-v1/。只用 48 个 train 抓持的原曝光标定系数 8.4592。test 局部 ±150 µm 剩余 X 误差由 129.8 降到 49.0 µm，但三个固定候选真实配对的两轮双向正确由 3/3 降为 0/3。保持相同 X 偏差、消除其他候选位姿误差后，test 原头首步方向正确由 34/64 升为 63/64。训练、标定、同帧离线反事实与实际排序须分别解释。未替换默认推理。
