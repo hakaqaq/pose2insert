@@ -239,3 +239,5 @@ UniTac2Pose 核心架构的本地离线对照已完成，入口 `scripts/unitac_
 UniTac2Pose 本地实现的单变量预算实验已在 1,920 步停止。入口 `scripts/unitac_pose.py --budget-1920`，独立缓存 `unitac2pose-budget1920-v1/`。480 步逐项复现；同七个合法验证抓持的 X 双向正确为 4→0→3，最终 test 和 Bridge 的共同 Top-8 严格达标为 0/8、0/7。验证 D_mm 的下降、exact GT 漂移、RGB 置换与两种排序的结果应分别解读。复现命令和档案见 README。
 
 冻结位姿精化路线诊断已完成。入口 `scripts/pose_refinement_routes.py`，18D 缓存 `pose-refinement-routes-v1/`。在七个 Bridge 合法首帧，仅沿 X 直接匹配原始 RGB 的 ±150 µm 双向正确 7/7；从实际 Top-8 做六轴顺序搜索，原 Mask 排序的中位 ADD 从 0.326 降至 0.165 mm，但七帧均无严格合格终点。test 有一帧的合格终点可由像素成本选中。局部 X、实际粗候选、半像素鲁棒性和仿真光学适用范围分别见 README。未执行网络更新或物理控制。
+
+联合估计器首帧 Memory 配对干预入口为 `scripts/joint_pose_memory_readout.py`，缓存 `joint-pose-memory-readout-v1/`。冻结原 Encoder、六维 Decoder，实测表征与错配表征分别进入两轮精化；另在相同合法终点上比较 Mask 与完整 Memory 距离排序。15 帧原实选 ID 全部复现，Memory 距离排序未取得一致的严格精度增益。该实验仅覆盖首帧，未进入物理控制。

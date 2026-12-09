@@ -3826,3 +3826,21 @@ X ±150 µm 两侧的 GT 辅助诊断与检索独立。新模型在 test 有 2/8
 用 GT 仅作评分诊断，15 帧上真值的像素成本均低于六轴搜索所找到的最低成本。test 的成本中位数为 0.00061 对 0.18977，Bridge 为 0.00030 对 0.06944（8-bit RGB 强度单位）。每帧至少有一个原候选的三个平移分量在每轴总步幅 0.819 mm 范围内，这只检查连续平移边界。现有结果支持检查平移与旋转联合搜索能否进入正确的低成本区域，对该局部搜索是否遇到特定局部极小点、步长离散或旋转范围限制尚无区分。位姿与观测共享仿真光学代理；这些数字只评价首帧估计，没有测量实物精度或闭环插入成功率。
 
 复现（项目根目录，激活 `pose2insert`，首次运行到独立空目标）：`POSE_DIAGNOSTIC_DEVICE=cpu OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=2 python scripts/pose_refinement_routes.py`。18D 实验目录下的 `pose-refinement-routes-v1/{local,candidates,selection,observation_pairs}.csv` 分别保存 180 条 GT 邻域结果、480 条库候选结果、120 条排序结果和 48 条正负观测结果。同一抓持的多个候选与处理方法为配对结果。
+
+### 联合估计器中 Encoder 表征对首帧位姿的贡献
+
+`joint-pose-memory-readout-v1` 复用冻结 B、test 八个首帧和 Bridge 七个合法首帧。原 Encoder 用当前双侧触觉 RGB 和 21 维机器人状态产生完整 Memory，原六维 Decoder 在相同几何 Top-8 上执行两次更新。15 帧的原始 Mask 排序实选 ID 均复现归档。每个首帧只有一帧有效历史。
+
+首先单独替换 Decoder 收到的 Memory：在同一数据集内固定选择下一抓持的双侧 RGB（末项循环到首项），重新编码时仍用本帧机器人状态。第一次更新的候选、比较图和开度完全相同；第二次按各自的第一轮结果重新渲染。每帧先在八候选上平均，再取抓持中位数，错配前后最终三维平移变化在 test / Bridge 为 0.000434 / 0.000152 µm，全部 120 个终点的最大变化为 0.00746 µm 以下。两组的旋转变化中位数均低于 0.000001°。生产数值精度下这类变化很小，不能用其符号判定因果增益。此处单独隔离 Memory 通路，comparison 仍含本帧触觉。
+
+再保留由本帧 Memory 和 Decoder 生成的全部终点，将各自的渲染 RGB 用同一 Encoder 和本帧机器人状态编码为候选 Memory。按全部对应 token 的均方差选终点，无新拟合。三种选择的中位平移 mm / 旋转 ° / 全 CAD ADD mm 如下。
+
+| 从同一组 Decoder 终点选择 | test（8） | Bridge（7） |
+|---|---|---|
+| 原 RGBSupport Mask 排序 | 1.160 / 1.721 / 0.564 | 0.408 / 1.048 / 0.307 |
+| 本帧实测 Memory 与候选 Memory 比较 | 1.150 / 1.657 / 0.496 | 0.507 / 0.830 / 0.317 |
+| 错配 Memory 与候选 Memory 比较 | 0.954 / 1.544 / 0.574 | 0.620 / 0.847 / 0.317 |
+
+相对原 Mask 排序，本帧 Memory 排序的 ADD 改善 / 持平 / 恶化为 test 3/3/2，Bridge 3/1/3；各组严格估计达标均为零。原 Decoder 中 Memory 通路对这次输入替换的响应微弱。直接用表征距离挑终点能够改变选择，尚未表现出跨两组数据的一致收益。这项首帧干预不能判定表征缺少位姿信息，也没有检验长历史动态滑移或闭环装配。
+
+复现（独立空输出目录）：`POSE_DIAGNOSTIC_DEVICE=cpu OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=2 python scripts/joint_pose_memory_readout.py`。同名 18D 缓存内 `responses.csv`、`scores.csv`、`choices.csv` 分别保留两轮配对位姿误差、各候选评分和逐帧实选结果。未更新模型或进行物理采集。
