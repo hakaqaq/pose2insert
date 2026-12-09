@@ -221,3 +221,5 @@ X 比较图零点定位已完成。入口为 `scripts/decoder_x_mask_origin.py`�
 候选自参照 X 线性读出已完成，入口 `scripts/decoder_x_self_reference.py`，18D 缓存 `decoder-x-self-reference-v1/`。以同候选的几何 Mask 自比较作为空间特征参照，沿用原 train/validation/test 与 ±150 µm 留幅度协议。选模后的 test 双向正确为 3/8、exact GT 漂移 99.01 µm；固定 λ=100 时原空间读出的漂移更低，归因须使用 README 的同正则对照。仅拟合离线线性探针，未接入控制或默认推理。
 
 已完成候选自参照读出的严格零点约束，入口 `scripts/decoder_x_zero_origin.py`，缓存 `decoder-x-zero-origin-v1/`。固定 λ=100，仅拟合新的线性探针并复核原读出；同特征输出严格为零，但原 test 八抓持的真实 GT 平均漂移仍为 95.71 µm，±50 µm 双向正确 1/8。固定候选的三个正负观测配对单独统计。复现与解释边界见 README。
+
+exact GT 空间误报定位已完成。入口 `scripts/decoder_x_spatial_origin.py`，18D 缓存 `decoder-x-spatial-origin-v1/`。固定八个 test 抓持、原 CNN 和零截距 X 探针；几何候选与 RGBSupport 观测的口径差可在同 GT 的纯渲染输入上复现，统一 RGBSupport 后平均绝对零点误报从 95.71 降到 1.48 µm。逐侧精确分解、象限修复、八个抓持和证据边界见 README。该结论不能替代非零位移纠偏评价。
