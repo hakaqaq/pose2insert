@@ -3574,3 +3574,19 @@ POSE_DIAGNOSTIC_DEVICE=cpu OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=2 python scrip
 ```
 
 结果写入 `~/.cache/pose_while_inserting/joint-ppo/oracle-bridge-task-relative18-v1/decoder-x-history-memory-v1/`。`coverage.csv` 保留 reset 分母；`candidates.csv` 保存实际目标、合法性和两组有符号输出；`frames.csv`、`per_seed.csv`、`seed_equal.csv` 分别给出逐帧、逐轨迹和等权汇总。
+
+### X 纠偏的比较图零点定位（decoder-x-mask-origin-v1）
+
+取 signed-grasp 三个基础组各自的 −0.15 mm、中心、+0.15 mm 三张既有观测。对每张观测构造完整手内 GT 及其 TCP 系 X±150 µm 候选，共 27 个合法位姿。每个候选在三种 comparison 下执行原 Decoder 的第一步，合计 81 个输入。每张图的真实 RGB Memory、机器人状态、实际开度、valid 和候选均在三分支间匹配。原生 GT 对角的原 B、CNN 和 query 探针逐帧重放与先前交叉矩阵相差小于 0.02 µm。九张图来自三个基础组，不代表 81 个独立抓持。
+
+| comparison 条件 | GT 评分严格优于两侧 | CNN / post-LN query / 原 B 的配对增益均值 | 原 B 双向正确 | 原 B 更新后平均绝对 X 误差 |
+|---|---:|---:|---:|---:|
+| 实测 RGB mask 与几何渲染（原生） | 9/9 | 0.536 / 0.069 / 0.002 | 0/9 | 149.71 µm |
+| 实测与渲染均用原 RGBSupport 提取 | 9/9 | 0.586 / −0.225 / −0.018 | 0/9 | 152.64 µm |
+| GT 几何渲染作观测，与候选几何渲染比较 | 9/9 | 0.583 / −0.230 / 0.004 | 1/9 | 149.35 µm |
+
+增益为两侧输出之差除以 300 µm，理想值 1，双向判定死区 1 µm。原生条件在 GT 的平均左右边界距离为 0.217 / 0.096 像素，RGB 同口径后降至 0.0016 / 0.0000 像素，合成几何自匹配时为零。三条件的 CNN 探针在 GT 仍分别输出平均绝对 121.74、119.45、114.79 µm；query 为 49.12、143.52、60.36 µm；原 B 为 1.94、2.08、1.67 µm。两种干预都改变了 Decoder 训练时的 comparison 分布，第三种使用 GT 生成合成观测。
+
+边界不一致可以测到，修正该不一致未恢复现有模型的 X 响应。在原生的九张图上，移动候选时 CNN 探针的增益全部为正；到最终 query，仅 5/9 为正，原 B 的总体增益接近零。这里定位到空间特征至最终残差的读出路径。CNN 探针自身的绝对零点也偏移，且各阶段探针的维度和读出权重不同，尚不能将责任唯一归于某个注意力层或最后的 head。评分比较仅覆盖 GT 和 ±150 µm 三点，不是连续梯度或线上可知的 GT。建议下次在原生输入下对冻结 CNN 空间特征的直接 X 读出与经 query 读出作同预算对照，同时检验跨抓持零点、移动候选和固定候选换观测的响应。
+
+复现：在项目根目录的 pose2insert 环境执行 `POSE_DIAGNOSTIC_DEVICE=cpu OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=2 python scripts/decoder_x_mask_origin.py`。逐侧边界、面积、评分及有符号预测在 18D 实验目录 `decoder-x-mask-origin-v1/cells.csv`，逐观测增益、漂移与剩余误差在 `pairs.csv`。新增物理采集和权重更新均为零。

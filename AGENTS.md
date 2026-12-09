@@ -213,3 +213,5 @@ Decoder 监督根因消融已在两个种子、G/H/I/J 各 480 步后结束，�
 冻结 Decoder 的 X 交叉响应诊断已完成。入口为 `scripts/decoder_x_crossed.py`，输出位于 18D 实验的 `decoder-x-crossed-response-v1/`。三个基础组九张既有观测构成 27 个共享完整 GT 候选主单元与 9 个原生对角，全部合法；新物理数据、网络更新与探针更新均为零。复用已保存的 CNN、post-LN query 与 candidate_only Ridge。解释时分开报告中心行、中心列、交换配对和实际对角漂移。统一条件不足以解释 CNN 的正偏置，query 的候选响应跨组不稳定；原生匹配点零点诊断的建议和复现命令见 README。
 
 冻结 B 的真实历史与仅当前帧 Memory 对照已完成。入口为 `scripts/decoder_x_history.py`，结果在 18D 实验的 `decoder-x-history-memory-v1/`。七条归档 GT 控制轨迹、186 个动作前观测、558 个合法候选；物理采集和参数更新均为零。七个首帧用于一致性检查，其余 179 帧比较历史效果。两种窗口均为 0/179 帧实现 ±150 µm 候选的双向 X 纠偏。解释仅限这些稳定抓持条件下原 Decoder 的单次更新。分母、增益、输出变化和复现命令见 README。
+
+X 比较图零点定位已完成。入口为 `scripts/decoder_x_mask_origin.py`，18D 实验目录下的 `decoder-x-mask-origin-v1/` 保存逐候选与逐配对结果。复用三个基础组的九张原生观测，比较原生、RGB 同口径、GT 几何自匹配三个离线条件。边界误差降至零仍未恢复足量双向 X 修正；空间到 query 和残差的读出值得优先检查。原训练和推理入口保持原语义。
