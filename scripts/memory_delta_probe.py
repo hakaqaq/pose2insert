@@ -10,7 +10,7 @@ from decoder_supervised import raw_pool
 
 
 @torch.no_grad()
-def run(ctx):
+def run(ctx, output=OUT):
     from pose_while_inserting.first_frame_training import render_masks
 
     _, d = raw_pool()
@@ -59,9 +59,9 @@ def run(ctx):
             best = (mae, -lam)
             w = (x.T @ dual) / scale
     np.savez_compressed(
-        OUT / "x_probe.npz", coef_um=w, lambda_selected=-best[1], train_norm=scale
+        output / "x_probe.npz", coef_um=w, lambda_selected=-best[1], train_norm=scale
     )
-    write(OUT / "probe_selection.csv", options)
+    write(output / "probe_selection.csv", options)
     cases = []
     for split in ("test", "bridge_predicted"):
         cases.append(
@@ -74,7 +74,7 @@ def run(ctx):
             rows.append(
                 dict(split=s, episode=ep, offset=u, target_um=-u, update_um=pred)
             )
-    write(OUT / "probe_x.csv", rows)
+    write(output / "probe_x.csv", rows)
     pairs = []
     for group, s, f, center, donor in fixed_pairs(ctx):
         p = center["label_pose"]
@@ -91,4 +91,4 @@ def run(ctx):
                     update_um=pred,
                 )
             )
-    write(OUT / "probe_signed.csv", pairs)
+    write(output / "probe_signed.csv", pairs)

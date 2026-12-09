@@ -243,3 +243,5 @@ UniTac2Pose 本地实现的单变量预算实验已在 1,920 步停止。入口 
 联合估计器首帧 Memory 配对干预入口为 `scripts/joint_pose_memory_readout.py`，缓存 `joint-pose-memory-readout-v1/`。冻结原 Encoder、六维 Decoder，实测表征与错配表征分别进入两轮精化；另在相同合法终点上比较 Mask 与完整 Memory 距离排序。15 帧原实选 ID 全部复现，Memory 距离排序未取得一致的严格精度增益。该实验仅覆盖首帧，未进入物理控制。
 
 原联合估计器中显式读取实测与候选的有符号空间 Memory 差异已完成。独立入口 `scripts/decoder_memory_delta.py train|eval|probe`，18D 缓存 `joint-pose-memory-delta-v1/`。独立线性探针在 test 留出幅度 7/8 双向正确，同中心候选换正负实际触觉为 3/3、错配为 0/3；新增六维读出在相同 480 批末态监督下仍为 test 0/8、Bridge 0/7 双向正确，Top-8 均无严格达标终点。Encoder 冻结，未执行 PPO 或物理控制。首帧单轴表征可读性与完整 Decoder 能力需分别解释。
+
+Encoder 有限训练预算验收入口为 `scripts/memory_qualification.py`，缓存 `memory-qualification-v1/`。原种子随机 Encoder、16 epoch / 192 步、扩大训练第 500 步和当前权重使用相同 X 读出协议，另有两个未训练初始化对照。当前相对原种子在 test 五帧改善，在 Bridge 仅一帧改善；固定候选换真实观测的增益为 0.406（原随机为 0.407）。仅从当前 M 线性读出绝对六维 pose，test/Bridge 严格达标均为零。局部信息可读性、训练增益和下游六维资格须分别解释。没有训练感知网络或策略。
