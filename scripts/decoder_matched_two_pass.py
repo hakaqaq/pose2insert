@@ -129,7 +129,7 @@ def directions(states):
 
 
 @torch.inference_mode()
-def run():
+def run(checkpoints=None, output=OUT):
     from pose_while_inserting.first_frame_training import comparison
     from pose_while_inserting.sequence_pose import memory_at
 
@@ -142,7 +142,14 @@ def run():
         for v in load_rows("selected.csv")
         if v["model"] == "B" and v["selection"] == "rgb"
     }
-    OUT.mkdir(exist_ok=True)
+    output.mkdir(exist_ok=True)
+    models = {}
+    if checkpoints is not None:
+        for profile, path in checkpoints.items():
+            ck = torch.load(path, map_location="cpu", weights_only=True)
+            assert ck["profile"] == profile
+            models[profile] = ck["decoder"]
+
     states = []
     ranking = []
     replay = []
@@ -165,6 +172,8 @@ def run():
             np.testing.assert_array_equal(ids, d["initial_ids"])
         initial, tags = starts(gt, lib, ids)
         for mode in ("legacy", "rgb_matched"):
+            if models:
+                dec.load_state_dict(models[mode])
             ps = initial.copy()
             alive = np.ones(len(ps), bool)
             paths = []
@@ -244,7 +253,7 @@ def run():
                     **e,
                 )
             )
-            if mode == "legacy":
+            if mode == "legacy" and not models:
                 ref = selected[split, ep]
                 replay.append(
                     dict(
@@ -256,19 +265,20 @@ def run():
                     )
                 )
             np.savez_compressed(
-                OUT / f"{split}_{ep}_{mode}.npz",
+                output / f"{split}_{ep}_{mode}.npz",
                 path=paths,
                 legal=flags,
                 library_ids=ids,
                 endpoint_rgb_cost=costs,
             )
         print(split, ep, flush=True)
-    assert len(replay) == 15 and all(r["same_id"] for r in replay)
-    assert all(abs(r["delta_mm"]) < .0001 and abs(r["delta_deg"]) < .0001 for r in replay)
-    write(OUT / "replay.csv", replay)
-    write(OUT / "ranking.csv", ranking)
-    write(OUT / "states.csv", states)
-    write(OUT / "direction_pairs.csv", directions(states))
+    if not models:
+        assert len(replay) == 15 and all(r["same_id"] for r in replay)
+        assert all(abs(r["delta_mm"]) < 0.0001 and abs(r["delta_deg"]) < 0.0001 for r in replay)
+        write(output / "replay.csv", replay)
+    write(output / "ranking.csv", ranking)
+    write(output / "states.csv", states)
+    write(output / "direction_pairs.csv", directions(states))
 
 
 if __name__ == "__main__":

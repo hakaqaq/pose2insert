@@ -227,3 +227,5 @@ exact GT 空间误报定位已完成。入口 `scripts/decoder_x_spatial_origin.
 同口径非零 X 验证入口为 `scripts/decoder_x_matched_response.py`，缓存 `decoder-x-matched-response-v1/`。同口径指实测 RGB 和候选渲染 RGB 同经冻结 RGBSupport，候选 Mask 同时用于 comparison 与自参照。几何候选仅在明确标注的旧口径分支比较。八个 test 抓持上 ±50/150/300 µm 双向正确为 5/8、8/8、8/8；精度、幅度与适用范围见 README。
 
 冻结原六维 Decoder 两轮的 comparison 口径对照入口为 `scripts/decoder_matched_two_pass.py`，输出位于 18D 实验的 `decoder-matched-two-pass-v1/`。原 test 八帧和 Bridge 七个合法首帧分别报告；固定原 Top-8、Memory、开度和 RGB 终点排序，两组在每轮都重渲染自己的当前候选。exact GT 与六轴扰动仅做诊断，不进入 Top-8。实际结果与旧基线重放误差见 README，默认推理和训练未改动。
+
+训练及推理 Mask 口径配对对照已完成，脚本 `scripts/decoder_matched_training.py`；结果在 18D 实验的 `decoder-matched-supervision-v1/`。legacy、rgb_matched 各按同一历史计划更新 Decoder 480 次，只用 validation D_mm 选权重。test/Bridge 未出现严格达标 Top-8 终点；同口径模型的 ±150 µm X 两端累计修正全部为正。详见 README 的配对前后结果、旋转方向、精度保持和复现命令。未更改历史工作权重、默认推理或控制路径。

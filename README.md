@@ -3696,3 +3696,29 @@ exact GT 漂移在 8/8 抓持上减小；±150 µm 的剩余误差在 7/8 抓持
 两轮累计的双向修正要求两端都朝 GT，平移输出超 1 µm、旋转输出超 0.001°；仅考察所扰动轴，有效增益理想值为 1。按 X/Y=±0.15 mm、Z=±0.20 mm、Rx/Ry/Rz=±0.25° 顺序，test 的旧/新正确抓持数为 [0,2,6,3,1,0] / [0,1,8,2,1,1]（各分母 8），Bridge 为 [0,0,6,1,1,0] / [1,0,7,0,2,1]（各分母 7）。同口径的平均 Z 增益为 test 0.689、Bridge 0.806；X 对应为 −0.009、0.010。统一输入口径后，冻结旧权重主要沿 Z 作出有效修正；原网络训练时使用几何 comparison，本轮未检验按新口径学习的上限。
 
 复现命令：在项目根目录的 pose2insert 环境运行 `POSE_DIAGNOSTIC_DEVICE=cpu OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=2 python scripts/decoder_matched_two_pass.py`。18D 缓存 `decoder-matched-two-pass-v1/` 中 `states.csv` 保存所有候选每轮位姿误差，`ranking.csv`、`direction_pairs.csv`、`replay.csv` 分别保存排序、成对响应和历史重放，NPZ 保存完整路径及合法性。默认模型和在线路径未改动。
+
+### Decoder 训练与推理使用同一 Mask 口径的配对对照
+
+`decoder-matched-supervision-v1` 从同一 18D `round_10.pt` 恢复冻结 Encoder 和相同的原 Decoder。两条分支均在同一 CPU 环境重新拟合 Decoder。沿用低学习率 G 方案的末态平移、旋转及 SDF 监督、权重、两轮推理、clip_grad 与 AdamW，学习率 2e−5；seed 1483，复用历史 E 的 480 个训练批次，每 48 次以原 8 个 validation 抓持的回合等权平均 D_mm 选 best。每个候选在两轮间实际重渲染，CAD 边界按原定义截断梯度。第一轮后非法样本沿用原损失掩码。两组只有候选 comparison 改变：legacy 用几何 Mask，rgb_matched 从候选渲染 RGB 用冻结 RGBSupport 提取；训练、验证与测试均匹配各自口径。两组都使用归档实测 RGBSupport，逐帧重提取 48 train + 8 validation 的观测 Mask，差异为零像素。
+
+权重均在打开 test 和 Bridge 前完成选择。最终以原 test 8 帧、Bridge 预测控制归档 7 个合法首帧（36081 为历史 reset 失败）配对评估。检索仍使用同组原几何 Top-8；终点都按 RGB 一致性评分选择。精化与排序不读取 GT。exact GT 和对称局部初值单独用于读出诊断，严格精度沿用 Fixture XY <0.15 mm、|Z| <0.20 mm、旋转 <0.25°。
+
+每组实际完成 480 次更新，两个训练日志逐项匹配全部 480 个 episode/候选批次，各有 1,870 次候选曝光及有效损失样本。两组 validation 都选第 480 步；最小 D_mm 分别为 legacy 1.30990、rgb_matched 1.35819。计入逐轮验证的训练耗时分别为 164 s、371 s。
+
+| 两轮后 RGB 实选终点，中位平移 / 旋转 | test（8 帧） | Bridge（7 帧） |
+|---|---:|---:|
+| legacy，微调前 | 1.160 mm / 1.721° | 0.408 mm / 1.048° |
+| legacy，微调后 | 1.176 mm / 1.547° | 0.434 mm / 1.108° |
+| rgb_matched，微调前 | 1.102 mm / 1.539° | 0.409 mm / 1.036° |
+| rgb_matched，微调后 | 1.122 mm / 1.534° | 0.407 mm / 1.033° |
+
+两个训练后模型的 64 个 test 和 56 个 Bridge 库候选终点都合法，各组均无严格达标终点可供选择。训练后 rgb_matched 相对 legacy 在 test 的平移/旋转分别有 5/8、4/8 帧改善，Bridge 则各 6/7；但相对各自的冻结起点变化小，未产生新的严格达标案例。
+
+从 exact GT 开始，训练后两轮平移漂移中位数为 test 164.0 / 96.5 µm（legacy / rgb_matched）、Bridge 115.4 / 44.7 µm；test 保持严格容差分别 4/8、7/8，Bridge 均为 7/7。与冻结 rgb_matched 自身比较，test 的漂移由 20.6 增至 96.5 µm，Bridge 由 45.2 变为 44.7 µm。第一步即有明显偏移，训练后 rgb_matched 的 exact GT 首步 TCP 系 Z 修正中位数分别为 +148.5、+161.9 µm。
+
+两轮累计双向正确要求同一初态两侧分别输出朝向 GT 的同轴修正（超 1 µm 或 0.001°）。以 X/Y=±0.15 mm、Z=±0.20 mm、Rx/Ry/Rz=±0.25° 为例，训练后 legacy / rgb_matched：
+- test（分母各 8），按 X/Y/Z/Rx/Ry/Rz 的正确数为 [0,0,7,2,1,0] / [0,1,6,0,3,2]。
+- Bridge（分母各 7），正确数为 [0,2,6,0,1,0] / [0,0,7,2,1,7]。同口径的 Bridge Rz 虽有 7/7 双向响应，平均增益仅 0.202，且 test 同轴仅 2/8。
+- RGB 同口径下，±150 µm X 探针的累计 X 修正在 test 16/16、Bridge 14/14 个端点均为正且超过死区，所需方向各半。修正绝对值中位数分别为 37.6、47.9 µm。说明即使训练与推理一致，当前读出依然会对 X 两侧施加同向偏移。尚不能区分训练集本身未拟合双向关系与跨抓持泛化不足。
+
+复现：在项目根目录的 pose2insert 环境执行 `POSE_DIAGNOSTIC_DEVICE=cpu OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=2 python scripts/decoder_matched_training.py`。新实验目录为 18D 实验下的 `decoder-matched-supervision-v1/`，保存 legacy / rgb_matched 的 best、last 诊断 checkpoint、逐步训练/验证 CSV、逐帧 ranking、states、direction_pairs 和完整两轮路径。归档与冻结评估共用入口；从头复现实验应使用独立的空输出目录。新权重未接入 Actor、在线跟踪或物理控制。无新增物理采集及 PPO。
