@@ -231,3 +231,5 @@ exact GT 空间误报定位已完成。入口 `scripts/decoder_x_spatial_origin.
 训练及推理 Mask 口径配对对照已完成，脚本 `scripts/decoder_matched_training.py`；结果在 18D 实验的 `decoder-matched-supervision-v1/`。legacy、rgb_matched 各按同一历史计划更新 Decoder 480 次，只用 validation D_mm 选权重。test/Bridge 未出现严格达标 Top-8 终点；同口径模型的 ±150 µm X 两端累计修正全部为正。详见 README 的配对前后结果、旋转方向、精度保持和复现命令。未更改历史工作权重、默认推理或控制路径。
 
 冻结监督后权重的 X 配对诊断已完成，入口 `scripts/decoder_matched_x_fit.py`，结果在 `decoder-matched-supervision-v1/frozen-x-fit/`。原 train 48、validation 8 个抓持上的两组 Decoder 均为 0/48、0/8 双向正确；按 README 的成对增益、偏置和独立 exact GT 漂移解释。只读取 best 权重并运行离线前向。
+
+480 个实际监督批次的冻结 X 梯度核对已完成，复现入口 `scripts/decoder_x_schedule.py`，缓存 `decoder-matched-supervision-v1/frozen-x-schedule/`。48 抓持均见过两种 X 方向，同口径 best 末次 raw X 的损失下降方向有 1,793/1,870 次朝 GT，但实际训练用多轴镜像对的累计 X 双向正确仅 24/192。初始与 best 的冻结梯度场和历史各步的 Adam 更新应分开解释。
