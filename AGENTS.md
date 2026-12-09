@@ -247,3 +247,5 @@ UniTac2Pose 本地实现的单变量预算实验已在 1,920 步停止。入口 
 Encoder 有限训练预算验收入口为 `scripts/memory_qualification.py`，缓存 `memory-qualification-v1/`。原种子随机 Encoder、16 epoch / 192 步、扩大训练第 500 步和当前权重使用相同 X 读出协议，另有两个未训练初始化对照。当前相对原种子在 test 五帧改善，在 Bridge 仅一帧改善；固定候选换真实观测的增益为 0.406（原随机为 0.407）。仅从当前 M 线性读出绝对六维 pose，test/Bridge 严格达标均为零。局部信息可读性、训练增益和下游六维资格须分别解释。没有训练感知网络或策略。
 
 固定同一原 Decoder 的 Encoder 更新/冻结配对实验已在 480 步停止。入口 `scripts/encoder_fixed_decoder_pair.py`，结果在 `encoder-fixed-decoder-pair-v1/`。两组共享 1,870 次有效曝光；更新使真实正负配对从 0/3 到 2/3，但末次增益仅 0.096，错配 Memory 后最大 X 变化 0.0073 µm。八帧 validation 实选 D 从冻结的 1.395 经第 360 步的 1.274 到第 480 步的 1.490 mm，严格达标均为零。按预定的同时、持续改善标准未通过。未启动插入 PPO。
+
+首帧 X 通路与逐步监督的四组等预算消融已完成，入口 scripts/signed_x_replacement.py，缓存 joint-signed-x-replacement-v1/。仅空间 Memory 差直接读出加逐步 X 监督在 192 步取得固定候选三组真实正负抓持 3/3 换向，错配 Memory 后为 0/3，中位正确增益仅 0.0465。实选 D 在 validation 改善、test 恶化，八终点无严格合格位姿。保留独立的替换与权重重放入口，默认估计器沿用原冻结 B。训练清单、选中候选变化及适用范围见 README。
