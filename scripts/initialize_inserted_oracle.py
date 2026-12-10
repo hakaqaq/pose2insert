@@ -17,7 +17,7 @@ try:
     assert state["round"] == state["cumulative_actions"] == 0
     assert not any(state[k]["state"] for k in ("joint_optimizer", "value_optimizer"))
     assert state["actor_observation_profile"] == p.Actor.TASK_PROFILE and state["num_envs"] == 64
-    cfg = p.Config(**{**state["config"], "rounds":28})
+    cfg = p.Config(**{**state["config"], "rounds":30})
     seed = cfg.seed
     actor_seed, critic_seed = 180051, 180052
     torch.manual_seed(actor_seed)

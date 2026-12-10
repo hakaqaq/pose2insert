@@ -11,7 +11,7 @@ eval_pose=()
 if [[ ${1:-} == --gt-from-zero ]]; then
   out="$cache/oracle-near-hole-inserted-from-zero-v1"
   first=00
-  last=28
+  last=30
   mode=(--privileged-actor)
   eval_pose=(--control-pose-source gt)
   if [[ ! -e "$out/joint.pt" ]]; then python -u scripts/initialize_inserted_oracle.py; fi

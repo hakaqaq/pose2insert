@@ -49,7 +49,7 @@ def run_batches(
     bridge_budget_50 = bool(training_paths and len(training_paths) > 5 and training_paths[5])
     joint_tactile = bool(training_paths and len(training_paths) > 6 and training_paths[6])
     if progress:
-        round_limit = 60 if joint_tactile else 28 if privileged and slots[0].inserted_at_horizon else 50 if bridge_budget_50 else 20
+        round_limit = 60 if joint_tactile else 30 if privileged and slots[0].inserted_at_horizon else 50 if bridge_budget_50 else 20
         if n != 64 or not training or rounds > round_limit:
             raise ValueError(f"Progress experiment requires 64 slots and at most {round_limit} rounds")
         if not json.loads((p.JOINT_CACHE / slots[0].reward.experiment / "reward-check.json").read_text())["passed"]:

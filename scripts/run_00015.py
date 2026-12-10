@@ -117,7 +117,7 @@ def main():
     if args.reward_profile in ("pose-progress-success10", "joint-alignment", "inserted-at-horizon") and not (
         (inserted or args.reset_distribution == "bridge") and args.execution_mode == "bounded-reference"
         and (args.joint_ppo == "near-hole-parallel-evaluate" or
-             (args.resume and args.num_envs == 64 and args.rollouts == (60 if args.joint_tactile else 28 if oracle_inserted else 50 if args.bridge_budget_50 else 10) and args.rollout_actions == 4096))
+             (args.resume and args.num_envs == 64 and args.rollouts == (60 if args.joint_tactile else 30 if oracle_inserted else 50 if args.bridge_budget_50 else 10) and args.rollout_actions == 4096))
     ):
         parser.error("success10 requires its bounded-reference bridge training budget")
     if args.reward_profile in ("pose-progress", "pose-progress-success10", "joint-alignment") and not (args.progress_reward and args.success_terminal and (args.privileged_actor or args.joint_tactile)):

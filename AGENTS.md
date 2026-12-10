@@ -264,4 +264,4 @@ X 与其他五个自由度的候选交叉配对训练已完成。入口 scripts/
 
 原孔口末帧插入联合训练用 `bash scripts/train_inserted_joint.sh`。独立目录 `tactile-near-hole-inserted-joint30-v1`，累计 31–60。恢复使用本分支 joint.pt。成功以原孔口未插入交接、安全自然末帧 inserted 为准；保留历史严格 Bridge 路径。两类成功数分别存储。
 
-原孔口 GT 从零训练与历史 round_30 分叉分目录。入口为 `bash scripts/train_inserted_joint.sh --gt-from-zero`，权重从 round_00 起编号，新建 Actor/Critic 和空 Adam，计划到 round_28 停止。
+原孔口 GT 从零训练与历史 round_30 分叉分目录。入口为 `bash scripts/train_inserted_joint.sh --gt-from-zero`，权重从 round_00 起编号，新建 Actor/Critic 和空 Adam，累计到 round_30 停止，然后评估四个固定原孔口 seed。

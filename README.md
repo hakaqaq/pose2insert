@@ -4133,4 +4133,4 @@ python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-evaluate
 
 ### 原孔口 GT 从零训练
 
-在 4090 D 的项目根目录、pose2insert 环境运行 `bash scripts/train_inserted_joint.sh --gt-from-zero`。独立目录 `oracle-near-hole-inserted-from-zero-v1`。Actor 与 Critic 使用随机种子 180051、180052 重新实例化，Actor 的末层增益为 0.01，偏置为零。Actor 只接收由 GT 构造的装配误差、控制参考误差和上一 TCP 动作。冻结的感知张量和配置来自历史 round_00 模板。初始六轴标准差为 0.15，两套 Adam 均为空，实采计数为零，64 槽从 80001–80064 开始。预设 28 个新轮次，与上一次提前停止的触觉实验按动作预算量级比较。两组的初始化和位姿来源均不同。首末评估使用 21001–21004，沿用原孔口未插入交接和安全自然末帧 inserted 判据。
+在 4090 D 的项目根目录、pose2insert 环境运行 `bash scripts/train_inserted_joint.sh --gt-from-zero`。独立目录 `oracle-near-hole-inserted-from-zero-v1`。Actor 与 Critic 使用随机种子 180051、180052 重新实例化，Actor 的末层增益为 0.01，偏置为零。Actor 只接收由 GT 构造的装配误差、控制参考误差和上一 TCP 动作。冻结的感知张量和配置来自历史 round_00 模板。初始六轴标准差为 0.15，两套 Adam 均为空，实采计数为零，64 槽从 80001–80064 开始。训练至累计第 30 轮。第 28 轮可与上次提前停止的触觉实验按相近动作预算比较。本次运行保留最初连续的 28 轮，随后从已验证的 round_28.pt 接续第 29–30 轮；进程间恢复模型、Adam 和随机状态，未结束的物理回合在新进程重新 reset。两组的初始化和位姿来源均不同。首末评估使用 21001–21004，沿用原孔口未插入交接和安全自然末帧 inserted 判据。
