@@ -432,7 +432,7 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
             deterministic and pose_ablation in ("privileged_actor", "joint_tactile") and not policy_boundary
             and not reserve_action and control_pose_source in ("gt", "predicted")):
         raise ValueError("Explicit pose source requires frozen privileged policy evaluation")
-    privileged = pose_ablation == 'privileged_actor' and control_pose_source != "predicted"
+    privileged = control_pose_source == 'gt' or (pose_ablation == 'privileged_actor' and control_pose_source != 'predicted')
     if pose_ablation and not privileged and (not deterministic or policy_boundary or reserve_action):
         raise ValueError("Pose ablation is evaluation-only")
     wall_start = perf_counter()

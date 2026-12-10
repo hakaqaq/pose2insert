@@ -47,7 +47,7 @@ def main():
     parser.add_argument('--eval-seeds', type=int, nargs='+')
     parser.add_argument('--result-dir')
     parser.add_argument('--control-pose-source', choices=('gt', 'predicted'),
-                        help='Frozen Oracle evaluation: source used by both Actor and action mapping.')
+                        help='Frozen 18D evaluation: use this pose for both Actor input and action mapping.')
     parser.add_argument('--pose-ablation', choices=('actor_gt','servo_pred','servo_gt'),
                         help='Frozen near-goal evaluation only; replace policy pose or action generator.')
     parser.add_argument('--pose-reference', help='Earlier checkpoint for same-trajectory perception comparison')
@@ -76,9 +76,10 @@ def main():
         evaluate = args.joint_ppo == 'near-hole-parallel-evaluate' and args.checkpoint
         if not ((train or evaluate) and args.action_profile == 'plug-centric' and args.success_terminal
                 and args.progress_reward and (inserted or (args.reset_distribution == 'bridge' and args.reward_profile == 'joint-alignment'))
-                and not any((args.privileged_actor, args.control_pose_source, args.pose_ablation, args.oracle_control,
+                and (evaluate or not args.control_pose_source)
+                and not any((args.privileged_actor, args.pose_ablation, args.oracle_control,
                              args.log_force_only, args.evaluate_continuing_policy, args.bridge_budget_50))):
-            parser.error('--joint-tactile requires the predicted-pose Bridge benchmark')
+            parser.error('--joint-tactile requires a supported 18D training or evaluation configuration')
     reference_policy = (args.execution_mode == 'bounded-reference' and (args.privileged_actor or args.joint_tactile)
                         and (inserted or args.reset_distribution in ('bridge', 'near_goal', 'success_neighborhood')))
     if args.action_profile == 'plug-centric' and (not reference_policy or args.joint_ppo not in
@@ -160,8 +161,8 @@ def main():
         if evaluation:
             evaluation = (*evaluation[:4], 'privileged_actor', args.evaluate_continuing_policy, args.oracle_control)
     if args.joint_tactile and evaluation:
-        evaluation = (*evaluation[:4], 'joint_tactile', False, None, 'predicted')
-    if args.control_pose_source:
+        evaluation = (*evaluation[:4], 'joint_tactile', False, None, args.control_pose_source or 'predicted')
+    elif args.control_pose_source:
         if not (evaluation and args.privileged_actor and not args.oracle_control and not args.evaluate_continuing_policy):
             parser.error('--control-pose-source requires explicit frozen privileged policy evaluation')
         evaluation = (*evaluation, args.control_pose_source)

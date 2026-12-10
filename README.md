@@ -4126,3 +4126,7 @@ python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-evaluate
 `--reward-profile inserted-at-horizon` 使用项目已有的 CAD 关键点距离和及相对目标世界高度判据。只有安全执行第 255 个动作，且最后一个物理子步仍为 inserted，才奖励 +10 并以 success 结束。安全失败优先。旧横向 0.15 mm、轴向 0.20 mm、旋转 0.25° 与 0.1 s 保持均已从成功门槛移除，几何误差仍用于稠密奖励与诊断。保留已有对齐和 Capture 中间奖励。逐轮用 inserted_success 记录新任务的成功数，checkpoint 中前 30 行统计属于旧 Oracle 任务。
 
 训练前，21001–21004 四个固定回合全部交接，分别在动作 25、33、24、25 触发 grasp_slip，末帧插入成功 0/4。训练脚本在累计第 60 轮后对相同四个 seed 做一次确定性评估。
+
+### 原孔口 round_58 同权重 GT / 触觉对照
+
+新增联合训练在第 28 轮保存后停止。对同一 round_58.pt，在 4090 D 以 21001–21004 分别确定性评估 GT 与预测控制。沿用上节评估命令，为每组单独设置 result-dir，并传入 `--control-pose-source gt` 或 `--control-pose-source predicted`。两组各 4/4 合法交接，各 0/4 末帧成功。八个回合均获得 Capture，捕获后最深推进 4.27–4.51 mm，最深位置距目标 20.03–20.10 mm。八个回合均因抓持参考点相对平移超过 0.60 mm 而触发 grasp_slip，相对旋转仅 0.26–0.48°。全部 202 个动作的原始 Plug Z 确定性命令为 −1。相同 seed 的两次交接实测 Plug 位姿差最大 0.0164 mm、0.0082°。结果只适用于此冻结策略和固定孔口回归集。轨迹与 paired.csv 位于实验目录的 round58-pose-source-v1 下。
