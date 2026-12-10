@@ -429,7 +429,7 @@ def alignment_command(tcp, pose, base_p, base_q):
 def collect(env, models, renderer, library, extractor, bg, seed, limit, deterministic, *, initial_only=False, batched_retrieval=True, reserve_action=None, policy_boundary=None, stage=None, pose_ablation=None, control_pose_source=None):
     from .ws_observation import UnloadedReferenceError
     if control_pose_source is not None and not (
-            deterministic and pose_ablation == "privileged_actor" and not policy_boundary
+            deterministic and pose_ablation in ("privileged_actor", "joint_tactile") and not policy_boundary
             and not reserve_action and control_pose_source in ("gt", "predicted")):
         raise ValueError("Explicit pose source requires frozen privileged policy evaluation")
     privileged = pose_ablation == 'privileged_actor' and control_pose_source != "predicted"
@@ -578,6 +578,8 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
                                 old_log_std=actor.dist(mean).scale[0].log().detach().cpu().numpy().copy())
             if control_pose_source:
                 behavior["actor_input"] = inputs[0].cpu().numpy().copy()
+            if not deterministic and not privileged and actor.observation_profile == Actor.TASK_PROFILE:
+                behavior["behavior_pose"] = control_pose[0].detach().cpu().numpy().copy()
             if privileged and not deterministic:
                 behavior['frozen_z'] = detail['memory'][0,-1].detach().clone()
             if env.action_profile == "plug-centric":
@@ -818,8 +820,14 @@ def check_terminal_rollout(episodes, actor, critic, c, first):
             return as_tensor(np.stack([r[key] for r in tr]), dev)
         def value(a, b):
             return critic(d["low"][a:b], *(as_tensor(d[k][a:b], dev) for k in critic_fields(d)))
-        z = torch.stack([r["frozen_z"] for r in tr])
-        mean = actor(z, d["low"][start:stop], as_tensor(d["label_pose"][start:stop], dev),
+        if "behavior_pose" in tr[0]:
+            # The 18D Actor only consumes the supplied pose, low and reference state.
+            z = None
+            pose = array("behavior_pose")
+        else:
+            z = torch.stack([r["frozen_z"] for r in tr])
+            pose = as_tensor(d["label_pose"][start:stop], dev)
+        mean = actor(z, d["low"][start:stop], pose,
                      as_tensor(d["reference_error"][start:stop], dev))
         logp = actor.logprob(mean, array("pre"))
         errors.append(float((logp-array("logp")).abs().max()))
@@ -865,9 +873,10 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
     enc.train(not privileged)
     dec.train(not privileged)
     advantage_diagnostics = gae(episodes, c)
-    terminal_run = privileged and getattr(episodes[0], "success_terminal", False)
+    joint_tactile = not privileged and actor.observation_profile == Actor.TASK_PROFILE
+    terminal_run = (privileged or joint_tactile) and getattr(episodes[0], "success_terminal", False)
     if terminal_run:
-        advantage_diagnostics.update(check_terminal_rollout(episodes, actor, critic, c, round_id == 1))
+        advantage_diagnostics.update(check_terminal_rollout(episodes, actor, critic, c, round_id == 1 or (joint_tactile and round_id == 31)))
     # Shuffle the real fragments once, as in the single-epoch control. Extra epochs
     # consume no rollout RNG and keep the old policy and value targets fixed.
     if schedule is None:
@@ -947,7 +956,7 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
                 used = len(records)
             elif parallel_training:
                 from .parallel_update import backward_group
-                used = backward_group(group, states, models, renderer, sdf, c, size, metrics, audit, width=fragment_width, timing=timing, excluded=replay_excluded, distribution_stats=stats, include_critic=False)
+                used = backward_group(group, states, models, renderer, sdf, c, size, metrics, audit, width=fragment_width, timing=timing, excluded=replay_excluded, distribution_stats=stats, include_critic=False, pose_gradient_audit=advantage_diagnostics if joint_tactile and round_id == 31 and visit == 0 else None)
                 if timing:
                     timing.use("optimizer")
             for e, start, end in (() if parallel_training else group):
@@ -1014,7 +1023,7 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
                            max_abs_logp_delta=float(np.abs(np.log(ratios)).max()),
                            ratio_min=float(ratios.min()), ratio_max=float(ratios.max()),
                            std=data[:, 2:].mean(0).tolist())
-                if visit == 0 and round_id == 1 and row['max_abs_logp_delta'] > .001:
+                if visit == 0 and (round_id == 1 or joint_tactile) and row['max_abs_logp_delta'] > .001:
                     raise RuntimeError(f"Behavior replay mismatch before first update: {row}")
                 distribution_log.append(row)
                 if row['kl'] > 1.5 * target_kl:
@@ -1023,7 +1032,7 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
                     kl_skipped = schedule.actor_epochs*n_actions - joint_samples - sum(replay_excluded.values())
                     break
             if used:
-                if study:
+                if study and privileged:
                     study.actor_step(actor, winning_grad, sum(winning))
                 joint_samples += used
                 passes[epoch] += used
@@ -1057,8 +1066,8 @@ def update(episodes, models, opts, renderer, sdf, round_id, c, rng, *, shared_pr
         timing.use("optimizer")
     if study:
         advantage_diagnostics.update(critic_fit_epochs=study.epochs, advantage_credit=study.credit,
-            successful_segment_actor_samples=study.winner_samples,
-            actor_gradient_norm_sums_success_other=study.gradient_masses.tolist())
+            successful_segment_actor_samples=study.winner_samples if privileged else None,
+            actor_gradient_norm_sums_success_other=study.gradient_masses.tolist() if privileged else None)
     m = np.array(metrics)
     delta = [(module_vector(module) - x).norm().item() for module, x in zip(models, before)]
     result = dict(
@@ -1379,6 +1388,12 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
     actor = Actor(c, env.reference_policy, profile).to(dev)
     critic = Critic(c, env.reference_policy, env.reward_profile in ("pose-progress-success10", "joint-alignment")).to(dev)
     models = (enc, dec, actor, critic)
+    if (training_paths and len(training_paths) > 6 and training_paths[6]) or (evaluation and pose_ablation == "joint_tactile"):
+        torch.backends.mha.set_fastpath_enabled(False)
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        for module in (enc, dec, actor):
+            module.single_state_replay = True
     renderer = CandidateRenderer(dev)
     with np.load(Path(__file__).with_name("data") / "inhand_00015.npz") as f:
         library = f["poses"]
@@ -1513,7 +1528,9 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
             raise ValueError("Evaluation controller/input profile differs from checkpoint")
         if weights.get('privileged_actor', False) and pose_ablation != 'privileged_actor':
             raise ValueError('Privileged policy evaluation requires --privileged-actor')
-        if control_pose_source and not (weights.get("privileged_actor") and actor.observation_profile == Actor.TASK_PROFILE
+        if bool(weights.get("joint_tactile")) != (pose_ablation == "joint_tactile"):
+            raise ValueError("Joint tactile evaluation requires its matching checkpoint and predicted pose")
+        if control_pose_source and not ((weights.get("privileged_actor") or weights.get("joint_tactile")) and actor.observation_profile == Actor.TASK_PROFILE
                                         and env.action_profile == "plug-centric" and env.success_terminal):
             raise ValueError("Expected the frozen task-relative Oracle benchmark")
         if weights.get("log_force_only", False) != env.log_force_only:

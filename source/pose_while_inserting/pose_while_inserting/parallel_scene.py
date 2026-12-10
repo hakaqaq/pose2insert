@@ -74,6 +74,13 @@ def batch_call(model, method, items):
             return checkpoint(fn, *args, use_reentrant=False)
         return fn(*args)
 
+    if getattr(model, "single_state_replay", False):
+        # A subpixel change can flip a CAD mask or the winning first-frame candidate.
+        # Use identical per-frame kernel shapes online, in prefix rebuilds and in TBPTT.
+        if method == "frame_tokens":
+            return [torch.cat([call(rgb[j:j+1], low[j:j+1]) for j in range(len(rgb))])
+                    for rgb, low in items]
+        return [call(*args) for args in items]
     if len(items) == 1:
         return [call(*items[0])]
     if method == "history_memory":

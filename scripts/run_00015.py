@@ -17,6 +17,7 @@ def main():
     parser.add_argument('--evaluate-continuing-policy', action='store_true', help='Explicitly evaluate continuing-task weights under success termination')
     parser.add_argument('--oracle-control', choices=('align','zero','axial','retreat','plug-pulses'), help='Fixed true-state feasibility controls for terminal evaluation')
     parser.add_argument('--oracle-batch', action='store_true', help='Archive one privileged behavior batch and stop before optimization')
+    parser.add_argument('--joint-tactile', action='store_true', help='Train or evaluate the 18D Bridge policy with online predicted pose and joint perception updates')
     parser.add_argument('--privileged-actor', action='store_true', help='Use live simulator in-hand pose and frozen causal RGB encoder for Actor PPO/evaluation')
     parser.add_argument('--warm-start', help='Initialize all four networks from an explicit progress checkpoint')
     parser.add_argument('--fork-from', help='New training experiment: inherit weights, both Adam states and RNG streams')
@@ -66,7 +67,15 @@ def main():
                         help='Run FR3 unloaded checks; --steps is the length of each of five phases.')
     AppLauncher.add_app_launcher_args(parser)
     args = parser.parse_args()
-    reference_policy = (args.execution_mode == 'bounded-reference' and args.privileged_actor
+    if args.joint_tactile:
+        train = args.joint_ppo == 'near-hole-parallel-train' and args.resume and args.train_dir and args.rollouts == 60
+        evaluate = args.joint_ppo == 'near-hole-parallel-evaluate' and args.checkpoint
+        if not ((train or evaluate) and args.action_profile == 'plug-centric' and args.success_terminal
+                and args.progress_reward and args.reset_distribution == 'bridge' and args.reward_profile == 'joint-alignment'
+                and not any((args.privileged_actor, args.control_pose_source, args.pose_ablation, args.oracle_control,
+                             args.log_force_only, args.evaluate_continuing_policy, args.bridge_budget_50))):
+            parser.error('--joint-tactile requires the predicted-pose Bridge benchmark')
+    reference_policy = (args.execution_mode == 'bounded-reference' and (args.privileged_actor or args.joint_tactile)
                         and args.reset_distribution in ('bridge', 'near_goal', 'success_neighborhood'))
     if args.action_profile == 'plug-centric' and (not reference_policy or args.joint_ppo not in
             ('near-hole-parallel-train', 'near-hole-parallel-evaluate')):
@@ -101,10 +110,10 @@ def main():
     if args.reward_profile in ("pose-progress-success10", "joint-alignment") and not (
         args.reset_distribution == "bridge" and args.execution_mode == "bounded-reference"
         and (args.joint_ppo == "near-hole-parallel-evaluate" or
-             (args.resume and args.num_envs == 64 and args.rollouts == (50 if args.bridge_budget_50 else 10) and args.rollout_actions == 4096))
+             (args.resume and args.num_envs == 64 and args.rollouts == (60 if args.joint_tactile else 50 if args.bridge_budget_50 else 10) and args.rollout_actions == 4096))
     ):
         parser.error("success10 requires its bounded-reference bridge training budget")
-    if args.reward_profile in ("pose-progress", "pose-progress-success10", "joint-alignment") and not (args.progress_reward and args.success_terminal and args.privileged_actor):
+    if args.reward_profile in ("pose-progress", "pose-progress-success10", "joint-alignment") and not (args.progress_reward and args.success_terminal and (args.privileged_actor or args.joint_tactile)):
         parser.error("pose-progress requires privileged success-terminal progress PPO")
     if args.progress_reward and args.joint_ppo not in ("near-hole-parallel-train", "near-hole-parallel-evaluate", "near-hole-progress-check"):
         parser.error("--progress-reward requires a near-hole PPO mode")
@@ -146,6 +155,8 @@ def main():
             parser.error('--privileged-actor requires a mixed training fork/resume or explicit Nominal progress evaluation')
         if evaluation:
             evaluation = (*evaluation[:4], 'privileged_actor', args.evaluate_continuing_policy, args.oracle_control)
+    if args.joint_tactile and evaluation:
+        evaluation = (*evaluation[:4], 'joint_tactile', False, None, 'predicted')
     if args.control_pose_source:
         if not (evaluation and args.privileged_actor and not args.oracle_control and not args.evaluate_continuing_policy):
             parser.error('--control-pose-source requires explicit frozen privileged policy evaluation')
@@ -175,7 +186,7 @@ def main():
     try:
         if args.fr3 or args.xense or args.grasp or args.insert or args.touch or observe:
             from pose_while_inserting.fr3 import run_scene
-            stop_reason = run_scene(app, args.steps, args.device, action_profile=args.action_profile, success_terminal=args.success_terminal, zero_hold_factor=args.zero_hold_factor, payload_probe=args.payload_probe, reference_memory_check=args.reference_memory_check, solver_probe=args.solver_probe, unified_com=args.unified_com, probe_external_forces=args.probe_external_forces_every_iteration, xense=args.xense, grasp=args.grasp, insert=args.insert, touch=args.touch, observe=observe, sequences=args.sequences, joint_ppo=args.joint_ppo, num_envs=args.num_envs, reward_profile=args.reward_profile, progress_reward=args.progress_reward or args.joint_ppo=="near-hole-progress-check", evaluation=evaluation, execution_mode=args.execution_mode, reset_distribution=args.reset_distribution, log_force_only=args.log_force_only, training_paths=(args.train_dir,args.warm_start or args.fork_from,bool(args.fork_from),args.privileged_actor,args.oracle_batch,args.bridge_budget_50) if args.train_dir else None, execution_comparison="trace" if args.execution_trace else args.execution_comparison, rollout_budget=(args.rollouts,args.rollout_actions,args.online_batch,args.fragment_batch,args.resume), rgb=bool(args.joint_ppo) or args.sequences or args.reset_frames or args.observe_rgb or bool(args.mask_clip), mask_clip=args.mask_clip, reset_frames=args.reset_frames)
+            stop_reason = run_scene(app, args.steps, args.device, action_profile=args.action_profile, success_terminal=args.success_terminal, zero_hold_factor=args.zero_hold_factor, payload_probe=args.payload_probe, reference_memory_check=args.reference_memory_check, solver_probe=args.solver_probe, unified_com=args.unified_com, probe_external_forces=args.probe_external_forces_every_iteration, xense=args.xense, grasp=args.grasp, insert=args.insert, touch=args.touch, observe=observe, sequences=args.sequences, joint_ppo=args.joint_ppo, num_envs=args.num_envs, reward_profile=args.reward_profile, progress_reward=args.progress_reward or args.joint_ppo=="near-hole-progress-check", evaluation=evaluation, execution_mode=args.execution_mode, reset_distribution=args.reset_distribution, log_force_only=args.log_force_only, training_paths=(args.train_dir,args.warm_start or args.fork_from,bool(args.fork_from),args.privileged_actor,args.oracle_batch,args.bridge_budget_50,args.joint_tactile) if args.train_dir else None, execution_comparison="trace" if args.execution_trace else args.execution_comparison, rollout_budget=(args.rollouts,args.rollout_actions,args.online_batch,args.fragment_batch,args.resume), rgb=bool(args.joint_ppo) or args.sequences or args.reset_frames or args.observe_rgb or bool(args.mask_clip), mask_clip=args.mask_clip, reset_frames=args.reset_frames)
         else:
             from pose_while_inserting.automate_00015 import run_scene
             run_scene(app, args.steps, args.device)

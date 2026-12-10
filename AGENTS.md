@@ -257,3 +257,5 @@ X 与其他五个自由度的候选交叉配对训练已完成。入口 scripts/
 原交叉配对训练的 192 步梯度及实际 AdamW 更新归因已完成，入口 scripts/signed_x_update_audit.py 和 scripts/signed_x_update_results.py，缓存 signed-x-update-audit-v1/。96/192 步权重与优化器状态逐项一致。在 192 个混合零 X 起点上，本批更新使首步误修正增大 169 次；到末次权重相对各自刚曝光后再增大 188 次。当前零 X 项在头部平均向内，但动量和 Encoder 特征变化平均向外。分解是沿原训练轨迹的条件归因，不能直接推断移除某损失或冻结 Encoder 的实验结果。数值复核、固定样本及命令见 README。
 
 18D Actor 的预算续训使用独立目录 `oracle-bridge-task-relative18-budget50-v1`。从原 `oracle-bridge-task-relative18-v1/round_10.pt` 完整恢复，原上限为 50，按操作方指示在第 30 轮完整保存后退出。累计 123,713 个动作，最后十轮训练严格成功 1,319/1,335 个已结束回合。保留 `round_30.pt`，未开展新增固定 seed 评估。命令和解释边界见 README。每轮 checkpoint 延续保存，`joint.pt` 指向最近已验证的权重。比较时区分 Bridge 原严格任务与原孔口末帧 inserted 评估协议。
+
+触觉 18D 联合分支使用 `--joint-tactile`，源为原 Oracle 累计第 30 轮，新增 30 轮对应 31–60。Actor 只用在线触觉手内估计，Encoder、Decoder、Actor、Critic 均参与更新。缓存目录 `tactile-bridge-task-relative18-joint30-v1` 单独归档。首轮概率与梯度核对、训练前评估和复现命令见 README 的“18D Bridge 在线触觉联合训练”。历史 Oracle 入口继续使用 `--privileged-actor`。

@@ -4092,3 +4092,27 @@ python -u scripts/run_00015.py --headless --enable_cameras \
 | 21–30 | 41,178 | 1,319 / 1,335 | 98.8% | 0.586 |
 
 最后十轮四类初态分别有 229（成功邻域）、431（横向）、395（旋转）、264（联合）次严格成功。训练使用真值手内 pose。冻结 Encoder 和 Decoder 参数已与源 checkpoint 逐项核对。最终文件为 `oracle-bridge-task-relative18-budget50-v1/round_30.pt`；权重、两套 Adam、计数和 64 槽随机状态通过原验证器检查。`joint.pt` 已指向该文件。同期没有执行第 20 或 30 轮的固定 seed 物理评估，确定性策略泛化与触觉预测控制性能尚待测量。
+
+## 18D Bridge 在线触觉联合训练
+
+独立目录 `tactile-bridge-task-relative18-joint30-v1` 从原真值策略累计第 30 轮分叉。联合阶段 1–30 对应 checkpoint 累计编号 31–60。在线控制的 18D 装配误差和 Plug→TCP 力臂使用同一帧的触觉预测位姿。每次交接从 CAD Top-8 两轮精化开始，后续按真实动作历史递推；感知失效按原规则处理。GT 用于 Critic、Pose/SDF 辅助损失、奖励及任务判定。Actor、Critic 和感知的学习率分别沿用 3e-5、3e-4 和 1e-6。继承原 Adam 和随机状态，源感知参数组尚无 Adam 动量，其首批动量在真正反传后建立。
+
+在 RTX 4090 D 上激活 `pose2insert` 后，在项目根目录运行。仅在新目录初始化时复制源权重和统计，后续恢复直接用现存 `joint.pt`。
+
+```bash
+src="$HOME/.cache/pose_while_inserting/joint-ppo/oracle-bridge-task-relative18-budget50-v1"
+out="${src%/*}/tactile-bridge-task-relative18-joint30-v1"
+mkdir "$out" && cp "$src/round_30.pt" "$src/updates.csv" "$out/" && ln -s round_30.pt "$out/joint.pt"
+base=(--headless --enable_cameras "--kit_args=--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official"
+      --reset-distribution bridge --action-profile plug-centric --execution-mode bounded-reference
+      --success-terminal --progress-reward --reward-profile joint-alignment)
+seeds=(36081 36086 36082 36083 36085 36087 36084 36090)
+python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-evaluate --privileged-actor \
+  --control-pose-source predicted --checkpoint "$src/round_30.pt" --eval-seeds "${seeds[@]}" --result-dir "$out/before"
+python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-train --joint-tactile --resume \
+  --train-dir "$out" --rollouts 60 --rollout-actions 4096 --num-envs 64 --online-batch 8 --fragment-batch 4
+python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-evaluate --joint-tactile \
+  --checkpoint "$out/round_60.pt" --eval-seeds "${seeds[@]}" --result-dir "$out/after"
+```
+
+训练前确定性预测控制交接 7/8，成功 0/8；7 个合法回合均超时。各回合逐步手内位姿误差的中位数再按回合取中位数，平移为 0.533 mm、旋转为 1.165°。最初一次真实采集在第一个 minibatch 因参数未更新时 log-prob 重放差达 0.00975 被拒绝，未做优化器更新。该次记录单独保留为 `train-replay-mismatch.log`。用四条归档轨迹各 255 步重放固定权重和噪声，原路径最大差为 0.115。联合分支在共享模型请求中统一逐状态前向形状，关闭 TF32 与 MHA 推理快速路径，保留原 0.001 一致性检查线。实际联合首轮 4,143 个动作的已执行位姿/动作核对最大 log-prob 差 0.000113，首个完整感知重放 minibatch 最大差 0.000019。PPO 单项对 Encoder/Decoder 的首个样本梯度范数分别为 0.2035/71.382。第一个 checkpoint 中 Encoder 的 63 个和 Decoder 的 64 个参数张量均已改变，两组网络的 127 份 Adam 状态均累计了 3 步。NumPy CAD 渲染、候选排序和物理仿真仍沿用原不可微实现。

@@ -47,8 +47,9 @@ def run_batches(
     fork = bool(training_paths and training_paths[2])
     previous_rounds = 0 if progress else 5
     bridge_budget_50 = bool(training_paths and len(training_paths) > 5 and training_paths[5])
+    joint_tactile = bool(training_paths and len(training_paths) > 6 and training_paths[6])
     if progress:
-        round_limit = 50 if bridge_budget_50 else 20
+        round_limit = 60 if joint_tactile else 50 if bridge_budget_50 else 20
         if n != 64 or not training or rounds > round_limit:
             raise ValueError(f"Progress experiment requires 64 slots and at most {round_limit} rounds")
         if not json.loads((p.JOINT_CACHE / slots[0].reward.experiment / "reward-check.json").read_text())["passed"]:
@@ -100,13 +101,20 @@ def run_batches(
         last = saved["summaries"][-1]
         print("PHYSICS_RESTART", dict(after_round=completed, continuing=last["continuing_episodes"],
               prelude=last["in_prelude"], new_world=True, seed_slots=len(saved["next_seeds"])), flush=True)
+    starting_tactile = (joint_tactile and completed == 30 and saved["experiment"] == "oracle-bridge-task-relative18-budget50-v1"
+                        and saved.get("privileged_actor") is True and p.CACHE.name == "tactile-bridge-task-relative18-joint30-v1")
+    if joint_tactile != bool(saved.get("joint_tactile")) and not starting_tactile:
+        raise ValueError("Checkpoint and requested perception training modes differ")
+    if joint_tactile and not (resume_saved and not privileged and models[2].observation_profile == p.Actor.TASK_PROFILE
+                              and 30 <= completed <= rounds == 60 and saved["execution"] == dict(online=online, fragments=fragments)):
+        raise ValueError("Expected the 18D round-30 source or its joint tactile continuation")
     if resume_saved:
         if training_paths:
             source = saved["source"]
         if (
             saved.get("reset_distribution", "original") != slots[0].reset_distribution
-            or saved.get("privileged_actor", False) != privileged
-            or (saved["experiment"] != p.CACHE.name and not starting_18d_continuation)
+            or (saved.get("privileged_actor", False) != privileged and not starting_tactile)
+            or (saved["experiment"] != p.CACHE.name and not (starting_18d_continuation or starting_tactile))
             or saved.get("log_force_only", False) != slots[0].log_force_only
             or saved.get("execution_mode", "leaky") != slots[0].execution_mode
             or saved["source"] != source
@@ -133,6 +141,11 @@ def run_batches(
     if privileged:
         for module in models[:2]:
             module.requires_grad_(False).eval()
+    if joint_tactile:
+        for module in models:
+            module.requires_grad_(True)
+        print("JOINT_TACTILE", dict(pose="predicted", source_round=completed, perception_lr=saved["joint_optimizer"]["param_groups"][0]["lr"],
+                                    trainable=[sum(p.numel() for p in m.parameters() if p.requires_grad) for m in models]), flush=True)
     if not warm_start:
         for k, opt in zip(("joint_optimizer", "value_optimizer"), opts):
             opt.load_state_dict(saved[k])
@@ -488,6 +501,8 @@ def run_batches(
             if slots[0].action_profile == "plug-centric":
                 fields = ("policy_action", "executed_tcp_action", "effective_plug_action", "pre", "logp",
                           "action_alpha", "command_lever_F", "tcp_target_F", "old_mean")
+                if joint_tactile:
+                    fields += ("behavior_pose",)
                 if slots[0].reward_profile == "joint-alignment":
                     fields += ("initial_aligned", "first_joint_alignment_reward", "alignment_step", "alignment_physics",
                                "alignment_z_m","alignment_xy_m","alignment_angle_rad","left_alignment",
@@ -607,6 +622,7 @@ def run_batches(
                 state = dict(
                     log_force_only=slots[0].log_force_only, source=source, execution_mode=slots[0].execution_mode,
                     **({"actor_init_seed": actor_init_seed} if actor_init_seed is not None else {}),
+                    **({"joint_tactile": True} if joint_tactile else {}),
                     bridge_exploration=bridge_exploration,
                     action_profile=slots[0].action_profile, actor_observation_profile=models[2].observation_profile,
                     controller_profile=profile, success_terminal=slots[0].success_terminal, privileged_actor=privileged, reset_distribution=slots[0].reset_distribution, target_kl=target_kl,

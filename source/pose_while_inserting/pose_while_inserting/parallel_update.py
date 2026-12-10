@@ -10,7 +10,7 @@ from .parallel_scene import ModelRequests, dispatch_models, greenlets
 from .infra_timing import region
 
 
-def backward_group(group, states, models, renderer, sdf, c, size, metrics, audit, *, width=2, timing=None, seen=None, excluded=None, distribution_stats=None, include_critic=True):
+def backward_group(group, states, models, renderer, sdf, c, size, metrics, audit, *, width=2, timing=None, seen=None, excluded=None, distribution_stats=None, include_critic=True, pose_gradient_audit=None):
     enc, dec, actor, critic = models
     names = ("encoder", "decoder", "actor")
     shared = dict(zip(names, models[:3]))
@@ -40,7 +40,15 @@ def backward_group(group, states, models, renderer, sdf, c, size, metrics, audit
             low = d["low"][t : t + 1]
             r = ep.transitions[t]
             pre = p.as_tensor(r["pre"], z.device)[None]
+            if "reference_error" in d:
+                r = dict(r, reference_error=p.as_tensor(d["reference_error"][t:t+1], z.device))
             pi, ratio = p.ppo_loss(aproxy, z, low, pose, pre, r, c.clip, distribution_stats)
+            if pose_gradient_audit is not None and "ppo_grad_encoder" not in pose_gradient_audit:
+                for name, model in (("encoder", enc), ("decoder", dec)):
+                    norm = p.grad_norm(pi, model)
+                    if not 0 < norm < float("inf"):
+                        raise RuntimeError(f"No finite PPO gradient to {name}: {norm}")
+                    pose_gradient_audit["ppo_grad_" + name] = norm
             aux = p.terms(sdf, d, t, pose, enc.cfg)
             loss = pi + c.pose_weight * (aux[0] + c.rot_weight * aux[1]) + c.sdf_weight * aux[2]
             if seen is not None:
