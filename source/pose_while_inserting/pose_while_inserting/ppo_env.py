@@ -722,7 +722,14 @@ class AssemblyEnv:
         def clip_norm(v, limit):
             return v * (limit / v.norm(dim=-1, keepdim=True).clamp_min(1e-12)).clamp(max=1.)
         dp = clip_norm(self.desired[0] - p, self.cfg.carry_m)
-        dr = clip_norm(quat_box_minus(self.desired[1], q), self.cfg.carry_rad)
+        desired_q = self.desired[1]
+        if self.inserted_at_horizon and self.count == 0:
+            # At handoff the two orientations coincide. In float32 quat_mul's
+            # cancellation error is visible after division by the 0.10 degree cap.
+            rotation_error = quat_box_minus(desired_q.double(), q.double()).to(q.dtype)
+        else:
+            rotation_error = quat_box_minus(desired_q, q)
+        dr = clip_norm(rotation_error, self.cfg.carry_rad)
         return dp, dr
 
     def reference_observation(self, p, q):
