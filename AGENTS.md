@@ -259,3 +259,5 @@ X 与其他五个自由度的候选交叉配对训练已完成。入口 scripts/
 18D Actor 的预算续训使用独立目录 `oracle-bridge-task-relative18-budget50-v1`。从原 `oracle-bridge-task-relative18-v1/round_10.pt` 完整恢复，原上限为 50，按操作方指示在第 30 轮完整保存后退出。累计 123,713 个动作，最后十轮训练严格成功 1,319/1,335 个已结束回合。保留 `round_30.pt`，未开展新增固定 seed 评估。命令和解释边界见 README。每轮 checkpoint 延续保存，`joint.pt` 指向最近已验证的权重。比较时区分 Bridge 原严格任务与原孔口末帧 inserted 评估协议。
 
 触觉 18D 联合分支使用 `--joint-tactile`，源为原 Oracle 累计第 30 轮，新增 30 轮对应 31–60。Actor 只用在线触觉手内估计，Encoder、Decoder、Actor、Critic 均参与更新。缓存目录 `tactile-bridge-task-relative18-joint30-v1` 单独归档。首轮概率与梯度核对、训练前评估和复现命令见 README 的“18D Bridge 在线触觉联合训练”。历史 Oracle 入口继续使用 `--privileged-actor`。
+
+上述触觉联合严格成功分支实际停在联合 5/30，已保存 `round_35.pt`。后续需明确区分 Bridge 严格成功训练与从初始未插入的原孔口开始、采用末帧 inserted 的装配目标。
