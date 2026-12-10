@@ -4064,3 +4064,21 @@ python scripts/signed_x_update_results.py
 ```
 
 18D 缓存下的 signed-x-update-audit-v1/ 保存逐批梯度和 AdamW 分解、逐样本前后输出、末次误差与曝光配对、分 epoch 汇总。trace 中的后半段中间状态用于复核数值归因。此次未替换估计器权重。
+
+## 18D Bridge 从第 10 轮续训至累计 50 轮
+
+在 RTX 4090 D 的 `pose2insert` 环境中，把已验证的 18D 第 10 轮 checkpoint 原样复制到独立目录。训练沿用 Bridge、真值手内 pose、Plug-centric 动作、joint-alignment 奖励与严格成功终止。第 10 轮记录 41,352 个实采动作，Actor/Critic Adam 分别已更新 716/2,824 步。进程重启时保留 64 槽的动作随机状态和下一次 reset seed；旧进程中的 62 个活动回合、2 个 reset 前奏在此处划界。第 11 至 50 轮在同一训练进程内执行，每轮沿用原可恢复 checkpoint 保存逻辑。
+
+以下初始化仅在全新的输出目录执行一次。已有续训目录直接执行训练命令，从其 `joint.pt` 恢复。
+
+```bash
+src="$HOME/.cache/pose_while_inserting/joint-ppo/oracle-bridge-task-relative18-v1"
+out="${src%-v1}-budget50-v1"
+mkdir "$out" && cp "$src/round_10.pt" "$src/updates.csv" "$out/" && ln -s round_10.pt "$out/joint.pt"
+python -u scripts/run_00015.py --headless --enable_cameras \
+  "--kit_args=--/persistent/isaac/asset_root/cloud=$HOME/.cache/pose_while_inserting/official" \
+  --joint-ppo near-hole-parallel-train --train-dir "$out" --resume --bridge-budget-50 \
+  --rollouts 50 --rollout-actions 4096 --num-envs 64 --online-batch 8 --fragment-batch 4 \
+  --reset-distribution bridge --privileged-actor --action-profile plug-centric \
+  --execution-mode bounded-reference --progress-reward --reward-profile joint-alignment --success-terminal
+```

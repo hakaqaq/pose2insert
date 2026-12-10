@@ -86,11 +86,17 @@ def run_batches(
     schedule = p.UpdateSchedule.from_checkpoint(cfg, saved)
     completed = saved["added_round"] if resume_saved else 0
     old_actions = saved.get("cumulative_actions", 0) if resume_saved else 0
+    starting_18d_continuation = (
+        bridge_budget_50 and completed == 10 and saved["experiment"] == "oracle-bridge-task-relative18-v1"
+        and p.CACHE.name == "oracle-bridge-task-relative18-budget50-v1"
+    )
     if bridge_budget_50:
-        if not (resume_saved and bridge_exploration and saved["experiment"] == "oracle-bridge-pose-progress-v1"
-                and 10 <= completed <= rounds == 50 and models[2].observation_profile == "precision"
+        original_b = saved["experiment"] == "oracle-bridge-pose-progress-v1" and models[2].observation_profile == "precision"
+        task18 = (starting_18d_continuation or saved["experiment"] == "oracle-bridge-task-relative18-budget50-v1") and models[2].observation_profile == p.Actor.TASK_PROFILE
+        if not (resume_saved and bridge_exploration and (original_b or task18)
+                and 10 <= completed <= rounds == 50
                 and saved["execution"] == dict(online=online, fragments=fragments)):
-            raise ValueError("Expected the branch B round 10 or a subsequent continuation checkpoint")
+            raise ValueError("Expected a supported Bridge round 10 or later continuation checkpoint")
         last = saved["summaries"][-1]
         print("PHYSICS_RESTART", dict(after_round=completed, continuing=last["continuing_episodes"],
               prelude=last["in_prelude"], new_world=True, seed_slots=len(saved["next_seeds"])), flush=True)
@@ -100,7 +106,7 @@ def run_batches(
         if (
             saved.get("reset_distribution", "original") != slots[0].reset_distribution
             or saved.get("privileged_actor", False) != privileged
-            or saved["experiment"] != p.CACHE.name
+            or (saved["experiment"] != p.CACHE.name and not starting_18d_continuation)
             or saved.get("log_force_only", False) != slots[0].log_force_only
             or saved.get("execution_mode", "leaky") != slots[0].execution_mode
             or saved["source"] != source

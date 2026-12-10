@@ -9,7 +9,7 @@ def main():
     parser.add_argument('--steps', type=int, default=120, help='Total physics steps; reset halfway (minimum 2).')
     parser.add_argument('--num-envs', type=int, default=None, help='Physical clones for fast-reset bench or parallel training')
     parser.add_argument('--rollout-actions', type=int, help='Global action target per PPO batch')
-    parser.add_argument('--bridge-budget-50', action='store_true', help='Resume the bridge pose-progress experiment to cumulative round 50')
+    parser.add_argument('--bridge-budget-50', action='store_true', help='Resume a supported Bridge benchmark to cumulative round 50')
     parser.add_argument('--rollouts', type=int, help='Number of batches in a bounded training run')
     parser.add_argument('--online-batch', type=int, default=8)
     parser.add_argument('--fragment-batch', type=int, default=4)
@@ -101,9 +101,9 @@ def main():
     if args.reward_profile in ("pose-progress-success10", "joint-alignment") and not (
         args.reset_distribution == "bridge" and args.execution_mode == "bounded-reference"
         and (args.joint_ppo == "near-hole-parallel-evaluate" or
-             (args.resume and args.num_envs == 64 and args.rollouts == 10 and args.rollout_actions == 4096))
+             (args.resume and args.num_envs == 64 and args.rollouts == (50 if args.bridge_budget_50 else 10) and args.rollout_actions == 4096))
     ):
-        parser.error("success10 uses the ten-round bounded-reference bridge benchmark")
+        parser.error("success10 requires its bounded-reference bridge training budget")
     if args.reward_profile in ("pose-progress", "pose-progress-success10", "joint-alignment") and not (args.progress_reward and args.success_terminal and args.privileged_actor):
         parser.error("pose-progress requires privileged success-terminal progress PPO")
     if args.progress_reward and args.joint_ppo not in ("near-hole-parallel-train", "near-hole-parallel-evaluate", "near-hole-progress-check"):
@@ -130,11 +130,13 @@ def main():
         evaluation = (args.checkpoint, args.eval_seeds, args.result_dir, args.pose_reference, args.pose_ablation)
     if args.bridge_budget_50 and not (
         args.joint_ppo == 'near-hole-parallel-train' and args.resume and args.train_dir
-        and args.reset_distribution == 'bridge' and args.reward_profile == 'pose-progress'
+        and args.reset_distribution == 'bridge'
+        and (args.reward_profile == 'pose-progress' or
+             (args.reward_profile == 'joint-alignment' and args.action_profile == 'plug-centric'))
         and args.execution_mode == 'bounded-reference' and args.rollouts == 50
         and (args.num_envs, args.rollout_actions, args.online_batch, args.fragment_batch) == (64, 4096, 8, 4)
     ):
-        parser.error('--bridge-budget-50 requires the original B configuration and --resume --rollouts 50')
+        parser.error('--bridge-budget-50 requires a supported bridge configuration and --resume --rollouts 50')
     if args.oracle_batch and not (args.privileged_actor and args.fork_from and args.rollouts == 1
                                   and args.num_envs == 64 and args.rollout_actions == 4096 and args.train_dir):
         parser.error('--oracle-batch requires one 4096-action privileged fork with 64 slots')

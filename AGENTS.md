@@ -255,3 +255,5 @@ Encoder 有限训练预算验收入口为 `scripts/memory_qualification.py`，�
 X 与其他五个自由度的候选交叉配对训练已完成。入口 scripts/signed_x_replacement.py delta_signed --cross-x-nuisance；末次重放和汇总 scripts/signed_x_pair_results.py 见 README，缓存 signed-x-paired-nuisance-v1/。192 步、1,536 次曝光与历史对照相同。test 粗候选首步错向从 28/64 到 31/64；X 已准而其余轴仍偏时首步绝对误修正中位数从 37.8 增至 112.0 µm。在训练实际见过的 192 个零 X 混合起点上也从 35.8 增至 74.8 µm。默认估计器沿用原权重，未执行物理控制。
 
 原交叉配对训练的 192 步梯度及实际 AdamW 更新归因已完成，入口 scripts/signed_x_update_audit.py 和 scripts/signed_x_update_results.py，缓存 signed-x-update-audit-v1/。96/192 步权重与优化器状态逐项一致。在 192 个混合零 X 起点上，本批更新使首步误修正增大 169 次；到末次权重相对各自刚曝光后再增大 188 次。当前零 X 项在头部平均向内，但动量和 Encoder 特征变化平均向外。分解是沿原训练轨迹的条件归因，不能直接推断移除某损失或冻结 Encoder 的实验结果。数值复核、固定样本及命令见 README。
+
+18D Actor 的预算续训使用独立目录 `oracle-bridge-task-relative18-budget50-v1`。从原 `oracle-bridge-task-relative18-v1/round_10.pt` 完整恢复到累计第 50 轮，命令见 README。每轮 checkpoint 延续保存，`joint.pt` 指向最近已验证的权重。比较时区分 Bridge 原严格任务与原孔口末帧 inserted 评估协议。
