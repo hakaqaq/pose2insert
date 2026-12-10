@@ -68,9 +68,11 @@ def main():
     AppLauncher.add_app_launcher_args(parser)
     args = parser.parse_args()
     inserted = args.reward_profile == "inserted-at-horizon"
-    if inserted and not (args.joint_tactile and args.reset_distribution == "original"
+    oracle_inserted = inserted and args.privileged_actor
+    if inserted and not ((args.joint_tactile or oracle_inserted) and args.progress_reward and args.success_terminal
+                         and args.action_profile == "plug-centric" and args.reset_distribution == "original"
                          and args.execution_mode == "bounded-reference"):
-        parser.error("inserted-at-horizon requires original near-hole joint tactile control")
+        parser.error("inserted-at-horizon requires original near-hole GT or joint tactile control")
     if args.joint_tactile:
         train = args.joint_ppo == 'near-hole-parallel-train' and args.resume and args.train_dir and args.rollouts == 60
         evaluate = args.joint_ppo == 'near-hole-parallel-evaluate' and args.checkpoint
@@ -115,7 +117,7 @@ def main():
     if args.reward_profile in ("pose-progress-success10", "joint-alignment", "inserted-at-horizon") and not (
         (inserted or args.reset_distribution == "bridge") and args.execution_mode == "bounded-reference"
         and (args.joint_ppo == "near-hole-parallel-evaluate" or
-             (args.resume and args.num_envs == 64 and args.rollouts == (60 if args.joint_tactile else 50 if args.bridge_budget_50 else 10) and args.rollout_actions == 4096))
+             (args.resume and args.num_envs == 64 and args.rollouts == (60 if args.joint_tactile else 28 if oracle_inserted else 50 if args.bridge_budget_50 else 10) and args.rollout_actions == 4096))
     ):
         parser.error("success10 requires its bounded-reference bridge training budget")
     if args.reward_profile in ("pose-progress", "pose-progress-success10", "joint-alignment") and not (args.progress_reward and args.success_terminal and (args.privileged_actor or args.joint_tactile)):
@@ -155,7 +157,7 @@ def main():
                                   and args.num_envs == 64 and args.rollout_actions == 4096 and args.train_dir):
         parser.error('--oracle-batch requires one 4096-action privileged fork with 64 slots')
     if args.privileged_actor:
-        train = args.joint_ppo == 'near-hole-parallel-train' and args.train_dir and (args.fork_from or args.resume) and (args.reset_distribution in ('mixed', 'success_neighborhood') or (args.success_terminal and args.reset_distribution in ('near_goal','bridge')))
+        train = args.joint_ppo == 'near-hole-parallel-train' and args.train_dir and (args.fork_from or args.resume) and (oracle_inserted or args.reset_distribution in ('mixed', 'success_neighborhood') or (args.success_terminal and args.reset_distribution in ('near_goal','bridge')))
         if not (train or evaluation) or not args.progress_reward or (args.execution_mode != 'nominal' and not reference_policy) or args.log_force_only or args.pose_ablation or args.pose_reference or args.execution_trace or args.execution_comparison:
             parser.error('--privileged-actor requires a mixed training fork/resume or explicit Nominal progress evaluation')
         if evaluation:

@@ -4130,3 +4130,7 @@ python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-evaluate
 ### 原孔口 round_58 同权重 GT / 触觉对照
 
 新增联合训练在第 28 轮保存后停止。对同一 round_58.pt，在 4090 D 以 21001–21004 分别确定性评估 GT 与预测控制。沿用上节评估命令，为每组单独设置 result-dir，并传入 `--control-pose-source gt` 或 `--control-pose-source predicted`。两组各 4/4 合法交接，各 0/4 末帧成功。八个回合均获得 Capture，捕获后最深推进 4.27–4.51 mm，最深位置距目标 20.03–20.10 mm。八个回合均因抓持参考点相对平移超过 0.60 mm 而触发 grasp_slip，相对旋转仅 0.26–0.48°。全部 202 个动作的原始 Plug Z 确定性命令为 −1。相同 seed 的两次交接实测 Plug 位姿差最大 0.0164 mm、0.0082°。结果只适用于此冻结策略和固定孔口回归集。轨迹与 paired.csv 位于实验目录的 round58-pose-source-v1 下。
+
+### 原孔口 GT 从零训练
+
+在 4090 D 的项目根目录、pose2insert 环境运行 `bash scripts/train_inserted_joint.sh --gt-from-zero`。独立目录 `oracle-near-hole-inserted-from-zero-v1`。Actor 与 Critic 使用随机种子 180051、180052 重新实例化，Actor 的末层增益为 0.01，偏置为零。Actor 只接收由 GT 构造的装配误差、控制参考误差和上一 TCP 动作。冻结的感知张量和配置来自历史 round_00 模板。初始六轴标准差为 0.15，两套 Adam 均为空，实采计数为零，64 槽从 80001–80064 开始。预设 28 个新轮次，与上一次提前停止的触觉实验按动作预算量级比较。两组的初始化和位姿来源均不同。首末评估使用 21001–21004，沿用原孔口未插入交接和安全自然末帧 inserted 判据。

@@ -23,13 +23,15 @@ def validate_round(state, number):
     for key in ("actor", "critic", "encoder", "decoder"):
         require(state[key] and all(torch.is_tensor(t) for t in state[key].values()), key)
     summaries = state["summaries"]
-    require(len(summaries) == number and summaries[-1]["round"] == number
+    require(len(summaries) == number and (number == 0 or summaries[-1]["round"] == number)
             and sum(row["actions"] for row in summaries) == state["cumulative_actions"]
-            == summaries[-1]["cumulative_actions"], "action count")
+            == (summaries[-1]["cumulative_actions"] if number else 0), "action count")
     for opt_name, model_name, count in (("joint_optimizer", "actor", "joint_updates"),
                                         ("value_optimizer", "critic", "critic_updates")):
         opt = state[opt_name]
         steps = sum(s[count] for s in summaries)
+        if number == 0:
+            require(not opt["state"], f"{opt_name} initial moments")
         ids = opt["param_groups"][-1]["params"]
         params = state[model_name].values()
         require(len(ids) == len(state[model_name]), opt_name)
