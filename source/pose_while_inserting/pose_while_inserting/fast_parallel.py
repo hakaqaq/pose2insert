@@ -278,7 +278,7 @@ def run_batches(
                 )
                 if env.reference_policy:
                     assert all(torch.equal(a, b) for a, b in zip(desired, env.desired))
-                    if env.reward_profile == "joint-alignment":
+                    if env.reward_profile in ("joint-alignment", "inserted-at-horizon"):
                         last = ep.transitions[-1]
                         assert (env.reward.ticks, env.reward.alignment_step, env.reward.alignment_physics) == (
                             last["alignment_ticks"], last["alignment_step"], last["alignment_physics"])
@@ -503,7 +503,7 @@ def run_batches(
                           "action_alpha", "command_lever_F", "tcp_target_F", "old_mean")
                 if joint_tactile:
                     fields += ("behavior_pose",)
-                if slots[0].reward_profile == "joint-alignment":
+                if slots[0].reward_profile in ("joint-alignment", "inserted-at-horizon"):
                     fields += ("initial_aligned", "first_joint_alignment_reward", "alignment_step", "alignment_physics",
                                "alignment_z_m","alignment_xy_m","alignment_angle_rad","left_alignment",
                                "alignment_ticks","alignment_tick_mask","substeps","success_event","alignment_credit")
@@ -533,6 +533,8 @@ def run_batches(
                 total_reward=sum(t["reward"] for t in transitions),
                 success_terminal=slots[0].success_terminal, privileged_actor=privileged, online_pose_valid=None if privileged else valid_pose, online_pose_D_mm=err_sum / valid_pose if valid_pose else None,
             )
+            if slots[0].inserted_at_horizon:
+                summary["inserted_success"] = summary.pop("precise_success")
             if slots[0].reset_distribution == "bridge":
                 groups = bridge_update_stats(segments, models[3])
                 for group, stats in groups.items():
@@ -606,7 +608,7 @@ def run_batches(
                 closest = min(done, key=lambda row: row["min_axial_abs_mm"], default=None)
                 print("PROGRESS_WINDOW", dict(
                     first=local_round-4, last=local_round, finished=len(done), captured_finished=len(captured),
-                    capture=sum(row["capture"] for row in window), success=sum(row["precise_success"] for row in window),
+                    capture=sum(row["capture"] for row in window), success=sum(row["inserted_success"] if "inserted_success" in row else row["precise_success"] for row in window),
                     endings=dict(Counter(row["reason"] for row in done)),
                     post_capture_median_mm={k: float(np.median([row[k] for row in captured])) if captured else None
                                             for k in ("post_capture_max_advance_mm", "post_capture_end_advance_mm")},

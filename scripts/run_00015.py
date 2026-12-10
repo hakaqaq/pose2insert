@@ -37,7 +37,7 @@ def main():
     parser.add_argument('--execution-trace', action='store_true', help='Evaluate only the selected execution mode with substep metrics')
     parser.add_argument('--resume', action='store_true', help='Continue completed rounds from this experiment checkpoint')
     parser.add_argument('--action-profile', choices=('tcp-centric', 'plug-centric'), default='tcp-centric')
-    parser.add_argument('--reward-profile', choices=('sdf-progress', 'pose-progress', 'pose-progress-success10', 'joint-alignment'), default='sdf-progress')
+    parser.add_argument('--reward-profile', choices=('sdf-progress', 'pose-progress', 'pose-progress-success10', 'joint-alignment', 'inserted-at-horizon'), default='sdf-progress')
     parser.add_argument('--progress-reward', action='store_true', help='Use signed changes in weighted SAPU score')
     parser.add_argument('--execution-mode', choices=('nominal','leaky','bounded-reference'), default='nominal',
                         help='Select Nominal, historical Leaky, or the bounded-reference diagnostic candidate')
@@ -67,16 +67,20 @@ def main():
                         help='Run FR3 unloaded checks; --steps is the length of each of five phases.')
     AppLauncher.add_app_launcher_args(parser)
     args = parser.parse_args()
+    inserted = args.reward_profile == "inserted-at-horizon"
+    if inserted and not (args.joint_tactile and args.reset_distribution == "original"
+                         and args.execution_mode == "bounded-reference"):
+        parser.error("inserted-at-horizon requires original near-hole joint tactile control")
     if args.joint_tactile:
         train = args.joint_ppo == 'near-hole-parallel-train' and args.resume and args.train_dir and args.rollouts == 60
         evaluate = args.joint_ppo == 'near-hole-parallel-evaluate' and args.checkpoint
         if not ((train or evaluate) and args.action_profile == 'plug-centric' and args.success_terminal
-                and args.progress_reward and args.reset_distribution == 'bridge' and args.reward_profile == 'joint-alignment'
+                and args.progress_reward and (inserted or (args.reset_distribution == 'bridge' and args.reward_profile == 'joint-alignment'))
                 and not any((args.privileged_actor, args.control_pose_source, args.pose_ablation, args.oracle_control,
                              args.log_force_only, args.evaluate_continuing_policy, args.bridge_budget_50))):
             parser.error('--joint-tactile requires the predicted-pose Bridge benchmark')
     reference_policy = (args.execution_mode == 'bounded-reference' and (args.privileged_actor or args.joint_tactile)
-                        and args.reset_distribution in ('bridge', 'near_goal', 'success_neighborhood'))
+                        and (inserted or args.reset_distribution in ('bridge', 'near_goal', 'success_neighborhood')))
     if args.action_profile == 'plug-centric' and (not reference_policy or args.joint_ppo not in
             ('near-hole-parallel-train', 'near-hole-parallel-evaluate')):
         parser.error('Plug-centric policy requires bounded-reference training or evaluation')
@@ -107,8 +111,8 @@ def main():
         parser.error('--zero-hold-factor applies only to the zero-action diagnostic')
     if min(args.online_batch,args.fragment_batch)<1 or (args.resume and args.joint_ppo!='near-hole-parallel-train'):
         parser.error('Positive execution batch sizes and an explicit parallel training mode are required for resume')
-    if args.reward_profile in ("pose-progress-success10", "joint-alignment") and not (
-        args.reset_distribution == "bridge" and args.execution_mode == "bounded-reference"
+    if args.reward_profile in ("pose-progress-success10", "joint-alignment", "inserted-at-horizon") and not (
+        (inserted or args.reset_distribution == "bridge") and args.execution_mode == "bounded-reference"
         and (args.joint_ppo == "near-hole-parallel-evaluate" or
              (args.resume and args.num_envs == 64 and args.rollouts == (60 if args.joint_tactile else 50 if args.bridge_budget_50 else 10) and args.rollout_actions == 4096))
     ):

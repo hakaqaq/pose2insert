@@ -15,7 +15,7 @@ def validate_round(state, number):
     width = {"task-relative-18": 18, "precision-no-tactile-47": 47}.get(state["actor_observation_profile"])
     require(width is not None
             and state["action_profile"] == "plug-centric"
-            and state["reward_config"]["profile"] == "joint-alignment", "profiles")
+            and state["reward_config"]["profile"] in ("joint-alignment", "inserted-at-horizon"), "profiles")
     if width == 18:
         require(isinstance(state["actor_init_seed"], int), "initialization seed")
     require(state["actor"]["head.0.weight"].shape == (256, width)

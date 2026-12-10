@@ -4118,3 +4118,11 @@ python scripts/run_00015.py "${base[@]}" --joint-ppo near-hole-parallel-evaluate
 训练前确定性预测控制交接 7/8，成功 0/8；7 个合法回合均超时。各回合逐步手内位姿误差的中位数再按回合取中位数，平移为 0.533 mm、旋转为 1.165°。最初一次真实采集在第一个 minibatch 因参数未更新时 log-prob 重放差达 0.00975 被拒绝，未做优化器更新。该次记录单独保留为 `train-replay-mismatch.log`。用四条归档轨迹各 255 步重放固定权重和噪声，原路径最大差为 0.115。联合分支在共享模型请求中统一逐状态前向形状，关闭 TF32 与 MHA 推理快速路径，保留原 0.001 一致性检查线。实际联合首轮 4,143 个动作的已执行位姿/动作核对最大 log-prob 差 0.000113，首个完整感知重放 minibatch 最大差 0.000019。PPO 单项对 Encoder/Decoder 的首个样本梯度范数分别为 0.2035/71.382。第一个 checkpoint 中 Encoder 的 63 个和 Decoder 的 64 个参数张量均已改变，两组网络的 127 份 Adam 状态均累计了 3 步。NumPy CAD 渲染、候选排序和物理仿真仍沿用原不可微实现。
 
 这条严格成功分支已在联合第 5 轮（累计 `round_35.pt`）保存并停止。5 轮共有 64 个已结束训练回合，1 个严格成功，63 个超时。旧 Oracle 的 181/181（第 30 轮）与本分支共用横向 <0.15 mm、轴向绝对值 <0.20 mm、旋转 <0.25°、连续 0.1 秒的成功判据。独立原孔口评估使用的末帧 `inserted` 并未替换 PPO 奖励。对本次训练前固定 Bridge 集的 7 个合法交接首帧复算，CAD 原点距目标 0.369–0.584 mm，四个关键点的距离和为 1.548–4.297 mm，全部已满足 `inserted`。这七个初态无法直接用于验证“从未插入到插入”。未运行联合第 30 轮终点评估。
+
+## 原孔口末帧插入的 18D 触觉联合训练
+
+运行 `bash scripts/train_inserted_joint.sh`（项目根目录，4090 D，pose2insert 环境）。分支 `tactile-near-hole-inserted-joint30-v1` 从 Oracle Bridge 的 `round_30.pt` 继承四个网络、两个 Adam、随机状态与 64 槽下一批 seed。新物理回合从原孔口、实际 `inserted=False` 交接。在线预测手内位姿同时用于 Actor 与动作映射，Encoder、Decoder、Actor 和 Critic 均可更新。累计编号 31–60 对应新增的 30 轮。
+
+`--reward-profile inserted-at-horizon` 使用项目已有的 CAD 关键点距离和及相对目标世界高度判据。只有安全执行第 255 个动作，且最后一个物理子步仍为 inserted，才奖励 +10 并以 success 结束。安全失败优先。旧横向 0.15 mm、轴向 0.20 mm、旋转 0.25° 与 0.1 s 保持均已从成功门槛移除，几何误差仍用于稠密奖励与诊断。保留已有对齐和 Capture 中间奖励。逐轮用 inserted_success 记录新任务的成功数，checkpoint 中前 30 行统计属于旧 Oracle 任务。
+
+训练前，21001–21004 四个固定回合全部交接，分别在动作 25、33、24、25 触发 grasp_slip，末帧插入成功 0/4。训练脚本在累计第 60 轮后对相同四个 seed 做一次确定性评估。

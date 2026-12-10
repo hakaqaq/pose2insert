@@ -1386,7 +1386,7 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
         saved = torch.load(Path(training_paths[1]).expanduser(), map_location=dev, weights_only=True)
     profile = saved.get("actor_observation_profile", "legacy") if saved else "legacy"
     actor = Actor(c, env.reference_policy, profile).to(dev)
-    critic = Critic(c, env.reference_policy, env.reward_profile in ("pose-progress-success10", "joint-alignment")).to(dev)
+    critic = Critic(c, env.reference_policy, env.reward_profile in ("pose-progress-success10", "joint-alignment", "inserted-at-horizon")).to(dev)
     models = (enc, dec, actor, critic)
     if (training_paths and len(training_paths) > 6 and training_paths[6]) or (evaluation and pose_ablation == "joint_tactile"):
         torch.backends.mha.set_fastpath_enabled(False)
@@ -1590,10 +1590,13 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
             if e.reason == "success" and env.success_terminal:
                 last = e.transitions[-1]
                 assert last["terminated"] and not last["truncated"] and last["next_value"] == 0
-                assert e.d["physics_step"][e.n-1] == env.first_precise_step
+                assert e.d["physics_step"][e.n-1] == env.reward.success_physics
                 assert sum(tr.get("success_event", bool(tr["success_reward"])) for tr in e.transitions) == 1
                 assert last["success_reward"] == env.reward.success_reward_weight
-                row.update(env.hold_after_success())
+                if env.inserted_at_horizon:
+                    assert not e.reset_boundary["initial_inserted"] and last["inserted"] and e.final_info["natural_last"]
+                else:
+                    row.update(env.hold_after_success())
         stats.append(row)
         if before:
             controls.extend(pose_controls(e, models, before, renderer))
