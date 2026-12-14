@@ -83,17 +83,17 @@ def memory_at(encoder,d,t,history,features):
     return memory
 
 
-def advance(renderer,encoder,decoder,d,t,pose,features,history,*,details=None,hold=False):
+def advance(renderer,encoder,decoder,d,t,pose,features,history,*,details=None,hold=False,fixed=False):
     if not d['available'][t].all():
         return None,'missing_image'
-    if t==0 and (not len(d['initial_pose']) or not d['observed'][0].any()):
+    if t==0 and not fixed and (not len(d['initial_pose']) or not d['observed'][0].any()):
         return None,'initial_no_evidence'
     with region("encoder"):
         memory=memory_at(encoder,d,t,history,features)
     if details is not None:
         details['memory']=memory
     dev=memory.device
-    if t==0:
+    if t==0 and not fixed:
         with region("two_refinements"):
             path,s,_=two_passes(renderer,decoder,memory,d,0,as_tensor(d['initial_pose'],dev),d['initial_mask'])
         if details is not None:
@@ -108,7 +108,7 @@ def advance(renderer,encoder,decoder,d,t,pose,features,history,*,details=None,ho
     masks,ok=render_masks(renderer,pose.detach().cpu().double().numpy(),d,t)
     if not ok[0]:
         return None,'illegal_prior'
-    if hold:
+    if hold or fixed:
         # The same causal Memory and current-frame prior check have already run.
         return pose,'ok'
     # Same signed full-field mask channels as initialization. No ranking for a single prior.

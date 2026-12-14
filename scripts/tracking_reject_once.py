@@ -20,11 +20,11 @@ def load(folder, seed):
         return {k: f[k] for k in f.files if k != "label_sdf_m"}
 
 
-def check_control(actor, a):
+def check_control(actor, a, source="predicted"):
     from frozen_adaptation_results import control_checks
     from frozen_pose_source import policy, poses
 
-    pose, _ = control_checks(a, "predicted", False)
+    pose, _ = control_checks(a, source, False)
     low, ref = poses(a)
     inputs, mean = policy(actor, low[:-1], ref[:-1], pose)
     np.testing.assert_allclose(inputs, a["actor_input"], atol=1e-4, rtol=1e-6)

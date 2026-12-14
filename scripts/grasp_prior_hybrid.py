@@ -18,9 +18,21 @@ PAIRS = ("AB", "BC", "CD", "CE", "BE")
 TOL = 1e-6
 
 
-def calibration(nom):
+def mean_pose(hs):
     from scipy.spatial.transform import Rotation
 
+    rotations = rot(hs)
+    mean = rotations.mean()
+    for _ in range(50):
+        step = (rotations * mean.inv()).as_rotvec().mean(0)
+        if np.linalg.norm(step) < 1e-13:
+            break
+        mean = Rotation.from_rotvec(step) * mean
+    assert np.linalg.norm((rotations * mean.inv()).as_rotvec().mean(0)) < 1e-12
+    return np.r_[hs[:, :3].mean(0), np.roll(mean.as_quat(), 1)]
+
+
+def calibration(nom):
     hs, idx = [], []
     for src in ("frames", "expanded_raw"):
         with np.load(CACHE / "first-pose" / (src + ".npz")) as f:
@@ -30,15 +42,7 @@ def calibration(nom):
             idx.extend(map(int, f["episode"][use]))
     assert idx == [*range(12), *range(16, 52)]
     hs = np.stack(hs)
-    rotations = rot(hs)
-    mean = rotations.mean()
-    for _ in range(50):
-        step = (rotations * mean.inv()).as_rotvec().mean(0)
-        if np.linalg.norm(step) < 1e-13:
-            break
-        mean = Rotation.from_rotvec(step) * mean
-    assert np.linalg.norm((rotations * mean.inv()).as_rotvec().mean(0)) < 1e-12
-    cal = np.r_[hs[:, :3].mean(0), np.roll(mean.as_quat(), 1)]
+    cal = mean_pose(hs)
     (OUT / "calibration.json").write_text(
         json.dumps(
             {

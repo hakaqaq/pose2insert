@@ -186,7 +186,7 @@ def started(mode, root=OUT, seeds=SEEDS):
     return records
 
 
-def run_serial(root=OUT, modes=MODES, seeds=SEEDS):
+def run_serial(root=OUT, modes=MODES, seeds=SEEDS, controls=None):
     # The flushed pre-reset marker reserves a seed even if the process dies before writing its NPZ.
     with (root / "manifest.json").open() as stream:
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -199,7 +199,7 @@ def run_serial(root=OUT, modes=MODES, seeds=SEEDS):
             if todo:
                 out = root / mode / str(todo[0])
                 print("RUN", mode, todo, flush=True)
-                evaluate(SOURCE, out, args, todo, "predicted")
+                evaluate(SOURCE, out, args, todo, controls[mode] if controls else "predicted")
                 assert set(started(mode, root, seeds)) == set(seeds)
         print("FINISHED", flush=True)
 

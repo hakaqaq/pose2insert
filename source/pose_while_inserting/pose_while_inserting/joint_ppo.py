@@ -498,16 +498,20 @@ def relocalize_once(renderer, library, frame, prior, proposal, status, event, ti
 
 
 @torch.no_grad()
-def collect(env, models, renderer, library, extractor, bg, seed, limit, deterministic, *, initial_only=False, batched_retrieval=True, reserve_action=None, policy_boundary=None, stage=None, pose_ablation=None, control_pose_source=None, frozen_control=None, reject_near_once=False, relocalize_near_once=False, pose_update_mode=None):
+def collect(env, models, renderer, library, extractor, bg, seed, limit, deterministic, *, initial_only=False, batched_retrieval=True, reserve_action=None, policy_boundary=None, stage=None, pose_ablation=None, control_pose_source=None, frozen_control=None, reject_near_once=False, relocalize_near_once=False, pose_update_mode=None, fixed_prior=None):
     from .ws_observation import UnloadedReferenceError
     if control_pose_source is not None and not (
             deterministic and pose_ablation in ("privileged_actor", "joint_tactile", "frozen_adaptation") and not policy_boundary
-            and not reserve_action and control_pose_source in ("gt", "predicted")):
+            and not reserve_action and control_pose_source in ("gt", "predicted", "fixed_prior")):
         raise ValueError("Explicit pose source requires frozen privileged policy evaluation")
     if frozen_control:
         assert policy_boundary and not deterministic and not pose_ablation and control_pose_source is None
         control_pose_source = frozen_control
-    privileged = control_pose_source == 'gt' or (pose_ablation == 'privileged_actor' and control_pose_source != 'predicted')
+    fixed = pose_update_mode == "fixed_prior"
+    hold = pose_update_mode in ("hold", "tactile_initial_hold")
+    if fixed != (fixed_prior is not None) or fixed != (control_pose_source == "fixed_prior"):
+        raise ValueError("Fixed evaluation requires a locked pose and explicit source")
+    privileged = control_pose_source == 'gt' or (pose_ablation == 'privileged_actor' and not control_pose_source)
     if pose_ablation and not privileged and (not deterministic or policy_boundary or reserve_action):
         raise ValueError("Pose ablation is evaluation-only")
     wall_start = perf_counter()
@@ -522,12 +526,14 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
         e.control_pose_source = control_pose_source
         e.pose_candidates = []
     if pose_update_mode:
-        if pose_update_mode not in ("tracking", "hold") or (pose_update_mode == "hold" and not relocalize_near_once):
-            raise ValueError("Expected tracking or hold with single relocalization")
+        if (pose_update_mode not in ("tracking", "hold", "fixed_prior", "tactile_initial_hold")
+                or (pose_update_mode == "hold" and not relocalize_near_once)
+                or (pose_update_mode in ("fixed_prior", "tactile_initial_hold") and relocalize_near_once)):
+            raise ValueError("Incompatible evaluation pose update and recovery modes")
         e.pose_update_mode = pose_update_mode
         e.pose_source, e.decoder_calls = [], []
     if relocalize_near_once or pose_update_mode:
-        if not (deterministic and control_pose_source == "predicted" and pose_ablation == "privileged_actor"
+        if not (deterministic and control_pose_source in ("predicted", "fixed_prior") and pose_ablation == "privileged_actor"
                 and not reject_near_once and env.inserted_at_horizon and not env.oracle_control):
             raise ValueError("Relocalization requires frozen predicted source evaluation")
         if relocalize_near_once:
@@ -563,7 +569,7 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
         e.reset_boundary = env.boundary
     e.start_distance = env.last_distance
     features = {}
-    pose = None
+    pose = as_tensor([fixed_prior], device) if fixed else None
     e.init_id = -1
     for t in range(limit + 1):
         if stage:
@@ -583,7 +589,7 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
             e.forward_ms.append(e.sense_ms[-1])
             e.transitions[-1]["next_value"] = 0.
             break
-        if t == 0 and not privileged and (not control_pose_source or d["available"][t].all()):
+        if t == 0 and not fixed and not privileged and (not control_pose_source or d["available"][t].all()):
             with region("retrieve"):
                 r = retrieve_top8(
                     renderer,
@@ -608,18 +614,18 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
                 detail['memory'] = memory_at(enc, d, t, enc.cfg.history, features)
         else:
             sensor_data = d
-            if control_pose_source == "predicted":
+            if control_pose_source in ("predicted", "fixed_prior"):
                 sensor_data = {k: d[k] for k in ("images", "low", "available", "opening_m", "observed", "valid",
                                                    "joint_position_m", "reference_m", "initial_ids", "initial_pose",
                                                    "initial_mask") if k in d}
             pose, status = advance(renderer, enc, dec, sensor_data, t, pose, features, enc.cfg.history,
-                                   details=detail, hold=pose_update_mode == "hold")
+                                   details=detail, hold=hold, fixed=fixed)
         if control_pose_source:
-            proposal = None if pose_update_mode == "hold" and t else pose
+            proposal = None if fixed or (hold and t) else pose
             e.pose_candidates.append(proposal[0].cpu().numpy().copy() if proposal is not None else np.full(7, np.nan))
         if pose_update_mode:
             e.decoder_calls.append(detail.get("decoder_calls", 0))
-            source = "initialization" if t == 0 else ("hold" if pose_update_mode == "hold" else "decoder_update")
+            source = "fixed_prior" if fixed else ("initialization" if t == 0 else ("hold" if hold else "decoder_update"))
         if status in ("illegal_prior", "illegal_update"):
             failed = prior if status == "illegal_prior" else pose
             status += (
@@ -1493,7 +1499,7 @@ def summarize_previous_rounds():
     csvout("prior_rounds.csv", rows)
 
 
-def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, reject_near_once=False, relocalize_near_once=False, pose_update_mode=None, execution_comparison=False, training_paths=None):
+def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, reject_near_once=False, relocalize_near_once=False, pose_update_mode=None, fixed_prior=None, execution_comparison=False, training_paths=None):
     global CACHE
     mode = mode.removeprefix("hybrid-")
     original = JOINT_CACHE / env.experiment
@@ -1728,7 +1734,7 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, reject_n
             print("EVAL_ATTEMPT", seed, flush=True)
         e = collect(env, models, renderer, library, extractor, bg, seed, env.cfg.horizon - 1, True,
                     pose_ablation=pose_ablation if evaluation else None, control_pose_source=control_pose_source,
-                    reject_near_once=reject_near_once, relocalize_near_once=relocalize_near_once, pose_update_mode=pose_update_mode)
+                    reject_near_once=reject_near_once, relocalize_near_once=relocalize_near_once, pose_update_mode=pose_update_mode, fixed_prior=fixed_prior)
         e.save("eval")
         row = episode_stats(e, "eval")
         if evaluation and control_pose_source:

@@ -164,7 +164,7 @@ def exercise(app, sim_ctx, robot, socket, plug, steps, unified_com=False):
     print("FR3_OK", flush=True)
 
 
-def run_scene(app, steps, device, *, action_profile="tcp-centric", xense=False, grasp=False, insert=False, touch=False, observe=False, rgb=False, mask_clip=None, reset_frames=False, sequences=False, joint_ppo=None, num_envs=None, rollout_budget=None, evaluation=None, reject_near_once=False, relocalize_near_once=False, pose_update_mode=None, progress_reward=False, reward_profile='sdf-progress', execution_mode='nominal', execution_comparison=False, training_paths=None, log_force_only=False, reset_distribution='original', zero_hold_factor='baseline', payload_probe=None, probe_external_forces=False, solver_probe=None, unified_com=False, reference_memory_check=False, success_terminal=False):
+def run_scene(app, steps, device, *, action_profile="tcp-centric", xense=False, grasp=False, insert=False, touch=False, observe=False, rgb=False, mask_clip=None, reset_frames=False, sequences=False, joint_ppo=None, num_envs=None, rollout_budget=None, evaluation=None, reject_near_once=False, relocalize_near_once=False, pose_update_mode=None, fixed_prior=None, progress_reward=False, reward_profile='sdf-progress', execution_mode='nominal', execution_comparison=False, training_paths=None, log_force_only=False, reset_distribution='original', zero_hold_factor='baseline', payload_probe=None, probe_external_forces=False, solver_probe=None, unified_com=False, reference_memory_check=False, success_terminal=False):
     zero_hold = joint_ppo == "near-hole-zero-hold"
     if zero_hold or payload_probe:
         rim = payload_probe == "rim"
@@ -298,7 +298,7 @@ def run_scene(app, steps, device, *, action_profile="tcp-centric", xense=False, 
                 else:
                     from .joint_ppo import run
                     env.fast_reset = evaluation is not None
-                    run(env, joint_ppo, evaluation=evaluation, reject_near_once=reject_near_once, relocalize_near_once=relocalize_near_once, pose_update_mode=pose_update_mode, execution_comparison=execution_comparison)
+                    run(env, joint_ppo, evaluation=evaluation, reject_near_once=reject_near_once, relocalize_near_once=relocalize_near_once, pose_update_mode=pose_update_mode, fixed_prior=fixed_prior, execution_comparison=execution_comparison)
             finally:
                 env.close()
             return
