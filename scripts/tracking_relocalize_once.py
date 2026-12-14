@@ -1,6 +1,7 @@
 """One direct CAD rescue per episode. Fixed, serial, four-seed development regression."""
 
 import argparse
+from contextlib import contextmanager
 import csv
 import fcntl
 import json
@@ -119,7 +120,8 @@ def check(j, models, renderer, library, directory, seed):
     return dict(seed=seed, input_max_diff=delta, event=event)
 
 
-def offline(stage):
+@contextmanager
+def frozen_source():
     import torch
     from pose_while_inserting import joint_ppo as j
     from pose_while_inserting.task_checkpoint import validate_round, verify_equal
@@ -140,15 +142,20 @@ def offline(stage):
         model.eval().requires_grad_(False)
     renderer = j.CandidateRenderer("cuda")
     with torch.no_grad():
+        yield j, models, renderer, m
+    for k, model in models.items():
+        assert not model.training and all(not p.requires_grad and p.grad is None for p in model.parameters())
+        verify_equal(w[k], model.state_dict())
+
+
+def offline(stage):
+    with frozen_source() as (j, models, renderer, m):
         if stage == "check":
             library = np.load(Path(j.__file__).with_name("data") / "inhand_00015.npz")["poses"]
             assert len(library) == 2528
             checks = [check(j, models, renderer, library, d, s) for d, s in ((REJECT, 1971434), (BASE, 1971437))]
         else:
             summarize(j, models, renderer)
-    for k, model in models.items():
-        assert not model.training and all(not p.requires_grad and p.grad is None for p in model.parameters())
-        verify_equal(w[k], model.state_dict())
     if stage == "check":
         manifest = dict(
             source=str(SOURCE),
@@ -168,32 +175,32 @@ def offline(stage):
     print("VERIFIED", stage, flush=True)
 
 
-def started(mode):
+def started(mode, root=OUT, seeds=SEEDS):
     records = {}
-    for log in sorted((OUT / mode).glob("*/evaluation.log")):
+    for log in sorted((root / mode).glob("*/evaluation.log")):
         for line in log.read_text(errors="replace").splitlines():
             if line.startswith("EVAL_ATTEMPT "):
                 seed = int(line.split()[1])
-                assert seed in SEEDS and seed not in records
+                assert seed in seeds and seed not in records
                 records[seed] = log.parent
     return records
 
 
-def run_serial():
+def run_serial(root=OUT, modes=MODES, seeds=SEEDS):
     # The flushed pre-reset marker reserves a seed even if the process dies before writing its NPZ.
-    with (OUT / "manifest.json").open() as stream:
+    with (root / "manifest.json").open() as stream:
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         m = json.load(stream)
-        assert m["order"] == ORDER and m["modes"] == MODES and m["frozen_state_verified"]
+        assert m["order"] == [[k, s] for k in modes for s in seeds] and m["modes"] == modes and m["frozen_state_verified"]
         assert m["source_sha256"] == load_manifest()["source_sha256"]
-        for mode, args in MODES.items():
-            seen = started(mode)
-            todo = [s for s in SEEDS if s not in seen]
+        for mode, args in modes.items():
+            seen = started(mode, root, seeds)
+            todo = [s for s in seeds if s not in seen]
             if todo:
-                out = OUT / mode / str(todo[0])
+                out = root / mode / str(todo[0])
                 print("RUN", mode, todo, flush=True)
                 evaluate(SOURCE, out, args, todo, "predicted")
-                assert set(started(mode)) == set(SEEDS)
+                assert set(started(mode, root, seeds)) == set(seeds)
         print("FINISHED", flush=True)
 
 
@@ -276,8 +283,8 @@ def event_details(j, models, renderer, surface, seed, a, event):
         np.testing.assert_array_equal(a["online_pose"][t], event["selected"])
     else:
         assert t == n and a["pose_status"][t] == event["status"]
-    replay = verify_history(j, models, renderer, a, t)
-    assert replay < 1e-6
+    replay = None if str(a.get("pose_update_mode")) == "hold" else verify_history(j, models, renderer, a, t)
+    assert replay is None or replay < 1e-6
     info = dict(
         event,
         seed=seed,

@@ -341,6 +341,10 @@ class Episode:
             if self.relocalization:
                 raw[self.relocalization["index"]] = self.relocalization["status"]
             fields.update(proposal_status=raw, relocalization=json.dumps(self.relocalization))
+        if hasattr(self, "pose_update_mode"):
+            fields.setdefault("proposal_status", self.status)
+            fields.update(pose_update_mode=self.pose_update_mode, pose_source=self.pose_source,
+                          decoder_calls=self.decoder_calls)
         fields["action_profile"] = self.action_profile
         if tr and "policy_action" in tr[0]:
             for k in ("policy_action","executed_tcp_action","effective_plug_action","command_lever_F","action_alpha","tcp_target_F"):
@@ -494,7 +498,7 @@ def relocalize_once(renderer, library, frame, prior, proposal, status, event, ti
 
 
 @torch.no_grad()
-def collect(env, models, renderer, library, extractor, bg, seed, limit, deterministic, *, initial_only=False, batched_retrieval=True, reserve_action=None, policy_boundary=None, stage=None, pose_ablation=None, control_pose_source=None, frozen_control=None, reject_near_once=False, relocalize_near_once=False):
+def collect(env, models, renderer, library, extractor, bg, seed, limit, deterministic, *, initial_only=False, batched_retrieval=True, reserve_action=None, policy_boundary=None, stage=None, pose_ablation=None, control_pose_source=None, frozen_control=None, reject_near_once=False, relocalize_near_once=False, pose_update_mode=None):
     from .ws_observation import UnloadedReferenceError
     if control_pose_source is not None and not (
             deterministic and pose_ablation in ("privileged_actor", "joint_tactile", "frozen_adaptation") and not policy_boundary
@@ -517,11 +521,17 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
     if control_pose_source:
         e.control_pose_source = control_pose_source
         e.pose_candidates = []
-    if relocalize_near_once:
+    if pose_update_mode:
+        if pose_update_mode not in ("tracking", "hold") or (pose_update_mode == "hold" and not relocalize_near_once):
+            raise ValueError("Expected tracking or hold with single relocalization")
+        e.pose_update_mode = pose_update_mode
+        e.pose_source, e.decoder_calls = [], []
+    if relocalize_near_once or pose_update_mode:
         if not (deterministic and control_pose_source == "predicted" and pose_ablation == "privileged_actor"
                 and not reject_near_once and env.inserted_at_horizon and not env.oracle_control):
             raise ValueError("Relocalization requires frozen predicted source evaluation")
-        e.relocalization = {}
+        if relocalize_near_once:
+            e.relocalization = {}
     if reject_near_once:
         if not (deterministic and control_pose_source == "predicted" and pose_ablation == "privileged_actor"
                 and not getattr(env, "oracle_control", None)):
@@ -564,6 +574,9 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
         if env.success_terminal and t and e.transitions[-1]["terminated"]:
             # Snapshot the terminating substep, including RGB. No subsequent Actor call or bootstrap.
             e.status.append("terminal")
+            if pose_update_mode:
+                e.pose_source.append("unused")
+                e.decoder_calls.append(0)
             e.online_pose.append(np.full(7, np.nan) if control_pose_source else d["label_pose"][t].copy())
             if control_pose_source:
                 e.pose_candidates.append(np.full(7, np.nan))
@@ -599,9 +612,14 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
                 sensor_data = {k: d[k] for k in ("images", "low", "available", "opening_m", "observed", "valid",
                                                    "joint_position_m", "reference_m", "initial_ids", "initial_pose",
                                                    "initial_mask") if k in d}
-            pose, status = advance(renderer, enc, dec, sensor_data, t, pose, features, enc.cfg.history, details=detail)
+            pose, status = advance(renderer, enc, dec, sensor_data, t, pose, features, enc.cfg.history,
+                                   details=detail, hold=pose_update_mode == "hold")
         if control_pose_source:
-            e.pose_candidates.append(pose[0].cpu().numpy().copy() if pose is not None else np.full(7, np.nan))
+            proposal = None if pose_update_mode == "hold" and t else pose
+            e.pose_candidates.append(proposal[0].cpu().numpy().copy() if proposal is not None else np.full(7, np.nan))
+        if pose_update_mode:
+            e.decoder_calls.append(detail.get("decoder_calls", 0))
+            source = "initialization" if t == 0 else ("hold" if pose_update_mode == "hold" else "decoder_update")
         if status in ("illegal_prior", "illegal_update"):
             failed = prior if status == "illegal_prior" else pose
             status += (
@@ -623,6 +641,9 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
                                            batched=batched_retrieval)
             if e.relocalization:
                 print("TRACKING_RELOCALIZE", seed, json.dumps(e.relocalization), flush=True)
+                source = "relocalization"
+        if pose_update_mode:
+            e.pose_source.append(source if status == "ok" else "unused")
         if reject_near_once:
             # pose_candidates already holds the unmodified output. Only the accepted pose
             # goes to the Actor, lever calculation and the next advance() call.
@@ -1472,7 +1493,7 @@ def summarize_previous_rounds():
     csvout("prior_rounds.csv", rows)
 
 
-def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, reject_near_once=False, relocalize_near_once=False, execution_comparison=False, training_paths=None):
+def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, reject_near_once=False, relocalize_near_once=False, pose_update_mode=None, execution_comparison=False, training_paths=None):
     global CACHE
     mode = mode.removeprefix("hybrid-")
     original = JOINT_CACHE / env.experiment
@@ -1707,7 +1728,7 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, reject_n
             print("EVAL_ATTEMPT", seed, flush=True)
         e = collect(env, models, renderer, library, extractor, bg, seed, env.cfg.horizon - 1, True,
                     pose_ablation=pose_ablation if evaluation else None, control_pose_source=control_pose_source,
-                    reject_near_once=reject_near_once, relocalize_near_once=relocalize_near_once)
+                    reject_near_once=reject_near_once, relocalize_near_once=relocalize_near_once, pose_update_mode=pose_update_mode)
         e.save("eval")
         row = episode_stats(e, "eval")
         if evaluation and control_pose_source:
@@ -1716,6 +1737,8 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, reject_n
                 assert not model.training and all(not p.requires_grad and p.grad is None for p in model.parameters())
                 verify_equal(weights[key], model.state_dict())
             row.update(frozen_state_verified=True)
+        if pose_update_mode:
+            row.update(pose_update_mode=pose_update_mode, decoder_calls=sum(e.decoder_calls))
         if reject_near_once:
             row.update(reject_near_once=True, reject_at=e.reject_at, rejections=int(e.reject_at >= 0))
         if relocalize_near_once:

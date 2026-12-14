@@ -83,7 +83,7 @@ def memory_at(encoder,d,t,history,features):
     return memory
 
 
-def advance(renderer,encoder,decoder,d,t,pose,features,history,*,details=None):
+def advance(renderer,encoder,decoder,d,t,pose,features,history,*,details=None,hold=False):
     if not d['available'][t].all():
         return None,'missing_image'
     if t==0 and (not len(d['initial_pose']) or not d['observed'][0].any()):
@@ -96,6 +96,8 @@ def advance(renderer,encoder,decoder,d,t,pose,features,history,*,details=None):
     if t==0:
         with region("two_refinements"):
             path,s,_=two_passes(renderer,decoder,memory,d,0,as_tensor(d['initial_pose'],dev),d['initial_mask'])
+        if details is not None:
+            details['decoder_calls']=2
         usable=np.flatnonzero(np.isfinite(s['cost']))
         if not len(usable):
             return None,'initial_illegal'
@@ -106,6 +108,9 @@ def advance(renderer,encoder,decoder,d,t,pose,features,history,*,details=None):
     masks,ok=render_masks(renderer,pose.detach().cpu().double().numpy(),d,t)
     if not ok[0]:
         return None,'illegal_prior'
+    if hold:
+        # The same causal Memory and current-frame prior check have already run.
+        return pose,'ok'
     # Same signed full-field mask channels as initialization. No ranking for a single prior.
     valid=d['valid'][t]
     obs=d['observed'][t] & valid
@@ -114,6 +119,8 @@ def advance(renderer,encoder,decoder,d,t,pose,features,history,*,details=None):
     channels=np.concatenate((pair,(pair[:,0]-pair[:,1])[:,None]),axis=1)
     with region("decoder"):
         output=decoder(memory,as_tensor(channels[None],dev),pose,as_tensor(d['opening_m'][t:t+1],dev))
+    if details is not None:
+        details['decoder_calls']=1
     _,legal=render_masks(renderer,output.detach().cpu().double().numpy(),d,t)
     return output, 'ok' if legal[0] else 'illegal_update'
 
