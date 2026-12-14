@@ -37,7 +37,9 @@ def run_batches(
     regression = not training and n == 4
     if not training:
         rounds, batch = (2, 8 * n) if regression else (1, 16 * n)
-    cfg = replace(cfg, batch=batch, rounds=rounds, seed=80001)
+    frozen_control = training_paths[7] if training_paths and len(training_paths)>7 else None
+    seed = saved["config"]["seed"] if frozen_control else 80001
+    cfg = replace(cfg, batch=batch, rounds=rounds, seed=seed)
     mixed = slots[0].reset_distribution == "mixed"
     easy = slots[0].reset_distribution == "success_neighborhood"
     target_kl = .01 if mixed or easy or slots[0].success_terminal else None
@@ -49,7 +51,7 @@ def run_batches(
     bridge_budget_50 = bool(training_paths and len(training_paths) > 5 and training_paths[5])
     joint_tactile = bool(training_paths and len(training_paths) > 6 and training_paths[6])
     if progress:
-        round_limit = 60 if joint_tactile else 30 if privileged and slots[0].inserted_at_horizon else 50 if bridge_budget_50 else 20
+        round_limit = 40 if frozen_control else 60 if joint_tactile else 30 if privileged and slots[0].inserted_at_horizon else 50 if bridge_budget_50 else 20
         if n != 64 or not training or rounds > round_limit:
             raise ValueError(f"Progress experiment requires 64 slots and at most {round_limit} rounds")
         if not json.loads((p.JOINT_CACHE / slots[0].reward.experiment / "reward-check.json").read_text())["passed"]:
@@ -69,6 +71,25 @@ def run_batches(
         raise FileExistsError(f"Use --resume to continue {destination}")
     if saved is None:
         saved = torch.load(destination if resume_saved else p.JOINT_CACHE / source, map_location=dev, weights_only=True)
+    if bool(frozen_control) != ("adaptation" in saved):
+        raise ValueError("Expected matching frozen control mode")
+    if frozen_control:
+        from .task_checkpoint import validate_round, perception_digest, verify_equal
+        import hashlib
+        validate_round(saved, saved["round"])
+        adaptation = saved["adaptation"]
+        origin = Path(saved["source"])
+        if (not resume_saved or rounds != 40 or saved["control_pose_source"] != frozen_control
+                or saved["execution"] != dict(online=online, fragments=fragments)
+                or hashlib.sha256(origin.read_bytes()).hexdigest() != adaptation["source_sha256"]):
+            raise ValueError("Incompatible frozen adaptation checkpoint")
+        baseline = torch.load(origin, map_location="cpu", weights_only=True)
+        assert perception_digest(baseline) == adaptation["perception_sha256"]
+        assert baseline["update_schedule"] == saved["update_schedule"]
+        assert baseline["config"] | dict(seed=seed, rounds=40) == saved["config"]
+        if saved["round"] == 30:
+            for key in ("actor", "critic", "joint_optimizer", "value_optimizer"):
+                verify_equal(baseline[key], saved[key])
     if any(env.action_profile != saved.get("action_profile", "tcp-centric") for env in slots):
         raise ValueError("Training action profile differs from checkpoint")
     models[2].set_observation_profile(saved.get("actor_observation_profile", "legacy"))
@@ -138,7 +159,7 @@ def run_batches(
     warm_start = progress and not resume_saved and not fork
     for k, m in zip(("encoder", "decoder", "actor", "critic"), models[:3] if warm_start and not training_paths else models):
         m.load_state_dict(saved[k])
-    if privileged:
+    if privileged or frozen_control:
         for module in models[:2]:
             module.requires_grad_(False).eval()
     if joint_tactile:
@@ -152,6 +173,15 @@ def run_batches(
         rng.bit_generator.state = saved["numpy_rng"]
         torch.set_rng_state(saved["torch_rng"].cpu())
         torch.cuda.set_rng_state(saved["cuda_rng"].cpu(), dev)
+    if frozen_control:
+        for name, model in zip(("encoder", "decoder", "actor", "critic"), models):
+            verify_equal(model.state_dict(), saved[name])
+        for key, opt in zip(("joint_optimizer", "value_optimizer"), opts):
+            verify_equal(opt.state_dict(), saved[key])
+        verify_equal(rng.bit_generator.state, saved["numpy_rng"])
+        verify_equal(torch.get_rng_state(), saved["torch_rng"])
+        verify_equal(torch.cuda.get_rng_state(dev), saved["cuda_rng"])
+        print("FROZEN_RESUME_VERIFIED", completed, frozen_control, adaptation, flush=True)
     print(
         "FAST_SOURCE",
         str(destination.resolve()) if resume_saved else str(p.JOINT_CACHE / source),
@@ -253,6 +283,8 @@ def run_batches(
 
         if resume_rng is not None:
             env.action_rng.set_state(resume_rng[i].cpu())
+            if frozen_control:
+                verify_equal(env.action_rng.get_state(), resume_rng[i])
 
         def reserve(t):
             nonlocal issued
@@ -303,11 +335,11 @@ def run_batches(
                 env.cfg.horizon - 1,
                 False,
                 pose_ablation='privileged_actor' if privileged else None,
-                policy_boundary=boundary,
+                policy_boundary=boundary, frozen_control=frozen_control,
                 reserve_action=reserve,
                 stage=partial(stage, i),
             )
-            if not ep.transitions and ep.init_id < 0:
+            if not ep.transitions and (ep.init_id < 0 or frozen_control):
                 record(i, ep, getattr(ep, "reset_error", ep.reason))
                 attempts += 1
                 if attempts >= 3:
@@ -460,12 +492,21 @@ def run_batches(
                     gradient_probe=False,
                     prefix_width=online,
                     fragment_width=fragments, target_kl=target_kl,
-                    timing=clock, privileged=privileged, schedule=schedule,
+                    timing=clock, privileged=privileged, schedule=schedule, frozen_control=frozen_control,
                 )
             slots[0].sdf.cpu()
             torch.cuda.synchronize()
             duration = perf_counter() - collected
             assert result["actions"] == actual
+            if frozen_control:
+                for name, module in zip(("encoder","decoder"), models[:2]):
+                    assert not any(m.training for m in module.modules())
+                    assert all(not v.requires_grad and v.grad is None and v not in opts[0].state
+                               for v in module.parameters())
+                    verify_equal(module.state_dict(), baseline[name])
+                assert result["d_actor"] > 0 and result["d_critic"] > 0
+                result.update(perception_verified=True, perception_trainable=False,
+                              control_pose_source=frozen_control, perception_adam_steps=0)
             clock.use("save")
             old_actions += actual
             assert sum(history_counts.values()) == actual
@@ -501,8 +542,12 @@ def run_batches(
             if slots[0].action_profile == "plug-centric":
                 fields = ("policy_action", "executed_tcp_action", "effective_plug_action", "pre", "logp",
                           "action_alpha", "command_lever_F", "tcp_target_F", "old_mean")
-                if joint_tactile:
+                if joint_tactile or frozen_control:
                     fields += ("behavior_pose",)
+                if frozen_control:
+                    fields += ("actor_input", "old_log_std", "terminated", "truncated", "next_value",
+                               "reward", "value", "ret", "adv", "inserted", "natural_last",
+                               "success_event", "substeps", "first_capture_reward", "lip_N", "hand_N")
                 if slots[0].reward_profile in ("joint-alignment", "inserted-at-horizon"):
                     fields += ("initial_aligned", "first_joint_alignment_reward", "alignment_step", "alignment_physics",
                                "alignment_z_m","alignment_xy_m","alignment_angle_rad","left_alignment",
@@ -510,6 +555,8 @@ def run_batches(
                 trace = {k: np.asarray([t[k] for t in transitions]) for k in fields}
                 index = [(e.slot, e.seed, j, e.d["physics_step"][j]) for e in segments
                          for j in range(e.update_start, len(e.transitions))]
+                if frozen_control:
+                    trace.update(adaptation_trace(segments, frozen_control))
                 np.savez_compressed(p.CACHE / f"action_round_{local_round:02d}.npz",
                                     slot_seed_action_physics=np.asarray(index), **trace)
                 alpha = trace["action_alpha"]
@@ -518,7 +565,7 @@ def run_batches(
             err_sum = valid_pose = 0
             for e in segments:
                 for t in range(e.update_start, len(e.transitions)):
-                    if not privileged and e.status[t] == "ok":
+                    if not privileged and frozen_control != "gt" and e.status[t] == "ok":
                         mm, rad = p.pose_errors(np.asarray(e.online_pose[t], dtype=float)[None], e.d["label_pose"][t])
                         err_sum += float(1000 * np.hypot(mm[0], p.GRIP_Z * rad[0]))
                         valid_pose += 1
@@ -531,7 +578,7 @@ def run_batches(
                 precise_success=sum(t.get("success_event", bool(t["success_reward"])) for t in transitions),
                 dense_weighted=sum(t["dense_reward_weighted"] for t in transitions),
                 total_reward=sum(t["reward"] for t in transitions),
-                success_terminal=slots[0].success_terminal, privileged_actor=privileged, online_pose_valid=None if privileged else valid_pose, online_pose_D_mm=err_sum / valid_pose if valid_pose else None,
+                success_terminal=slots[0].success_terminal, privileged_actor=privileged, online_pose_valid=None if privileged or frozen_control == "gt" else valid_pose, online_pose_D_mm=err_sum / valid_pose if valid_pose else None,
             )
             if slots[0].inserted_at_horizon:
                 summary["inserted_success"] = summary.pop("precise_success")
@@ -652,6 +699,10 @@ def run_batches(
                     value_optimizer=opts[1].state_dict(),
                     **{k: m.state_dict() for k, m in shared.items()},
                 )
+                if frozen_control:
+                    state.update(control_pose_source=frozen_control, perception_trainable=False,
+                                 adaptation=dict(adaptation, rounds=local_round-30,
+                                                 actions=old_actions-baseline["cumulative_actions"]))
                 ckpt = p.CACHE / f"round_{local_round:02d}.pt"
                 if task_round:
                     from .task_checkpoint import save_round
@@ -691,3 +742,17 @@ def run_batches(
             if not worker.dead:
                 worker.throw(gr.GreenletExit)
         (p.CACHE / "resets.json").write_text(json.dumps(resets))
+
+def adaptation_trace(segments, control):
+    """Flatten matching pre-action observations in transition order, including resumed segments."""
+    rows = [(e,t) for e in segments for t in range(e.update_start, len(e.transitions))]
+    low = torch.cat([e.d["low"][e.update_start:len(e.transitions)] for e in segments]).cpu().numpy()
+    trace = {k: np.stack([e.d[k][t] for e,t in rows])
+             for k in ("reference_error", "previous_action", "label_pose", "label_T_F_TCP")}
+    trace.update(low=low, control_pose_source=np.asarray([control]*len(rows)),
+                 pose_status=np.asarray([e.status[t] for e,t in rows]),
+                 next_pose_status=np.asarray([e.status[t+1] for e,t in rows]),
+                 next_previous_action=np.stack([e.d["previous_action"][t+1] for e,t in rows]),
+                 next_physics_step=np.asarray([e.d["physics_step"][t+1] for e,t in rows]))
+    np.testing.assert_array_equal(low[:,15:21], trace["previous_action"])
+    return trace

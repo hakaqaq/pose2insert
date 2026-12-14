@@ -265,3 +265,7 @@ X 与其他五个自由度的候选交叉配对训练已完成。入口 scripts/
 原孔口末帧插入联合训练用 `bash scripts/train_inserted_joint.sh`。独立目录 `tactile-near-hole-inserted-joint30-v1`，累计 31–60。恢复使用本分支 joint.pt。成功以原孔口未插入交接、安全自然末帧 inserted 为准；保留历史严格 Bridge 路径。两类成功数分别存储。
 
 原孔口 GT 从零训练与历史 round_30 分叉分目录。入口为 `bash scripts/train_inserted_joint.sh --gt-from-zero`，权重从 round_00 起编号，新建 Actor/Critic 和空 Adam，累计到 round_30 停止，然后评估四个固定原孔口 seed。
+
+原孔口冻结感知适应 `tactile-near-hole-frozen-perception-v1` 已完成。仅在 18D、Plug-centric、原孔口、inserted-at-horizon 的受限续训入口使用 `--frozen-control gt|predicted`。二者只更新 Actor/Critic，预测分支从同帧在线预测构造行为输入与力臂，跨 PPO 更新保留真实触觉历史和跟踪缓存。与历史 `--joint-tactile` 感知反传分开。评估默认采用分支训练来源，显式 `--control-pose-source predicted` 用于将 GT 续训权重也置于在线预测下。不要将旧估计容差加回成功判定。
+
+源为 `oracle-near-hole-inserted-from-zero-v1/round_30.pt`，适应种子 2400001、4400001，各自 gt 和 predicted 两支均保留第 30–40 轮。新增正式采集 165,165 动作，感知全程冻结。旧 21001–21004 源 GT 与源预测均 4/4。新 1971430–1971445 源 GT 成功 14/16，源预测 12/16。两组第 40 轮统一预测控制，GT 续训和预测适应分别同为 12/16、同为 13/16，每组合法交接均为 14。未显示预测适应相对额外训练的净成功率优势。保留原基线。复现入口 `python scripts/frozen_adaptation.py init`（仅新目录）、`prepare`、`regression`、`all`，可分别运行 `train` 和 `test`，离线汇总 `python scripts/frozen_adaptation_results.py`。逐 seed 及首批验证重试边界见 README。

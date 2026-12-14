@@ -6,6 +6,32 @@ from tempfile import NamedTemporaryFile
 import torch
 
 
+def verify_equal(left, right):
+    """Exact checkpoint comparison, ignoring storage device."""
+    if isinstance(left, dict):
+        assert left.keys() == right.keys()
+        for key in left:
+            verify_equal(left[key], right[key])
+    elif isinstance(left, (list, tuple)):
+        assert len(left) == len(right)
+        for a, b in zip(left, right):
+            verify_equal(a, b)
+    elif torch.is_tensor(left):
+        assert left.dtype == right.dtype and torch.equal(left.cpu(), right.cpu())
+    else:
+        assert left == right
+
+
+def perception_digest(state):
+    import hashlib
+    h = hashlib.sha256()
+    for name in ("encoder", "decoder"):
+        for key, tensor in state[name].items():
+            h.update(f"{name}.{key}:{tensor.shape}:{tensor.dtype}".encode())
+            h.update(tensor.detach().cpu().contiguous().numpy().tobytes())
+    return h.hexdigest()
+
+
 def validate_round(state, number):
     def require(ok, message):
         if not ok:
@@ -22,6 +48,21 @@ def validate_round(state, number):
             and state["critic"]["state.0.weight"].shape == (256, 49), "input layers")
     for key in ("actor", "critic", "encoder", "decoder"):
         require(state[key] and all(torch.is_tensor(t) for t in state[key].values()), key)
+    if "adaptation" in state:
+        meta = state["adaptation"]
+        require(state["control_pose_source"] in ("gt", "predicted")
+                and not state["privileged_actor"] and not state.get("joint_tactile")
+                and state["perception_trainable"] is False and width == 18
+                and state["reward_config"]["profile"] == "inserted-at-horizon"
+                and state["reset_distribution"] == "original"
+                and state["config"]["seed"] == meta["seed"]
+                and state["config"]["rounds"] == 40
+                and 30 <= number <= 40 and meta["rounds"] == number-30
+                and meta["actions"] == sum(r["actions"] for r in state["summaries"][30:]),
+                "frozen adaptation")
+        opt = state["joint_optimizer"]
+        require(all(i not in opt["state"] for i in opt["param_groups"][0]["params"]), "perception Adam")
+        require(meta["perception_sha256"] == perception_digest(state), "perception tensors")
     summaries = state["summaries"]
     require(len(summaries) == number and (number == 0 or summaries[-1]["round"] == number)
             and sum(row["actions"] for row in summaries) == state["cumulative_actions"]
@@ -64,6 +105,11 @@ def save_round(path, state):
             os.fsync(handle.fileno())
         restored = torch.load(temp, map_location="cpu", weights_only=True)
         validate_round(restored, state["round"])
+        if "adaptation" in state:
+            for k in ("actor", "critic", "encoder", "decoder", "joint_optimizer", "value_optimizer",
+                      "action_rng", "torch_rng", "cuda_rng", "numpy_rng", "next_seeds",
+                      "config", "control_pose_source", "adaptation", "update_schedule"):
+                verify_equal(restored[k], state[k])
         if restored["cumulative_actions"] != state["cumulative_actions"]:
             raise ValueError("Round-trip action count changed")
         link.symlink_to(path.name)
