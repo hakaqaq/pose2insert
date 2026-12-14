@@ -4248,3 +4248,31 @@ python -u scripts/tracking_near_plane_audit.py --output /tmp/near-plane-replay
 固定失败帧条件，对 TCP 平移和左乘旋转 Log 六轴的所有子集重渲染，按所有加入顺序的平均边际贡献分摊最小余量变化。首帧预测到提案的 Z 变化达 +2.44、+2.48 mm，对右余量仅贡献 +4.02、+3.86 µm。Rx 贡献 −423、−583 µm，Y 抵消 +158、+312 µm。这是端点几何分解。末步单独去掉 Rx 分量，几何余量变为 +6.17、+2.99 µm，未改变实际执行。成功的源预测 1971436 也有 253/254 次负 Rx，最小余量仍有 301.95 µm。负 Rx 频率不能单独判定会失跟。
 
 **恢复边界。** 结果支持累计漂移消耗余量，最后的小更新触发越界。两例上一估计渲染的左接触均为空，观测仍有 2922、1707 个接触像素。尚不能确定失配如何影响 Decoder。上一估计虽在当前帧合法，但误差已达 2.736 mm / 1.366°、2.743 mm / 0.887°。建议下一步只在两个源失败 seed 各验证一次原权重闭环，每回合仅首次提案非法且上一估计当帧复检合法时保留一次，下一帧继续原跟踪，再失效即停。记录再次失效、保护和自然末帧 inserted。本轮未部署或测试该方案，不能把当帧可保留计为插入成功。
+
+## 在线预测近裁面失跟的单次拒绝闭环验证
+
+在 RTX 4090 D 上使用上一节同一份 `oracle-near-hole-inserted-from-zero-v1/round_30.pt`，沿用 `source_predicted` 的原孔口在线预测评估。仅在显式指定 `--reject-near-once` 时启用。该开关限于冻结源策略的确定性预测评估，默认关闭。无训练或参数更新，四个模型均为 eval，每回合核对完整 state_dict 和冻结状态。保留原近裁面、标定范围、有效域、保护、奖励及 255 步自然末帧 inserted 判定。默认工作权重不变。
+
+仅首次 `illegal_update: indentation beyond near plane` 且双侧可用、位姿有限、上一估计按当前帧夹爪与 reference/valid 重渲染合法时，拒绝本次新提案，沿用上一估计执行一次动作。Actor、Plug→TCP 和下一帧跟踪共用接受位姿。真实观测历史、上一实发动作、参考状态和时钟照常推进。拒绝机会在整个回合永久消耗。缺图、非法先验、其他非法原因或再次失效均按原规则停机。GT 和接触一致性不参与接受决策。
+
+|开发 seed|历史动作数|本次动作数|拒绝次数|终止|末次边缘深度 mm|当时 inserted|自然末帧成功|
+|---|---:|---:|---:|---|---:|---|---|
+|1971434|97|182|0|illegal_prior，近裁面|22.351|是|否|
+|1971437|186|187|1|illegal_update，近裁面|22.165|否|否|
+
+**1971434 未触发。** 交接手内 GT 与历史相差 4.619 µm、0.00693°，Fixture 系 Plug 原点差 12.152 µm。前 97 个动作的预测平移最大差 1.887 mm，归一化实发 TCP 动作最大分量差 0.03288。观测 181 的右侧余量仅 +0.146 µm，开度减小 16.762 µm 后，同一位姿在观测 182 的余量为 −7.738 µm，GT 仍为 +369.561 µm。跟踪在生成新提案前已停止。多出的 85 个动作无法归因于拒绝。虽满足瞬时 inserted，未安全到达自然末帧。
+
+**1971437 仅延后一个动作。** 交接、前 186 个动作的 RGB、预测、参考误差、Plug 和 TCP 动作以及首次非法提案与旧轨迹逐项相同。观测 186（物理步 1935）右侧上一估计余量 +2.125 µm，提案 −1.919 µm。复检保留的估计误差 2.743 mm / 0.887°，左侧渲染接触为 0 像素，实测为 1707。其双侧 Dice 为 0 / 0.111，原 mask cost 3.066，同帧 GT 为 1.017。执行一次后，观测 187（物理步 1940）上一估计仍合法（+1.766 µm），新提案再次越界（−1.426 µm），按规则终止。用实际接受位姿和历史重放这两帧，提案逐项一致。
+
+两次尝试均合法交接，共 369 个动作，成功 0/2。唯一触发回合没有恢复跟踪或获得任务成功。未检验原成功回合是否无回归，也未验证新抓持泛化。未增加拒绝次数、修改 Rx 或实施重新检索。
+
+归档在 `~/.cache/pose_while_inserting/joint-ppo/tactile-near-hole-frozen-perception-v1/tracking-reject-once-v1/`。保留 manifest.json、日志、完整 NPZ、evaluation.csv、reject_events.csv、post_reject.csv、terminal_windows.csv、paired_summary.csv、时序图和 report.md。NPZ 中 `pose_candidate/proposal_status` 为原提案和原因，`online_pose/pose_status` 为实际接受结果，`prior_recheck` 仅记录额外复检，`rejected/rejection_count/reject_at` 记录事件、累计次数和零基观测下标。未接受的终止帧无控制动作。
+
+```bash
+conda activate pose2insert
+# 首次实验，check 只读源归档并在新目录写入清单，evaluate 锁定两次物理尝试，不允许重复启动
+python -u scripts/tracking_reject_once.py check
+python -u scripts/tracking_reject_once.py evaluate
+# 已有本次归档时仅离线汇总
+python -u scripts/tracking_reject_once.py report
+```

@@ -328,6 +328,14 @@ class Episode:
                                                               for i in range(self.n)]),
                           pose_candidate=np.array(self.pose_candidates),
                           actor_input=np.array([x["actor_input"] for x in tr]).reshape(-1, 18))
+        if hasattr(self, "reject_at"):
+            rejected = np.arange(self.n) == self.reject_at
+            raw = list(self.status)
+            if self.reject_at >= 0:
+                raw[self.reject_at] = self.rejected_status
+            fields.update(proposal_status=raw, prior_recheck=self.prior_recheck[:self.n],
+                          rejected=rejected, rejection_count=rejected.cumsum(), reject_at=self.reject_at,
+                          reject_near_once=True)
         fields["action_profile"] = self.action_profile
         if tr and "policy_action" in tr[0]:
             for k in ("policy_action","executed_tcp_action","effective_plug_action","command_lever_F","action_alpha","tcp_target_F"):
@@ -425,8 +433,23 @@ def alignment_command(tcp, pose, base_p, base_q):
     return torch.cat(((goal_p - base_p) / ACTION_M, quat_box_minus(goal_q, base_q) / ACTION_RAD), 1).clamp(-1, 1)
 
 
+NEAR_FAILURE = "illegal_update: indentation beyond near plane"
+
+
+def accept_tracking_update(renderer, obs, prior, proposal, status, *, enabled, used):
+    """One episode-wide exception, after advance has already consumed the current observation."""
+    if (not enabled or used or status != NEAR_FAILURE or prior is None or proposal is None
+            or not obs["available"].all() or not torch.isfinite(proposal).all() or not torch.isfinite(prior).all()):
+        return proposal, status, "not_checked"
+    check = renderer.render_contact(prior[0].cpu().double().numpy(), obs["joint_position_m"],
+                                    obs["reference_m"], obs["valid"])
+    if not check["candidate_valid"]:
+        return proposal, status, check["reason"]
+    return prior, "ok", "ok"
+
+
 @torch.no_grad()
-def collect(env, models, renderer, library, extractor, bg, seed, limit, deterministic, *, initial_only=False, batched_retrieval=True, reserve_action=None, policy_boundary=None, stage=None, pose_ablation=None, control_pose_source=None, frozen_control=None):
+def collect(env, models, renderer, library, extractor, bg, seed, limit, deterministic, *, initial_only=False, batched_retrieval=True, reserve_action=None, policy_boundary=None, stage=None, pose_ablation=None, control_pose_source=None, frozen_control=None, reject_near_once=False):
     from .ws_observation import UnloadedReferenceError
     if control_pose_source is not None and not (
             deterministic and pose_ablation in ("privileged_actor", "joint_tactile", "frozen_adaptation") and not policy_boundary
@@ -449,6 +472,12 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
     if control_pose_source:
         e.control_pose_source = control_pose_source
         e.pose_candidates = []
+    if reject_near_once:
+        if not (deterministic and control_pose_source == "predicted" and pose_ablation == "privileged_actor"
+                and not getattr(env, "oracle_control", None)):
+            raise ValueError("Single rejection is restricted to frozen predicted evaluation")
+        e.reject_at = -1
+        e.prior_recheck = ["not_checked"] * e.capacity
     manual_tcp = (deterministic and getattr(env, "oracle_control", None)) or pose_ablation in ("servo_pred", "servo_gt")
     e.action_profile = "tcp-centric" if manual_tcp else env.action_profile
     e.execution_mode = env.execution_mode
@@ -534,6 +563,18 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
                     obs["valid"],
                 )["reason"]
             )
+        if reject_near_once:
+            # pose_candidates already holds the unmodified output. Only the accepted pose
+            # goes to the Actor, lever calculation and the next advance() call.
+            proposed_status = status
+            fields = {k: obs[k] for k in ("available", "joint_position_m", "reference_m", "valid")}
+            pose, status, check = accept_tracking_update(
+                renderer, fields, prior, pose, proposed_status, enabled=True, used=e.reject_at >= 0)
+            e.prior_recheck[t] = check
+            if check == "ok":
+                e.reject_at = t
+                e.rejected_status = proposed_status
+                print("TRACKING_REJECT", seed, t, obs["physics_step"], proposed_status, flush=True)
         e.status.append(status)
         e.online_pose.append(pose[0].cpu().numpy().copy() if status == "ok" else np.full(7, np.nan))
         if t == 0:
@@ -1371,7 +1412,7 @@ def summarize_previous_rounds():
     csvout("prior_rounds.csv", rows)
 
 
-def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, execution_comparison=False, training_paths=None):
+def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, reject_near_once=False, execution_comparison=False, training_paths=None):
     global CACHE
     mode = mode.removeprefix("hybrid-")
     original = JOINT_CACHE / env.experiment
@@ -1603,9 +1644,17 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, executio
         seeds = requested_seeds
     for seed in seeds:
         e = collect(env, models, renderer, library, extractor, bg, seed, env.cfg.horizon - 1, True,
-                    pose_ablation=pose_ablation if evaluation else None, control_pose_source=control_pose_source)
+                    pose_ablation=pose_ablation if evaluation else None, control_pose_source=control_pose_source,
+                    reject_near_once=reject_near_once)
         e.save("eval")
         row = episode_stats(e, "eval")
+        if reject_near_once:
+            from .task_checkpoint import verify_equal
+            for key, model in zip(("encoder", "decoder", "actor", "critic"), models):
+                assert not model.training and all(not p.requires_grad and p.grad is None for p in model.parameters())
+                verify_equal(weights[key], model.state_dict())
+            row.update(reject_near_once=True, reject_at=e.reject_at, rejections=int(e.reject_at >= 0),
+                       frozen_state_verified=True)
         if parallel:
             row.update(split="new" if seed in NEW_SEEDS else "regression", **eval_geometry(e, env))
         if evaluation:
