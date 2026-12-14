@@ -336,6 +336,11 @@ class Episode:
             fields.update(proposal_status=raw, prior_recheck=self.prior_recheck[:self.n],
                           rejected=rejected, rejection_count=rejected.cumsum(), reject_at=self.reject_at,
                           reject_near_once=True)
+        if hasattr(self, "relocalization"):
+            raw = list(self.status)
+            if self.relocalization:
+                raw[self.relocalization["index"]] = self.relocalization["status"]
+            fields.update(proposal_status=raw, relocalization=json.dumps(self.relocalization))
         fields["action_profile"] = self.action_profile
         if tr and "policy_action" in tr[0]:
             for k in ("policy_action","executed_tcp_action","effective_plug_action","command_lever_F","action_alpha","tcp_target_F"):
@@ -448,8 +453,48 @@ def accept_tracking_update(renderer, obs, prior, proposal, status, *, enabled, u
     return prior, "ok", "ok"
 
 
+def relocalize_once(renderer, library, frame, prior, proposal, status, event, tick, *, t, ended, batched=True):
+    """One attempt per episode. No access to GT, first-frame records, Encoder cache or control state."""
+    prior_failure = "illegal_prior: indentation beyond near plane"
+    if (t <= 0 or ended or event or status not in (prior_failure, NEAR_FAILURE)
+            or prior is None or not torch.isfinite(prior).all()
+            or (status == NEAR_FAILURE and proposal is None)
+            or (proposal is not None and not torch.isfinite(proposal).all())):
+        return proposal, status
+    valid, available, observed = frame["valid"], frame["available"], frame["observed"]
+    joints, ref = frame["joint_position_m"], frame["reference_m"]
+    if (not available.all() or not valid.any(axis=(1, 2)).all() or not (observed & valid).any()
+            or not np.isfinite(ref[valid]).all() or not np.isfinite(joints).all()
+            or not np.isfinite(frame["opening_m"]).all() or not np.isfinite(frame["rgb"]).all()
+            or not torch.isfinite(frame["low"]).all()):
+        return proposal, status
+
+    event.update(index=t, status=status, physics_before=int(tick()), prior=prior[0].tolist(),
+                 proposal=None if proposal is None else proposal[0].tolist(), accepted=False)
+    start = perf_counter()
+    r = retrieve_top8(renderer, library, observed, joints, ref, valid, available, batched=batched)
+    event.update(retrieve_ms=1000 * (perf_counter() - start), library_legal=r["geometry_valid_count"],
+                 rankable=r["rankable_count"], ids=r["index"].tolist())
+    usable = np.flatnonzero(r["candidate_valid"] & np.isfinite(r["cost"]))
+    if not len(usable) or not r["contact_evidence"].any() or not r["available"].all():
+        event["failure"] = "no legal scored candidate or insufficient observation"
+    else:
+        k = usable[np.argmin(r["cost"][usable])]
+        selected = as_tensor(r["pose"][k:k+1], prior.device)
+        check = renderer.render_contact(selected[0].cpu().double().numpy(), joints, ref, valid)
+        event.update(cad_id=int(r["index"][k]), score=float(r["cost"][k]), selected=selected[0].tolist())
+        if check["candidate_valid"]:
+            event["accepted"] = True
+            proposal, status = selected, "ok"
+        else:
+            event["failure"] = check["reason"]
+    event.update(total_ms=1000 * (perf_counter() - start), physics_after=int(tick()))
+    assert event["physics_before"] == event["physics_after"] == int(frame["physics_step"])
+    return proposal, status
+
+
 @torch.no_grad()
-def collect(env, models, renderer, library, extractor, bg, seed, limit, deterministic, *, initial_only=False, batched_retrieval=True, reserve_action=None, policy_boundary=None, stage=None, pose_ablation=None, control_pose_source=None, frozen_control=None, reject_near_once=False):
+def collect(env, models, renderer, library, extractor, bg, seed, limit, deterministic, *, initial_only=False, batched_retrieval=True, reserve_action=None, policy_boundary=None, stage=None, pose_ablation=None, control_pose_source=None, frozen_control=None, reject_near_once=False, relocalize_near_once=False):
     from .ws_observation import UnloadedReferenceError
     if control_pose_source is not None and not (
             deterministic and pose_ablation in ("privileged_actor", "joint_tactile", "frozen_adaptation") and not policy_boundary
@@ -472,6 +517,11 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
     if control_pose_source:
         e.control_pose_source = control_pose_source
         e.pose_candidates = []
+    if relocalize_near_once:
+        if not (deterministic and control_pose_source == "predicted" and pose_ablation == "privileged_actor"
+                and not reject_near_once and env.inserted_at_horizon and not env.oracle_control):
+            raise ValueError("Relocalization requires frozen predicted source evaluation")
+        e.relocalization = {}
     if reject_near_once:
         if not (deterministic and control_pose_source == "predicted" and pose_ablation == "privileged_actor"
                 and not getattr(env, "oracle_control", None)):
@@ -563,6 +613,16 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
                     obs["valid"],
                 )["reason"]
             )
+        if relocalize_near_once and status != "ok" and not e.relocalization:
+            fields = {k: obs[k] for k in ("available", "valid", "reference_m", "joint_position_m",
+                                          "opening_m", "rgb", "physics_step")}
+            fields.update(observed=d["observed"][t], low=d["low"][t])
+            ended = t >= limit or (t > 0 and (e.transitions[-1]["terminated"] or e.transitions[-1]["truncated"]))
+            pose, status = relocalize_once(renderer, library, fields, prior, pose, status, e.relocalization,
+                                           lambda: env.ctx.current_time_step_index, t=t, ended=ended,
+                                           batched=batched_retrieval)
+            if e.relocalization:
+                print("TRACKING_RELOCALIZE", seed, json.dumps(e.relocalization), flush=True)
         if reject_near_once:
             # pose_candidates already holds the unmodified output. Only the accepted pose
             # goes to the Actor, lever calculation and the next advance() call.
@@ -1412,7 +1472,7 @@ def summarize_previous_rounds():
     csvout("prior_rounds.csv", rows)
 
 
-def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, reject_near_once=False, execution_comparison=False, training_paths=None):
+def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, reject_near_once=False, relocalize_near_once=False, execution_comparison=False, training_paths=None):
     global CACHE
     mode = mode.removeprefix("hybrid-")
     original = JOINT_CACHE / env.experiment
@@ -1643,18 +1703,24 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, reject_n
     if evaluation:
         seeds = requested_seeds
     for seed in seeds:
+        if evaluation and control_pose_source:
+            print("EVAL_ATTEMPT", seed, flush=True)
         e = collect(env, models, renderer, library, extractor, bg, seed, env.cfg.horizon - 1, True,
                     pose_ablation=pose_ablation if evaluation else None, control_pose_source=control_pose_source,
-                    reject_near_once=reject_near_once)
+                    reject_near_once=reject_near_once, relocalize_near_once=relocalize_near_once)
         e.save("eval")
         row = episode_stats(e, "eval")
-        if reject_near_once:
+        if evaluation and control_pose_source:
             from .task_checkpoint import verify_equal
             for key, model in zip(("encoder", "decoder", "actor", "critic"), models):
                 assert not model.training and all(not p.requires_grad and p.grad is None for p in model.parameters())
                 verify_equal(weights[key], model.state_dict())
-            row.update(reject_near_once=True, reject_at=e.reject_at, rejections=int(e.reject_at >= 0),
-                       frozen_state_verified=True)
+            row.update(frozen_state_verified=True)
+        if reject_near_once:
+            row.update(reject_near_once=True, reject_at=e.reject_at, rejections=int(e.reject_at >= 0))
+        if relocalize_near_once:
+            row.update(relocalize_near_once=True, attempted=bool(e.relocalization),
+                       recovered=e.relocalization.get("accepted", False))
         if parallel:
             row.update(split="new" if seed in NEW_SEEDS else "regression", **eval_geometry(e, env))
         if evaluation:

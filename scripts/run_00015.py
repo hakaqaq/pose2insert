@@ -48,7 +48,10 @@ def main():
     parser.add_argument('--checkpoint', help='Evaluate this physical policy checkpoint')
     parser.add_argument('--eval-seeds', type=int, nargs='+')
     parser.add_argument('--result-dir')
-    parser.add_argument('--reject-near-once', action='store_true',
+    recovery = parser.add_mutually_exclusive_group()
+    recovery.add_argument('--relocalize-near-once', action='store_true',
+                          help='Frozen source evaluation only. Direct CAD retrieval once at near-plane tracking loss.')
+    recovery.add_argument('--reject-near-once', action='store_true',
                         help='Frozen predicted evaluation only. Reuse a revalidated prior once per episode on near-plane failure.')
     parser.add_argument('--control-pose-source', choices=('gt', 'predicted'),
                         help='Frozen 18D evaluation: use this pose for both Actor input and action mapping.')
@@ -182,10 +185,16 @@ def main():
         if not (evaluation and args.privileged_actor and not args.oracle_control and not args.evaluate_continuing_policy):
             parser.error('--control-pose-source requires explicit frozen privileged policy evaluation')
         evaluation = (*evaluation, args.control_pose_source)
-    if args.reject_near_once and not (
+    if (args.reject_near_once or args.relocalize_near_once) and not (
             evaluation and oracle_inserted and args.control_pose_source == 'predicted'
             and not any((args.execution_trace, args.execution_comparison, args.pose_reference, args.log_force_only))):
-        parser.error('--reject-near-once requires frozen source evaluation with predicted control and original protections')
+        parser.error('Near-plane recovery requires frozen source evaluation with predicted control and original protections')
+    if args.relocalize_near_once:
+        from pathlib import Path
+        from frozen_adaptation import SOURCE, load_manifest
+        if Path(args.checkpoint).expanduser().resolve() != SOURCE.resolve():
+            parser.error('--relocalize-near-once requires the original-hole source round_30.pt')
+        load_manifest()  # Check the pinned source digest before starting Kit.
     if args.pose_ablation and not (evaluation and args.reset_distribution == 'near_goal' and
             not (args.execution_trace or args.execution_comparison or args.pose_reference)):
         parser.error('--pose-ablation requires an explicit near-goal deterministic evaluation')
@@ -211,7 +220,7 @@ def main():
     try:
         if args.fr3 or args.xense or args.grasp or args.insert or args.touch or observe:
             from pose_while_inserting.fr3 import run_scene
-            stop_reason = run_scene(app, args.steps, args.device, action_profile=args.action_profile, success_terminal=args.success_terminal, zero_hold_factor=args.zero_hold_factor, payload_probe=args.payload_probe, reference_memory_check=args.reference_memory_check, solver_probe=args.solver_probe, unified_com=args.unified_com, probe_external_forces=args.probe_external_forces_every_iteration, xense=args.xense, grasp=args.grasp, insert=args.insert, touch=args.touch, observe=observe, sequences=args.sequences, joint_ppo=args.joint_ppo, num_envs=args.num_envs, reward_profile=args.reward_profile, progress_reward=args.progress_reward or args.joint_ppo=="near-hole-progress-check", evaluation=evaluation, reject_near_once=args.reject_near_once, execution_mode=args.execution_mode, reset_distribution=args.reset_distribution, log_force_only=args.log_force_only, training_paths=(args.train_dir,args.warm_start or args.fork_from,bool(args.fork_from),args.privileged_actor,args.oracle_batch,args.bridge_budget_50,args.joint_tactile,args.frozen_control) if args.train_dir else None, execution_comparison="trace" if args.execution_trace else args.execution_comparison, rollout_budget=(args.rollouts,args.rollout_actions,args.online_batch,args.fragment_batch,args.resume), rgb=bool(args.joint_ppo) or args.sequences or args.reset_frames or args.observe_rgb or bool(args.mask_clip), mask_clip=args.mask_clip, reset_frames=args.reset_frames)
+            stop_reason = run_scene(app, args.steps, args.device, action_profile=args.action_profile, success_terminal=args.success_terminal, zero_hold_factor=args.zero_hold_factor, payload_probe=args.payload_probe, reference_memory_check=args.reference_memory_check, solver_probe=args.solver_probe, unified_com=args.unified_com, probe_external_forces=args.probe_external_forces_every_iteration, xense=args.xense, grasp=args.grasp, insert=args.insert, touch=args.touch, observe=observe, sequences=args.sequences, joint_ppo=args.joint_ppo, num_envs=args.num_envs, reward_profile=args.reward_profile, progress_reward=args.progress_reward or args.joint_ppo=="near-hole-progress-check", evaluation=evaluation, reject_near_once=args.reject_near_once, relocalize_near_once=args.relocalize_near_once, execution_mode=args.execution_mode, reset_distribution=args.reset_distribution, log_force_only=args.log_force_only, training_paths=(args.train_dir,args.warm_start or args.fork_from,bool(args.fork_from),args.privileged_actor,args.oracle_batch,args.bridge_budget_50,args.joint_tactile,args.frozen_control) if args.train_dir else None, execution_comparison="trace" if args.execution_trace else args.execution_comparison, rollout_budget=(args.rollouts,args.rollout_actions,args.online_batch,args.fragment_batch,args.resume), rgb=bool(args.joint_ppo) or args.sequences or args.reset_frames or args.observe_rgb or bool(args.mask_clip), mask_clip=args.mask_clip, reset_frames=args.reset_frames)
         else:
             from pose_while_inserting.automate_00015 import run_scene
             run_scene(app, args.steps, args.device)
