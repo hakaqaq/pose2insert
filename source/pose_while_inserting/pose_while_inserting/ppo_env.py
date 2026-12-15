@@ -183,6 +183,14 @@ class AssemblyEnv:
         self.tcp = self.relative = self.sample = self.contacts = None
         self.views.clear()
 
+    @staticmethod
+    def grasp_placement(rng, x_mm=0):
+        # Preserve the original three RNG draws before near-hole sampling.
+        x = rng.uniform(-0.09, 0.09) * 0.001
+        z = 0.007 + rng.uniform(-0.18, 0.18) * 0.001
+        angle = math.radians(rng.uniform(-0.08, 0.08))
+        return (x + x_mm * 0.001, 0.0, z), angle
+
     def reset(self, seed):
         self.force_stats = dict(first_net_tick=None, first_normal_tick=None, first_force_action=None,
                                 first_force_tick=None, force_returned=False, force_axial_mm=None,
@@ -206,12 +214,10 @@ class AssemblyEnv:
         self.reward.reset()
         r = self.robot
         rng = np.random.default_rng(seed)
-        self.placements = [
-            (
-                (rng.uniform(-0.09, 0.09) * 0.001, 0.0, 0.007 + rng.uniform(-0.18, 0.18) * 0.001),
-                math.radians(rng.uniform(-0.08, 0.08)),
-            )
-        ]
+        x_mm = getattr(self, "grasp_x_offset_mm", None)
+        self.placements = [self.grasp_placement(rng, x_mm or 0)]
+        if x_mm is not None:
+            self.grasp_record = dict(offset_mm=x_mm, placement=self.placements[0])
         r.write_joint_stiffness_to_sim(self.k, joint_ids=self.arm)
         r.write_joint_damping_to_sim(self.b, joint_ids=self.arm)
         self.plug.data.default_root_state.copy_(self.parked)
@@ -243,6 +249,9 @@ class AssemblyEnv:
         self.desired = tuple(x.clone() for x in self.measured())
         self.initial_grasp = tuple(x.clone() for x in self.relative())
         self.initial_point = self.initial_grasp[0] + quat_apply(self.initial_grasp[1], self.grip_P)
+        if x_mm is not None:
+            self.grasp_record.update(stable_hand=torch.cat(self.initial_grasp, 1)[0].tolist(),
+                                     stable_point_mm=(1000 * self.initial_point[0]).tolist())
         self.previous = np.zeros(6, np.float32)
         self.settled = 0
         self.count = 0
@@ -272,6 +281,8 @@ class AssemblyEnv:
                 if self.boundary["initial_inserted"]:
                     raise RimResetFailure("Original near-hole handoff already inserted")
             self.reward.was_captured = self.reward.edge_state["captured"]
+            if x_mm is not None:
+                self.boundary.update(self.grasp_record, handoff_point_mm=(1000 * self.initial_point[0]).tolist())
             self.boundary.update(reset_source=self.reset_source, initial_captured=self.reward.was_captured)
             if self.goal_reset:
                 if not self.reward.was_captured:

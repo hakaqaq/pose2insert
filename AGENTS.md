@@ -283,3 +283,7 @@ X 与其他五个自由度的候选交叉配对训练已完成。入口 scripts/
 原孔口 `fixed-grasp-prior-ablation-v1` 已完成，位于 `~/.cache/pose_while_inserting/joint-ppo/tactile-near-hole-frozen-perception-v1/` 下。入口 `python -u scripts/fixed_grasp_prior.py` 分 calibrate、check、evaluate、report，32/32 次尝试已用完，现有归档只用 report。仅用 2400001/gt 第 31–40 轮的 217 个独立合法训练 seed 首动作前 label_pose 标定并锁定 TCP 系平移均值和 SO(3) 内在均值。冻结原孔口源 round_30，显式评估模式 fixed_prior 不做触觉定位，tactile_initial_hold 只做原首帧定位。两组均按当前传感器条件复检，无拒绝或重定位。旧 hold 仍须开启重定位，训练、默认推理、工作权重与物理规则不变。
 
 复用 1972000–1972015，两组均成功 14/16、合法交接后 14/14，1972002 和 1972005 均 reset 失败。14 对初态相同，首动作就分化。同帧首帧 ADD 固定 / 触觉为 0.136 / 0.419 mm，触觉平移、旋转与 ADD 全部 14 对更差。触觉组末态横向和旋转较小，合力与法向和峰值分别在 11、12 对中较低，轴向误差略大，首次 inserted 中位数相同。当前分布未显示逐回合触觉定位对成功数的必要性，不推断统计等效、其他抓持分布或完全移除触觉的效果。无后续实验。
+
+原孔口 `grasp-x-generalization-v1` 已完成，位于冻结感知适应实验根下。入口 `python -u scripts/grasp_x_generalization.py` 分 check、evaluate、report，72/72 项已经执行，现有归档只用 report。新参数 `--grasp-x-offset-mm` 只在指定冻结评估中把 0、−1、+1 mm 叠加到闭合前 TCP X 放置点，原 RNG 流与孔口分布不变。fixed_prior 沿用上一节已锁定标定，tactile_initial_hold 仅首帧触觉定位，gt_initial_hold 只复制一次交接真值。均按当前传感器条件复检，无后续更新、重定位或训练。
+
+1973000–1973007 为 8 个配对基础 seed。零偏移三组均 6/8、合法 6/6，−1 mm 均 5/8、合法 5/5，+1 mm 固定 5/8、合法 5/6，触觉与首帧 GT 均 6/8、合法 6/6。唯一差异是 +1 mm 的 1973001 固定组第 51 步触发手内旋转滑移保护。+1 mm 的 1973003 有交接微差。偏移后触觉在所有合法配对中改善绝对 X、平移和 ADD，旋转仍恶化。正端粗检索有错向，精化后选中 ID 切换的收益不能归给同候选残差修正。仅一个配对出现插入收益，不能外推普遍必要性。详见 README 的抓姿分布、任务和同帧定位表。工作权重、默认控制与物理判据未变。

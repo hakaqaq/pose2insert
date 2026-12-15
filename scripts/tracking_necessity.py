@@ -22,7 +22,7 @@ MODES = {
 }
 
 
-def unused():
+def unused(start=1972000, count=16):
     """Use only reset/episode lists, evaluation tables and manifests. Never read candidate sensor data."""
     used = set()
     files = []
@@ -48,12 +48,12 @@ def unused():
                     else:
                         scan(json.load(f))
     seeds = []
-    i = 1972000
-    while len(seeds) < 16:
+    i = start
+    while len(seeds) < count:
         if i not in used:
             seeds.append(i)
         i += 1
-    return seeds, files, sorted(set(range(1972000, i)) & used)
+    return seeds, files, sorted(set(range(start, i)) & used)
 
 
 def check(j, models, renderer):

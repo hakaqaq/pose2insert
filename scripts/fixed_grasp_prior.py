@@ -215,11 +215,11 @@ MEANS = (
 )
 
 
-def read_rows():
+def read_rows(root=OUT, seeds=SEEDS, controls=CONTROLS):
     result = {}
-    for mode in MODES:
-        seen = once.started(mode, OUT, SEEDS)
-        assert set(seen) == set(SEEDS), "All 32 attempts must be accounted for"
+    for mode, source in controls.items():
+        seen = once.started(mode, root, seeds)
+        assert set(seen) == set(seeds), "All attempts must be accounted for"
         for folder in set(seen.values()):
             table = folder / "evaluation.csv"
             if not table.exists():
@@ -228,7 +228,7 @@ def read_rows():
                 for r in csv.DictReader(f):
                     seed = int(r["seed"])
                     assert folder == seen[seed] and (mode, seed) not in result
-                    assert Path(r["checkpoint"]) == SOURCE and r["control_pose_source"] == CONTROLS[mode]
+                    assert Path(r["checkpoint"]) == SOURCE and r["control_pose_source"] == source
                     assert r["pose_update_mode"] == mode and r["frozen_state_verified"] == "True"
                     assert (
                         r["actor_observation_profile"] == "task-relative-18"
@@ -244,7 +244,7 @@ def trajectory(actor, row, a, cad, prior):
     from tracking_necessity import motion
 
     n, mode = row["steps"], row["mode"]
-    fixed = mode == "fixed_prior"
+    fixed = mode in ("fixed_prior", "gt_initial_hold")
     assert n == len(a["action"]) <= 255 and len(a["pose_status"]) == n + 1
     assert str(a["reason"]) == row["reason"] and not json.loads(str(a["reset_boundary"]))["initial_inserted"]
     assert "rejected" not in a and "relocalization" not in a
@@ -264,8 +264,8 @@ def trajectory(actor, row, a, cad, prior):
         return []
     h = a["online_pose"][0]
     if fixed:
-        np.testing.assert_array_equal(h, prior)
-        assert (a["pose_source"][:n] == "fixed_prior").all()
+        np.testing.assert_array_equal(h, prior if mode == "fixed_prior" else a["label_pose"][0])
+        assert (a["pose_source"][:n] == mode).all()
     else:
         assert calls[0] == 2 and a["pose_source"][0] == "initialization"
         assert (a["pose_source"][1:n] == "hold").all()
@@ -280,7 +280,7 @@ def trajectory(actor, row, a, cad, prior):
         np.testing.assert_allclose(float(row[k]), a[k].max())
     row.update(
         **motion(a["label_pose"][n], a["label_pose"][0], "gt_terminal"),
-        input_max_diff=once.check_control(actor, a, CONTROLS[mode]),
+        input_max_diff=once.check_control(actor, a, row["control_pose_source"]),
         init_id=int(a["init_id"]),
         **vector("estimate_m", h, POSE),
         abs_axial_mm=abs(float(row["axial_mm"])),

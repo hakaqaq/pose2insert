@@ -502,14 +502,18 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
     from .ws_observation import UnloadedReferenceError
     if control_pose_source is not None and not (
             deterministic and pose_ablation in ("privileged_actor", "joint_tactile", "frozen_adaptation") and not policy_boundary
-            and not reserve_action and control_pose_source in ("gt", "predicted", "fixed_prior")):
+            and not reserve_action and control_pose_source in ("gt", "predicted", "fixed_prior", "gt_initial_hold")):
         raise ValueError("Explicit pose source requires frozen privileged policy evaluation")
     if frozen_control:
         assert policy_boundary and not deterministic and not pose_ablation and control_pose_source is None
         control_pose_source = frozen_control
-    fixed = pose_update_mode == "fixed_prior"
+    gt_initial = pose_update_mode == "gt_initial_hold"
+    if gt_initial != (control_pose_source == "gt_initial_hold"):
+        raise ValueError("Expected matching GT initialization mode")
+    fixed = pose_update_mode == "fixed_prior" or gt_initial
     hold = pose_update_mode in ("hold", "tactile_initial_hold")
-    if fixed != (fixed_prior is not None) or fixed != (control_pose_source == "fixed_prior"):
+    if ((pose_update_mode == "fixed_prior") != (fixed_prior is not None)
+            or (fixed_prior is not None) != (control_pose_source == "fixed_prior")):
         raise ValueError("Fixed evaluation requires a locked pose and explicit source")
     privileged = control_pose_source == 'gt' or (pose_ablation == 'privileged_actor' and not control_pose_source)
     if pose_ablation and not privileged and (not deterministic or policy_boundary or reserve_action):
@@ -526,14 +530,14 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
         e.control_pose_source = control_pose_source
         e.pose_candidates = []
     if pose_update_mode:
-        if (pose_update_mode not in ("tracking", "hold", "fixed_prior", "tactile_initial_hold")
+        if (pose_update_mode not in ("tracking", "hold", "fixed_prior", "tactile_initial_hold", "gt_initial_hold")
                 or (pose_update_mode == "hold" and not relocalize_near_once)
-                or (pose_update_mode in ("fixed_prior", "tactile_initial_hold") and relocalize_near_once)):
+                or (pose_update_mode in ("fixed_prior", "tactile_initial_hold", "gt_initial_hold") and relocalize_near_once)):
             raise ValueError("Incompatible evaluation pose update and recovery modes")
         e.pose_update_mode = pose_update_mode
         e.pose_source, e.decoder_calls = [], []
     if relocalize_near_once or pose_update_mode:
-        if not (deterministic and control_pose_source in ("predicted", "fixed_prior") and pose_ablation == "privileged_actor"
+        if not (deterministic and control_pose_source in ("predicted", "fixed_prior", "gt_initial_hold") and pose_ablation == "privileged_actor"
                 and not reject_near_once and env.inserted_at_horizon and not env.oracle_control):
             raise ValueError("Relocalization requires frozen predicted source evaluation")
         if relocalize_near_once:
@@ -569,7 +573,11 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
         e.reset_boundary = env.boundary
     e.start_distance = env.last_distance
     features = {}
-    pose = as_tensor([fixed_prior], device) if fixed else None
+    # Take one copy at legal handoff, never from a later observation.
+    if gt_initial:
+        pose = as_tensor(obs["label_pose"], device).reshape(1, 7).clone()
+    else:
+        pose = as_tensor([fixed_prior], device) if fixed else None
     e.init_id = -1
     for t in range(limit + 1):
         if stage:
@@ -600,6 +608,8 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
                     obs["valid"],
                     obs["available"], batched=batched_retrieval,
                 )
+            if getattr(env, "grasp_x_offset_mm", None) is not None:
+                d["initial_cost"] = r["cost"]
             d.update(
                 initial_ids=r["index"], initial_mask=r["candidate_mask"], initial_pose=library[r["index"]]
             )
@@ -614,7 +624,7 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
                 detail['memory'] = memory_at(enc, d, t, enc.cfg.history, features)
         else:
             sensor_data = d
-            if control_pose_source in ("predicted", "fixed_prior"):
+            if control_pose_source in ("predicted", "fixed_prior", "gt_initial_hold"):
                 sensor_data = {k: d[k] for k in ("images", "low", "available", "opening_m", "observed", "valid",
                                                    "joint_position_m", "reference_m", "initial_ids", "initial_pose",
                                                    "initial_mask") if k in d}
@@ -625,7 +635,7 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
             e.pose_candidates.append(proposal[0].cpu().numpy().copy() if proposal is not None else np.full(7, np.nan))
         if pose_update_mode:
             e.decoder_calls.append(detail.get("decoder_calls", 0))
-            source = "fixed_prior" if fixed else ("initialization" if t == 0 else ("hold" if hold else "decoder_update"))
+            source = pose_update_mode if fixed else ("initialization" if t == 0 else ("hold" if hold else "decoder_update"))
         if status in ("illegal_prior", "illegal_update"):
             failed = prior if status == "illegal_prior" else pose
             status += (
@@ -1737,6 +1747,8 @@ def run(env, mode, *, slots=None, rollout_budget=None, evaluation=None, reject_n
                     reject_near_once=reject_near_once, relocalize_near_once=relocalize_near_once, pose_update_mode=pose_update_mode, fixed_prior=fixed_prior)
         e.save("eval")
         row = episode_stats(e, "eval")
+        if getattr(env, "grasp_x_offset_mm", None) is not None:
+            row["grasp_record"] = json.dumps(env.grasp_record)
         if evaluation and control_pose_source:
             from .task_checkpoint import verify_equal
             for key, model in zip(("encoder", "decoder", "actor", "critic"), models):
