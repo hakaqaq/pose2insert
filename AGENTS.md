@@ -287,3 +287,5 @@ X 与其他五个自由度的候选交叉配对训练已完成。入口 scripts/
 原孔口 `grasp-x-generalization-v1` 已完成，位于冻结感知适应实验根下。入口 `python -u scripts/grasp_x_generalization.py` 分 check、evaluate、report，72/72 项已经执行，现有归档只用 report。新参数 `--grasp-x-offset-mm` 只在指定冻结评估中把 0、−1、+1 mm 叠加到闭合前 TCP X 放置点，原 RNG 流与孔口分布不变。fixed_prior 沿用上一节已锁定标定，tactile_initial_hold 仅首帧触觉定位，gt_initial_hold 只复制一次交接真值。均按当前传感器条件复检，无后续更新、重定位或训练。
 
 1973000–1973007 为 8 个配对基础 seed。零偏移三组均 6/8、合法 6/6，−1 mm 均 5/8、合法 5/5，+1 mm 固定 5/8、合法 5/6，触觉与首帧 GT 均 6/8、合法 6/6。唯一差异是 +1 mm 的 1973001 固定组第 51 步触发手内旋转滑移保护。+1 mm 的 1973003 有交接微差。偏移后触觉在所有合法配对中改善绝对 X、平移和 ADD，旋转仍恶化。正端粗检索有错向，精化后选中 ID 切换的收益不能归给同候选残差修正。仅一个配对出现插入收益，不能外推普遍必要性。详见 README 的抓姿分布、任务和同帧定位表。工作权重、默认控制与物理判据未变。
+
+`grasp-x-perception-attribution-v1` 已完成。入口 `python -u scripts/grasp_x_attribution.py --output /tmp/grasp-x-attribution-replay` 只做离线重放，指定不存在的新目录。正式归档保存在原冻结感知适应实验根下。使用上节触觉组 17 个合法首帧，全部复现原 Top-8、实选 ID，终点最大平移差 2.91×10⁻⁵ µm。原归档未保存 T1 的中间候选位姿，只在两条重放路径交叉核对。零残差重排不改变排名。负向收益主要来自粗检索，正向两次 411→2290 换选贡献较大，固定 ID 修正仍弱。仅用 5 个正负配对 seed，保持目标 low 后交换 RGB 重算 Memory 没有改变任何排名，交换 comparison 实测 Mask 则改变负向 1/5、正向 2/5 的实选 ID。不能推出历史 Memory 无效或优先重做 Encoder。Actor 重算未执行，无物理回合、训练或默认路径变更。
