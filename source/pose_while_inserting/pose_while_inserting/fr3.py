@@ -164,7 +164,7 @@ def exercise(app, sim_ctx, robot, socket, plug, steps, unified_com=False):
     print("FR3_OK", flush=True)
 
 
-def run_scene(app, steps, device, *, action_profile="tcp-centric", xense=False, grasp=False, insert=False, touch=False, observe=False, rgb=False, mask_clip=None, reset_frames=False, sequences=False, joint_ppo=None, num_envs=None, rollout_budget=None, evaluation=None, reject_near_once=False, relocalize_near_once=False, pose_update_mode=None, fixed_prior=None, grasp_x_offset_mm=None, progress_reward=False, reward_profile='sdf-progress', execution_mode='nominal', execution_comparison=False, training_paths=None, log_force_only=False, reset_distribution='original', zero_hold_factor='baseline', payload_probe=None, probe_external_forces=False, solver_probe=None, unified_com=False, reference_memory_check=False, success_terminal=False):
+def run_scene(app, steps, device, *, action_profile="tcp-centric", xense=False, grasp=False, insert=False, touch=False, observe=False, rgb=False, mask_clip=None, reset_frames=False, sequences=False, joint_ppo=None, num_envs=None, rollout_budget=None, evaluation=None, reject_near_once=False, relocalize_near_once=False, pose_update_mode=None, fixed_prior=None, grasp_x_offset_mm=None, progress_reward=False, reward_profile='sdf-progress', execution_mode='nominal', execution_comparison=False, training_paths=None, log_force_only=False, reset_distribution='original', zero_hold_factor='baseline', payload_probe=None, probe_external_forces=False, solver_probe=None, unified_com=False, reference_memory_check=False, success_terminal=False, initial_frames=None):
     zero_hold = joint_ppo == "near-hole-zero-hold"
     if zero_hold or payload_probe:
         rim = payload_probe == "rim"
@@ -265,7 +265,9 @@ def run_scene(app, steps, device, *, action_profile="tcp-centric", xense=False, 
             if reference_policy:
                 env.enable_reference_policy()
             try:
-                if zero_hold or payload_probe:
+                if initial_frames is not None:
+                    initial_frames(env)
+                elif zero_hold or payload_probe:
                     from .execution_check import hold_or_motion_probe
                     env.fast_reset = not rim
                     hold_or_motion_probe(env, 'payload' if payload_probe else zero_hold_factor, payload_probe, solver_probe, reference_memory_check)
