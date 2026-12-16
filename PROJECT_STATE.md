@@ -1,0 +1,101 @@
+# PROJECT_STATE.md
+
+**交接时点 2026-12-16，研究基线 `08283b3`，状态为已完成、已停止。** 本次交接仅整理文档。先读 [AGENTS.md](AGENTS.md)，再读本页，按实验名或下列章节名查 [README.md](README.md)。README 的“当前”“下一步”和命令以各节记录时点为准。不要由历史命令自动恢复训练或采集。
+
+## 当前要解决的问题
+
+长期目标是把 CAD 引导的双侧视触觉手内位姿估计和接触丰富插入策略结合起来，让机器人在未知实际抓姿下完成物理装配。当前围绕 AutoMate 00015 分别验证首帧定位、动作中的相对运动估计和实际控制收益。扩大抓姿分布后，**当前主线为固定先验约束的首帧六维定位，并用锁定的动态六维预测检查下游价值**。
+
+最近完成的连续监督实验已在相同预算下把五档首帧 ADD 从 96.46 降至 59.29 µm。真实 Ry 仍低估，近零误修正没有稳定解决。已有证据支持继续研究读出，但尚未证明线性容量是根因。新六维结果均在既有归档上获得，未部署、未做新闭环。
+
+## 在哪里工作
+
+- 实际 Git 仓库在 SSH 别名 `rlc123` 的 `/home/rlc123/pose_while_inserting`。远端 `origin` 为 [hakaqaq/pose2insert](https://github.com/hakaqaq/pose2insert)，分支 `main`。工作站 `/home/easonwang` 和临时拷贝不作仓库或权重真源。
+- 整理前 HEAD 和 origin/main 均为 `08283b35a163693dbdb162184f6d401796821182`，工作树干净。交接提交在其后。新会话以现场为准，勿回退到记录中的旧提交。
+- 4090 D 机器使用已有 Conda `pose2insert`，Python 3.11.18，PyTorch 2.7.0+cu128，Isaac Sim 5.1.0（`~/isaacsim`），Isaac Lab v2.3.2（`~/IsaacLab`）。环境接入、版本与激活提示见 README “当前机器与版本”至“实际验证结果”。以下只查看状态。
+
+```bash
+ssh rlc123
+cd /home/rlc123/pose_while_inserting
+git status -sb
+git log -5 --oneline
+git remote -v
+source ~/anaconda3/etc/profile.d/conda.sh
+conda activate pose2insert
+J=$HOME/.cache/pose_while_inserting/joint-ppo
+R=$J/tactile-near-hole-frozen-perception-v1
+V=$R/grasp-initial-continuous-supervision-v1
+cat "$V/manifest.json" "$V/selection.json"
+head -n 2 "$V/frames_means.csv"
+```
+
+物理入口为 `scripts/run_00015.py`，模型和环境包在 `source/pose_while_inserting/pose_while_inserting/`，下文模块名相对此目录。历史 64 环境训练常用 4,096 动作目标、online batch 8、fragment batch 4，分片可能超额。训练入口 `scripts/train_inserted_joint.sh` 会实际启动训练和评估。近期离线头沿用 `POSE_DIAGNOSTIC_DEVICE=cpu OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=2` 静态渲染与冻结编码，Ridge 用 CUDA 双精度。部分离线脚本会加载 Kit 或在导入时读取缓存，单纯查结果可直接读 CSV。
+
+## 机器人、坐标与前向路径
+
+1. **物理交接**　FR3 + Franka Hand，双侧 XENSE G1-WS，A 安装，名义接触片向指尖偏置 7 mm。有重力闭合、预载、稳定窗口和快速原孔口交接。触觉为仿真名义胶面和 GelSight R1.5 外观代理，实物材料、光学、实时性未验证。原随机放置 TCP X ±0.09 mm、Y=0、Z=7±0.18 mm、局部 Ry ±0.08°。扩大 X 在闭合前加偏移，不改变后续随机流。孔口 XY 各 ±0.5 mm、旋转向量各分量 ±1°、倾斜后最低点距顶面 1 mm。见 `automate_00015.py`、`grasp_00015.py`、`ppo_env.py`、`ws_observation.py`。此处“物理”均指真实执行的仿真轨迹。
+2. **位姿**　Fixture/Socket 系记 F，P 在下标中指原始 Plug CAD。手内位姿 `T_TCP_P=(R,p)` 把 CAD 点映到 TCP，装配位姿 `T_F_P=T_F_TCP T_TCP_P`。归档 xyz 为米，四元数 wxyz。旋转误差取 TCP 系左乘对数，复合用弧度，表中角度用度。抓持点 `r=(0,0,0.0395) m`，`g=p+Rr`。旋转力臂使 p 的运动可远大于 g。ADD 为 16,384 个同序 CAD 点平均欧氏距离，另报实体插入端中心和 64 点前导边缘。不要混用 Critic/辅助 SDF 的 64 点或奖励的 1,000 点。
+3. **共享 Encoder**　`first_frame_pose.py` 读取双侧 RGB 及 low 21 维（7 关节、Fixture 下 TCP 7、开度 1、上一实发动作 6）。ImageTokens CNN、空间位置和侧别、机器人 token → 单帧 spatial Transformer → 两层带 lag 的 temporal Cross-Attention → LayerNorm。M 为 396 个空间 token 加 1 个机器人 token，每个 128 维。空间 token 已融合机器人状态。首帧只有本帧，`sequence_pose.memory_at` 维护最多 30 帧因果缓存。
+4. **原在线预测**　`candidate_00015.py`、`contact_masks.py`、`inhand_library.retrieve_top8` 按当前左右关节、reference、valid 等渲染 2,528 项库并按几何 Mask 评分、去重。首帧 `first_frame_training.two_passes` 在同一 M 上两轮精化，PoseDecoder 从 observed/rendered/difference、候选位姿与开度、M 回归六维增量，平移尺度 1 mm、旋转 1°，合法终点按几何评分选取。默认后续 `sequence_pose.advance` 用自身上一预测作 prior，每帧一次更新。旧 Bridge 的 RGB 排序、拒绝、重定位和各类保持都不是默认。近裁面非法 prior 可能没有新提案。
+5. **18D 闭环**　`joint_ppo.collect` → `Actor.policy_input`，由 `T_goal⁻¹ T_F_TCP T_TCP_P` 得到 6 维装配误差，加 6 维有界参考误差和 6 维上一实发 TCP 动作。没有直接的 128 维 z 拼接。该手内变换同时进入 `plug_action.plug_to_tcp`。六维 Plug-centric 命令经 bounded-reference 和 OSC 执行，PGS 32/16、统一 COM、载荷补偿，48 Hz 策略对应最多 5 个 240 Hz 子步。Critic 可用特权状态和 SDF。训练、恢复见 `fast_parallel.py`、`task_checkpoint.py`。
+6. **成功**　近期原孔口任务使用 `original`、`inserted-at-horizon`，交接须合法且未插入。第 255 动作最后子步仍满足原关键点与高度 inserted 且无保护失败才成功。保留 Capture、对齐、滑移（抓持点 0.60 mm 或转角 2°）、过载（合力 4 N 或法向和 6 N）、手部碰撞等保护。瞬时 inserted 仅记录。旧横向 0.15 mm、轴向 0.20 mm、旋转 0.25° 与保持 0.1 s 不作该协议的验收门槛。
+
+## 不要混用的权重与分支
+
+下列路径相对上文 `$J`。实验分支是缓存子目录，并非 Git 分支。未自动发布任何新部署模型。
+
+|用途|身份与现场状态|
+|---|---|
+|README 开头保留的工作基线|`nominal-progress-v1/round_05.pt`，Nominal + OSC、差分 SDF+SAPU、原网络及 4/6 N 保护。不能用近期实验默认替换。|
+|历史感知与 Bridge|`oracle-bridge-task-relative18-v1/round_10.pt` 是旧 18D 严格 Bridge 及冻结诊断来源。`oracle-bridge-task-relative18-budget50-v1/round_30.pt` 按用户要求停在 30。历史“冻结 B”随实验指代，须核对各节权重与排名配置。|
+|**近期统一源策略**|`oracle-near-hole-inserted-from-zero-v1/round_30.pt`。Actor/Critic 从零和空 Adam 开始，继承模板感知并冻结，`--privileged-actor` GT 控制训练。确认源配置及 after/evaluation.csv 见 README “原孔口 18D 在线预测与冻结感知适应”。在线预测评估显式指定 `--control-pose-source predicted`。current Encoder、H5 和同帧 Actor 分析都沿用该源。|
+|联合训练，已停止|`--joint-tactile` 更新感知与控制。严格 Bridge 在 `tactile-bridge-task-relative18-joint30-v1/round_35.pt` 停止。原孔口 `tactile-near-hole-inserted-joint30-v1/round_58.pt` 在新增 28 轮后停止，GT/预测均 0/4、都滑移。均非近期初始化。|
+|冻结感知适应，已完成|`$R/{2400001,4400001}/{gt,predicted}/round_40.pt`。两种 `--frozen-control` 都只更新 Actor/Critic，保留在线历史。GT 续训和预测适应按相同预测输入评价，两个重复分别同为 12/16、13/16，无明确额外净收益。|
+|离线研究头|H5 有独立显式 `h5_initial_hold` 闭环评估。六维 GG-balanced、连续监督 B 和折外动态 D 均未接入在线策略。禁止把不同实验的 A/B/C/D/L 字母直接对应。|
+
+## 归档索引与数据边界
+
+以下实验目录均相对 `$R`，读代码在 `scripts/`。先用归档表、清单和脚本里的路径函数定位文件。物理尝试均已消费，禁止重试或补样。历史 README 是详细命令、逐 seed 结果及控制变量的索引，不能把其中首次启动命令当作查询命令。
+
+|目录|主要数据与读取入口|
+|---|---|
+|`fixed-grasp-prior-ablation-v1`|`calibration.json`。由 2400001/gt 第 31–40 轮 `action_round_NN.npz` 每独立 seed 首动作前的 label_pose 得到平移均值和 SO(3) 内在均值。217 个训练抓持只做标定，不假定有完整 RGB。见 `fixed_grasp_prior.py`。|
+|`grasp-x-generalization-v1` 等|1973000–1973007，72 次，触觉组 17 个合法首帧（0/−1/+1 为 6/5/6）。加上固定先验消融的 14 个正常帧为历史诊断 31 帧，20 个 seed。用 `grasp_x_single_frame.load_frames()`。|
+|`grasp-x-selective-supervision-v1`|`locked.npz[current_H5]`、各 Encoder 的 .npy。48/8 个抓持提供合成 train/validation 上下文，区别于 217 抓持。见 `grasp_x_selective.py`。原 48/8/8 和探针资格记录另见 README 相关章节及 `$J/oracle-bridge-task-relative18-v1/memory-qualification-v1/`。|
+|`grasp-x-nonlinear-readout-v1`|`<group>/<seed>/frame.npz`、handoffs.csv、locked.npz。1974000–1974031，0、±0.5、±1 mm，160 次仅交接，无策略动作。144 合法帧、30 个 seed，27 个五档齐全。用 `grasp_x_nonlinear.py`。|
+|`grasp-x-h5-closed-loop-v1`|`<zero或minus或plus>/<A或B或L>/<seed>/eval_<seed>.npz` 与 record.json。1975000–1975031，288 次，A 固定、B 原定位、L 单次 H5 各 87 条合法轨迹。用 `grasp_x_h5_closed_loop.py`、`grasp_x_h5_temporal.paths(k)`。|
+|`grasp-x-h5-temporal-replay-v1`、`grasp-dynamic-pose-readout-v1`|前者 motion、pred 和 protection.csv，后者 manifest.json、context、features、weights、oof、curves。例 `oof/plus_L_1975000.npz`，键 fold、C、D。用 `grasp_dynamic_pose.py`、`grasp_dynamic_attribution.archived(i)` 取运动、同源 H5 首帧与锁定 C/D，检查对应 seed 属于 test。|
+|`grasp-dynamic-pose-attribution-v1`|`grasp_dynamic_attribution.py` 的 point_terms、commands 复用同点几何和冻结 Actor 同帧重算，切勿执行反事实动作。|
+|`grasp-initial-6d-readout-v1`、`grasp-initial-x-ry-attribution-v1`|前者 design.npz、banks、locked.npz、frames，见 `grasp_initial_6d.py`。后者 samples、motion，见 `grasp_initial_x_ry.py`，含 8 个验证上下文和五档 144 帧八组合反事实。|
+|`grasp-initial-continuous-supervision-v1`|`grasp_initial_continuous.py`。先查 manifest.json、selection.json、frames_means.csv、dense_means.csv、response_means.csv、motion_means.csv、各 *_pairs / *_ci。B 主对照取 `locked.npz[current_B_fixed]`，区别于 selected。训练分片是复用旧 banks 加 index/extra 的去重存储，按 assemble() 恢复，不能把 extra 当完整 B。|
+
+三套首帧分别报告，重复研究后均属于诊断归档。闭环主要来源 L 仅 87 条，30 个基础 seed，22,185 个动作前状态。A/B 为跨控制检查。三来源合计 261 条、66,007 个动作前状态，不能作独立样本数。动作数 n 对应 n+1 个观测，估计用 [0,n)，终观测另作保护核对。偏移标签取实际同帧 GT，不能拿预设 X 当标签。组名 `minus_half/plus_half` 是中间两档。
+
+## 研究脉络与证据边界
+
+按以下实验名可在 README 中定位原命令和完整分母。距离默认 µm，角度为度，旧成功率只在相同协议内比较。
+
+1. **控制与跟踪**　Bridge 从 175D 删除 z 得 47D 没有复现 18D 的任务相对状态收益。冻结 18D 严格 Bridge 的 GT / 预测为 7/8、0/8。换成原孔口新 GT 源策略后，21001–21004 两种输入均 4/4，1971430–1971445 为 14/16、12/16，合法交接均 14。说明旧精度阈值不构成插入的必要条件。联合训练与冻结适应未显示稳定额外收益，不能排除训练条件影响。
+2. **恢复与保持**　`tracking-near-plane-audit-v1` 发现持续逆向 Rx 消耗右侧近裁面余量。单拒 1971437 只延后一步，1971434 未触发且 reset 微差，最终非法 prior，合计 0/2。直接 CAD 重定位支持无新提案情形，四个开发 seed 同轮 2/4→4/4。1971434、1971436、1971437、1971444 只作开发回归。1972000–1972015 的 `tracking-necessity-ablation-v1` 三组均 14/16、合法 14/14，恢复未触发。不能证明等效、无需触觉或历史无效。
+3. **固定先验到 H5**　同一批 16 个 seed 的固定先验与触觉首帧保持均 14/14 合法后成功，先验首帧 ADD 136，原定位 419。扩大 X 后触觉有收益，+1 mm 的 1973001 仅固定组滑移。粗检索和换选能改善误差，原 Decoder 同 ID 修正弱，换 RGB 重编码的 Memory 有可读 X 但原头响应极小。早期冻结探针在正常分布误修正，残差分解指向其他轴，尤其 Rx、Y×Rx，X 与 Ry 局部近共线，统一投影还损伤 X。H5 用合成多尺度全轴扰动训练零截距线性 **X** 头。单帧特征为相同 low 下实测与先验渲染的空间 M 差，float32 按原序作差再转 float64，50,688 系数已含缩放。仅修正一次 TCP 系 CAD 原点 X。二次核 Q 降低部分过冲，±0.5 mm 无稳定净优势，额外依赖支持特征。
+4. **H5 闭环**　`2f9a4fc` 中 H5 与 current_L 系数和 λ 一致。固定 / 原触觉 / H5 成功 85、86、87，各 96 次、合法各 87 次。差异仅在 +1 mm 三例滑移。固定组 1975023、1975024 以旋转为主，原触觉 1975019 以 Z 为主。H5 成功轨迹只作同 seed 参考，不能推断会避免其他策略的滑移。
+5. **动态六维**　`7ebdfea` 首帧保持 / 逐帧 H5 / 历史 H5 动态原点 X MAE 146.56 / 167.08 / 167.02。力臂运动使单轴静态监督难直接迁移。`20beef8` 以首帧为参考拟合 Δg 和 ω=Log(RₜR₀ᵀ)，特征为实测减各时刻固定先验渲染后再减本回合首帧差，首帧恒零，绝不能拿它作首帧定位。30 个 seed 按 20261216 打乱，五折 18/6/6，同 seed 的偏移和控制来源均同折，只用 L 拟合和验证，训练取 10、20…250，历史仍连续。C 单帧 73.72、D 原生历史 73.00、重复当前 RGB 73.51。统一总尺度后五帧 Cat 80.40、同五帧注意力 73.23。未显示强历史增量或稳定的预训练优势；三例失败仍存在覆盖、方向和幅度问题。
+6. **为何优先首帧**　`43a26ee` 的重建用 R̂ₜ=Exp(ω̂)R̂₀，p̂ₜ=p̂₀+Δĝ−(R̂ₜ−R̂₀)r。H5 配动态 D 的动态 ADD 76.52→33.48，绝对 ADD 190.91→187.74。初始与运动误差会抵消，须看同点平方项与交叉项。`15f7aba` 五档 H5 / 加 Z / GG-balanced 首帧 ADD 162.51 / 126.11 / 96.46。监督坐标一阶变换本身近等价，数据中心与覆盖要单独比较。
+7. **过冲归因**　`d8531a8` 的 +1 mm 28 次原点过冲，26 次抓持点已过冲，22 次力臂放大。纯 X 就会诱发虚假 Ry。L 来源 +1 档叠加动态 D 时 ADD 增加 16.49，只用 GT 修抓持点 X、只修 Ry、两者都修时变化 −13.92、−4.88、−39.74。GT 替换仅给改善空间。这促成了已完成的连续监督对照。
+
+## 连续监督已完成，勿重复启动
+
+用户已下达的 `grasp-initial-continuous-supervision-v1` 全部 12 项要求均已执行，见 [README 的协议、结果和复现](README.md#首帧六维连续-x-监督与-ry-独立扰动) 及[逐项交付索引](README.md#连续监督原任务与完成范围)。运行、提交、推送和中文报告已完成。以下是接续所需的锁定条件。
+
+- A 复用 GG-balanced；B 仅连续 X；C 仅重排 Ry；D 两者一起；E/F 在 C/D 上仅把非零 Ry 加倍。每组每个 Encoder 均为 48×9×9=3,888 行。X 由 4 个非零幅度变成 192 个，B/D/F 共享镜像分层表，C/D 共享受约束的 Ry 重排，种子 20261219。其余四轴逐行相同。抓持点监督为 Δg 和左乘 ω，`R̂=Exp(ω̂)R_prior`、`p̂=g_prior+Δĝ−R̂r`。模型只读取当前首帧，不依赖 GT。
+- current 和 random71/72/73，固定 λ=0.01 为主，独立选模另报。O/G 验证各 512，四类等权 ADD。current 只有 F 选到 1e−6，五档 ADD 由统一 λ 的 61.14 变为 68.13。未按物理结果重选。统一 λ 的 **B 是当前下一次对照的建议参照**，没有替代工作基线。
+- A→B 稠密原点 X MAE 63.89→13.21，虚假 Ry 0.0774°→0.0081°，旧非零锚点 3.96→16.17。五档 ADD 96.46→59.29，30/30 seed 改善，实体端点 134.98→99.25，Z 7.24→6.70。+1 mm 原点 MAE 240.23→103.83，仍 23/28 过冲。纯 X 项 +235.70→+81.02，力臂项 +125.50→+12.93。初始原点误差 ≤50 µm 的五档 5 帧反而 7.35→32.71。B 纯 Ry 增益 0.231，扩围 F 为 0.600，但联合干扰更大。重排不保证独立，current 未稳定胜过三个随机 Encoder。
+- B 在 L 来源的全程保持→叠加动态 D，绝对 ADD 97.78→71.73，实体端点 191.10→127.51，TCP 平移命令偏差 1.720→0.972。+1 mm 档 ADD 差从原方案 +16.49 变为 −15.69，23/29 改善，95% 配对区间 [−25.06,−5.20]。相邻命令变化略增。动态 D 没有重拟合，未执行新动作。
+
+## 任务状态与下一步
+
+- **正在执行**　交接前没有待监控的项目实验，未安排后台续跑。新会话先核对实际进程、Git 和归档，不以遗留 pid 或过期日志判断在跑。
+- **已完成**　上列预算均已结算，包括连续监督。完整实验命令、表格、图及解释边界按 README 检索。README“历史分支交接索引”补记原 AGENTS 中易误读的版本与中断点。
+- **中止或提前停止**　孔沿混合 v2 第 4 轮中断、差分 PPO 第 11 轮暂停、旧 18D 首跑保存中断、新运行另计；Bridge 预算续训停于 30、联合严格停于 35、原孔口联合停于 58。均无继续授权。不要因为脚本写有更大上限而补跑。
+- **尚未执行或批准**　没有已确定待启动的新实验。上一轮唯一建议是在 B 的连续监督下保持相同数据与预算，单独对照线性和非线性六维残差读出，关注真实 Ry、虚假 Ry、近零稳定性和联合扰动。此前 Q 仅验证 H5 单轴 X，不能代替该对照。未约定新模型结构、预算变更、seed 或训练命令。待用户决定，不自行启动。
+- **开放问题**　是否能同时保留大偏移反馈和近零精度，剩余误差在多大程度上来自监督覆盖、线性容量或表征，历史内容能否在强接触/滑移时提供独立信息，以及新六维方案是否有闭环净收益，都未解决。未启动端到端 Decoder、Encoder 预训练、Touch2Trace、PPO 或新物理测试。

@@ -1,5 +1,9 @@
 # pose_while_inserting
 
+> **跨会话入口**　先完整阅读 [AGENTS.md](AGENTS.md) 和 [PROJECT_STATE.md](PROJECT_STATE.md)。本文件保留各阶段当时的设置、复现命令、预算与实测，章节内“当前”“尚未执行”等描述有各自的时间范围。先确认目标实验和执行权限，再使用相应命令。已消费的物理清单不重复运行。
+>
+> [历史分支交接索引](#历史分支交接索引) · [连续监督原任务与完成范围](#连续监督原任务与完成范围) · [连续监督结果](#首帧六维连续-x-监督与-ry-独立扰动)。首节的 Nominal 工作基线、原孔口 18D 研究源策略及独立离线读出各自保留。
+
 最小 Isaac Lab v2.3.2 external Python 项目。项目目录及 Python 包名是 `pose_while_inserting`；Conda 环境名是 `pose2insert`。普通包导入不启动 Isaac Sim。环境与包初始化已完成；当前入口支持 AutoMate 00015 资产、FR3 空载、双侧 WS 随动、有重力夹持与对齐插入验证。
 
 ## 当前 00015 策略执行基线
@@ -6680,3 +6684,39 @@ A 的 ADD 配对差 +16.49 [4.54,29.55]。B 为 −15.69 [−25.06,−5.20]，�
 全部偏移按 seed 等权，B 绝对 ADD 97.78→71.73、端点 191.10→127.51，TCP 平移偏差 1.720→0.972。几何和控制反事实均来自原动作后的固定观测。没有执行反事实命令，没有新增物理数据或闭环成功率结论。冻结网络、原 H5、动态头、工作权重及默认路径均未改动。
 
 **结论与边界**　连续覆盖降低了档间失真（剔除零点的 100 个位置原点 MAE 64.53→13.34），代价是旧锚点精度降低。单纯置换不保证去相关，每个有符号位置有非零 Ry 的上下文从 48 变为 45–48。较大 Ry 范围缓解旋转低估，但未同时解决交互、近零和过冲。数据支持下一步在 B 的连续监督上固定分布，单独比较线性与非线性残差读出对真实旋转及近零的影响。当前没有同分布下的容量对照，不能将残差归因于线性容量上限，也不足以优先启动 Encoder 预训练。未开展后续实验。
+
+## 历史分支交接索引
+
+原 AGENTS 中的阶段记录按以下位置归档。各实验的完整表格和命令沿用上文，按实验名或小节标题检索。历史交接原文可在 [08283b3 的 AGENTS.md](https://github.com/hakaqaq/pose2insert/blob/08283b35a163693dbdb162184f6d401796821182/AGENTS.md) 逐项追溯。以下路径以各节的缓存根目录为准，记录的是当时的执行情况。
+
+|研究段|原记录所在位置及易混淆的复现信息|
+|---|---|
+|硬件、渲染与几何|从“AutoMate 00015 单组资产”到“固定 in-hand 位姿库与 Top-8 检索”。`--insert` 对齐与 `--touch` 孔沿轻触为不同前奏。`--observe` 刚性深度与 `--observe-rgb --enable_cameras` 光学代理分开。100 对 CAD 采样、00015 的 SDF、Powell 局部 RGB 基准及几何 Mask 评分分别保留。|
+|首帧与时序|“真实 reset 首帧感知训练”下的固定四例、48/8/8、冻结评分和 RGB 重排，继而是 12/4/4 的阶段 B。保留 `expanded_best.pt`、`sequence-pose/temporal_best.pt` 及追加监督的 `stability_temporal_best.pt`，不将四例拟合纳入新测试。|
+|早期联合 PPO|阶段 C 单环境 `--joint-ppo` 的 check/train/evaluate 与 continue/continue-eval 分开。原四例沿用旧滑移定义，续训用抓持点，40 轮 10,240 步。轻触前奏验收、IndustReal 的 1,000 点 SDF/SAPU 移植、SBC disabled、混合奖励及孔口固定初态依次见对应小节。混合 v2 第 4 轮中断，保留第 3 轮和已采集 rollout。|
+|采集与执行|parallel-infra、旧四环境长训（已停止清理）、fast-reset-parallel、64 槽长训各自归档。`fast-reset-parallel-v1/batched64-v1/joint.pt` 指向 `round_107.pt`。差分 `progress-sdf-sapu-v1` 暂停在第 11 轮。历史 Leaky PLAI 用 `--execution-mode leaky`。见首节 Nominal 对照、近目标课程、GT 策略、35082/51010 求解器与力臂诊断及 `oracle-easy-v1/reference-memory-v1/`。仅记录力的诊断续行不能外推到正式保护。|
+|Bridge 消融|“Bridge 纯 PPO 的探索和装配位姿进展”中 B 显式用 `--reward-profile pose-progress`，A 用 sdf-progress。B 的 `--bridge-budget-50 --resume --rollouts 50` 已完成，20/50 轮均 2/8，独立保留旧评估。当时其他 progress 实验仍按原 20 轮预算。后续 `oracle-bridge-critic-success10-v1/round_10.pt`、Actor epoch/minibatch、181D、Plug-centric、joint-alignment、feedback-response 与 18D、47D 的方案及命令见相应节。47D 补评留在 `baseline175_eval05/`。|
+|18D 保存与分支|第一次 20,666 动作在第 5 轮保存时中断，`oracle-bridge-task-relative18-interrupted5-v1/` 的五份动作归档与日志单列，只能恢复第零轮。另起运行十轮 41,352 动作，完整逐轮保存，核对用 `scripts/check_task_relative_save.py`。其后 18D budget50 实际在 30 轮停止，勿与前述 50 轮 B 混淆。18D Bridge 在线联合到 35、原孔口末帧联合到 58。GT 从零分支的 29–30 轮接续原 28 轮，评估结果见“原孔口 18D 在线预测与冻结感知适应”。|
+|冻结 B 与 Decoder|18D 目录下的 perception-ablation、pose-stage-diagnostic、rgb-consistent-retrieval、decoder-supervised、decoder-root-cause、grasp-prior-hybrid、signed-grasp、decoder-x 系列及 matched 系列均有独立记录。历史匹配监督见 `decoder-matched-supervision-v1/frozen-x-fit/` 和 frozen-x-schedule。自参照漂移解释需看固定 λ=100 的对照。UniTac2Pose 本地 480/1,920 步、冻结精化路线、Memory 探针和 signed-x 配对与更新审计见“同组真实观测与共享候选的 X 交叉响应”下各节。区别实际 AdamW 轨迹归因与假设移除损失。|
+|原孔口故障与抓姿研究|依次查冻结适应、近裁面审计、单次拒绝、离线重定位、单次重定位及持续更新必要性。离线审计当时的建议已有后续物理记录。之后从固定先验、抓姿 X 泛化、可读性、残差分解、局部解耦到 H5、动态与首帧六维的记录按末尾章节顺序延续。一次与二次核小节所建议的 H5 闭环已完成。X–Ry 归因的 8×255=2,040 个合成状态是最近交叉网格的旧部分。|
+
+## 连续监督原任务与完成范围
+
+此处保留用户指定的 `grasp-initial-continuous-supervision-v1` 操作范围，**十二项均已执行并停止**。详细数值、图名、命令与数据目录见[同次实验记录](#首帧六维连续-x-监督与-ry-独立扰动)。这里不产生新的采样或执行预算。
+
+|项|锁定要求与交付位置|
+|---|---|
+|1 固定条件|复用 217 抓持先验、48/8 上下文、current 与随机 71/72/73、原传感器及 CAD 渲染。实测减固定先验渲染，396×128 空间特征，抓持点六维零截距 Ridge、精确刚体恢复。每上下文 81 样本、每组 3,888，按上下文及有符号采样位置等权，保持原监督总权重。|
+|2 六组|A 沿用原 GG-balanced 及缓存。B 只连续 X，C 只重排 Ry，D 同时改变两项，E/F 只放大 C/D 的 Ry。共享上下文、图像处理和 Y、Z、Rx、Rz 逐行扰动，六组均执行四套 Encoder。|
+|3 连续 X|原 0、±50、±300、±750、±1250 µm 与连续 0 加四对幅度对照。B/D/F 共用预锁分层随机表，在 0–175、175–525、525–1000、1000–1250 µm 每区间跨 48 个上下文分层，每上下文每区间一幅度、正负镜像，每位置九行同 X。保留全零和纯 X，不另加 500、1000 锚点。分布均值、标准差、分位数、幅度数和间距见 distribution。|
+|4 Ry|A/B 不动。C/D 每位置留一纯 X，其余 36 对在每上下文内置换 Ry 绝对幅度（含零），独立赋符号、保持镜像、边缘分布和正负平衡，排除新增重复纯 X。E/F 仅放大非零 Ry 两倍，尺度只来自训练标定。绕抓持点旋转，精确恢复原点。按 slots、correlations、samples 核对条件覆盖、相关及纯扰动数。训练非法取共同有效行、不补样，本次无排除。|
+|5 选模|原有设备、精度、特征维数及仅用训练集的归一化。按整数位置分配权重。统一 λ=0.01 与独立五档 λ 的 O/G 两中心四类别等权 ADD 选模并列。全部模型在物理评价前锁定。|
+|6 连续响应|8 个验证上下文另用不参与拟合或选模的 ±1250 µm 域内 25 µm 半步错位点加零。分别输出抓持点 X、Ry、恢复原点 X、有符号误差、局部斜率、奇增益、偶偏置。dense、curve、parity 区分全域、旧档与档间，记录 MAE、RMSE、P95、最大、单调违反、各区间过冲和欠修正。|
+|7 交叉解耦|复用原 X–Ry 全网格及固定抓持点 X、固定原点 X 两类几何歧义对照。检查双向虚假响应、实际 Ry 方向和增益、原点保持及联合非线性交互。单列 +500、+1000 µm 的旧 −0.316°、+0.135° 及真实 ±0.15° 响应。仅压低假旋转不能证明解耦。见 cross、response。|
+|8 已有物理首帧|五档 144、L 87、历史 31 分开。保留先验、H5、OO、原均衡组。physical、frames、near、counts 记录抓持点和原点 XYZ、旋转各轴与测地误差、ADD、实体端点、Fixture 横轴向、方向增益、两种过冲次数及幅度、非法数。逐 seed 检查 ≤50 µm、+1 过冲、−1 抵消和力臂分解。|
+|9 八组合归因|五档 144 帧复用抓持点 X、Ry、其余四轴的全部子集。factorial、lever_means 分离单项、X×Ry、其余交互、观测与渲染差，核对 +1 档原 +235.70 µm 的纯 X 项及平移和旋转来源。GT 限事后诊断。|
+|10 动态与控制|四套 Encoder 中仅 current 做六种初始化的保持与锁定五折动态 D。L 的 87 条、22,185 个动作前状态，沿用参考与重建。motion 记录绝对/动态 ADD、端点、旋转、平方分解、Actor 输入、TCP 平移旋转命令偏差及相邻抖动。单查 +1 档，ideal 保留上轮 GT 理想参照。所有命令离线。|
+|11 受控比较|连续 B−A、D−C、F−E，重排 C−A、D−B，扩围 E−C、F−D，另算两个差中差。四项主指标是稠密原点 X MAE、虚假 Ry MAE、五档 ADD、+1 原点 X MAE。合成按上下文、物理按基础 seed 配对，保留均值、中位数、改善/恶化、95% Bootstrap 区间和逐对数据。|
+|12 表征与结论|相同监督比较四套 Encoder 的连续位置、虚假与真实 Ry、抓持点、原点、ADD 及端点。交付连续响应、交叉热力图、逐 seed 配对及动态对照图，分别回答档间失真、虚假旋转、Ry 重排及扩围、过冲与近零、Z 等轴保持、动态退化、Encoder 训练价值、容量限制及是否需新训练。|
+
+只拟合独立六维 Ridge。未更新 Encoder、原 Decoder、H5、Actor、Critic 或动态头，未新增网络、比例校准、阈值、门控或部署变更，未启动物理仿真、PPO、Touch2Trace 或后续模型实验。归档复用不构成新独立测试。
