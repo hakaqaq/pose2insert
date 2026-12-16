@@ -311,12 +311,12 @@ def subsets(group, seed, gt):
 
 
 @torch.no_grad()
-def frames(shard):
+def frames(shard, *, root=OUT, keys=KEYS, head_cls=Ry):
     assert shard in range(4)
     probes, renderer = base.s.frozen()
-    heads = [Ry(e) for e in ENC]
+    heads = [head_cls(e) for e in ENC]
     for i, (arm, g, seed, name, a) in enumerate(cont.iter_frames(shard)):
-        dst = OUT / "frames" / name
+        dst = root / "frames" / name
         if dst.exists():
             continue
         assert a["available"][0].all()
@@ -354,12 +354,12 @@ def frames(shard):
         flat = p.reshape(-1, 7)
         recovered = base.labels(P, flat)["G"].reshape(y.shape)
         np.testing.assert_allclose(recovered, y, atol=1e-8, rtol=0)
-        np.testing.assert_array_equal(y[:, :, KEEP], np.repeat(y[:, :1, KEEP], len(KEYS), axis=1))
-        np.testing.assert_allclose(p[0, KEYS.index("B")], saved[0, 0], rtol=0, atol=1e-10)
+        np.testing.assert_array_equal(y[:, :, KEEP], np.repeat(y[:, :1, KEEP], len(keys), axis=1))
+        np.testing.assert_allclose(p[0, keys.index("B")], saved[0, 0], rtol=0, atol=1e-10)
         np.testing.assert_allclose(
-            p[0, KEYS.index("C")], saved[0, names_current(labels, "D")], rtol=0, atol=1e-10
+            p[0, keys.index("C")], saved[0, names_current(labels, "D")], rtol=0, atol=1e-10
         )
-        tags = [dict(arm=arm, group=g, seed=int(seed), encoder=e, method=m) for e in ENC for m in KEYS]
+        tags = [dict(arm=arm, group=g, seed=int(seed), encoder=e, method=m) for e in ENC for m in keys]
         rows = list(cont.pose_rows(tags, gt, flat, d, renderer, base.rot(a["tcp_in_fixture"][0])))
         t = base.labels(P, gt[None])["G"][0]
         for r, u in zip(rows, y.reshape(-1, 6)):
@@ -378,7 +378,7 @@ def frames(shard):
             pred=p,
             y=y,
             target=t,
-            keys=KEYS,
+            keys=keys,
             rows=json.dumps(rows),
             issues=[r["issue"] for r in rows],
             **aux,
@@ -420,23 +420,23 @@ def major(e):
 
 
 @torch.no_grad()
-def motion():
+def motion(*, root=OUT, keys=KEYS, methods=None, save=save, extra=()):
     import grasp_dynamic_attribution as dyn
 
     torch.backends.cuda.matmul.allow_tf32 = False
-    methods = major("current")
-    ix = [KEYS.index(m) for m in methods]
+    methods = major("current") if methods is None else methods
+    ix = [keys.index(m) for m in methods]
     rows = []
     with base.old.loop.gx.once.frozen_source() as (_, models, _, _):
         for j, i in enumerate(dyn.LIDS):
             k = dyn.ROWS[i]
             src, name = base.old.replay.paths(k)
-            dst = OUT / "motion" / name
+            dst = root / "motion" / name
             if dst.exists():
                 with np.load(dst) as z:
                     rows.extend(json.loads(str(z["rows"])))
                 continue
-            with np.load(OUT / "frames" / name) as z:
+            with np.load(root / "frames" / name) as z:
                 assert not any(z["issues"][ix])
                 initial = z["pred"][0, ix]
             v, _, _, d = dyn.archived(i)
@@ -462,7 +462,7 @@ def motion():
                 angle=base.old.angle(rot @ r.transpose(0, 2, 1)),
             )
             ctrl, details = dyn.commands(models["actor"], src, np.concatenate([est, gt[None]]))
-            for key in ("input18", "tcp", "tcp_deg", "jitter", "jitter_deg"):
+            for key in ("input18", "tcp", "tcp_deg", "jitter", "jitter_deg", *extra):
                 curves[key] = ctrl[key][:-1]
             with np.load(old.OUT / "motion" / name) as z:
                 for new, prior in [("B", "A"), ("C", "D")]:
@@ -497,7 +497,9 @@ def motion():
     save("motion", rows)
 
 
-def aggregate(name, rows, groups, fields, tests=(), compare_enc=False):
+def aggregate(
+    name, rows, groups, fields, tests=(), compare_enc=False, *, save=save, contrasts=None, methods=None
+):
     keys = [*groups, "encoder", "method"]
     units = old.means(rows, [*keys, "seed"], fields)
     overall = old.means(units, keys, fields)
@@ -506,7 +508,7 @@ def aggregate(name, rows, groups, fields, tests=(), compare_enc=False):
     if not tests:
         return
     pairs, ci = [], []
-    picks = lock()
+    picks = lock() if contrasts is None else None
     for group, part in xr.blocks(units, *groups).items():
         val = {
             k: {r["seed"]: np.array([r[m] for m in tests]) for r in block}
@@ -544,29 +546,30 @@ def aggregate(name, rows, groups, fields, tests=(), compare_enc=False):
                 )
 
         for e in sorted({k[0] for k in val}):
-            for a, b in PAIRS:
+            for a, b in (PAIRS if contrasts is None else contrasts):
                 compare(e, a + "-" + b, [(e, a), (e, b)])
-            compare(e, "interaction", [(e, m) for m in "ECDB"])
-            for k in "LQ":
-                for metric in ["ry", "add"]:
-                    m = picks[e][k][metric]
-                    compare(e, k + "_" + metric + "-B", [(e, m), (e, "B")])
+            if picks is not None:
+                compare(e, "interaction", [(e, m) for m in "ECDB"])
+                for k in "LQ":
+                    for metric in ["ry", "add"]:
+                        m = picks[e][k][metric]
+                        compare(e, k + "_" + metric + "-B", [(e, m), (e, "B")])
             if compare_enc and e != "current":
-                for m in major("current"):
+                for m in (major("current") if methods is None else methods):
                     compare(e, "current-" + e + "_" + m, [("current", m), (e, m)])
     save(name + "_pairs", pairs)
     save(name + "_ci", ci)
 
 
-def synthetic():
+def synthetic(*, root=OUT, keys=KEYS, save=save, aggregate=aggregate):
     poses, ids = cont.grid_poses()
     truth = xr.split_pose(poses)
     off = np.r_[np.arange(255, 305), 0, np.arange(305, 355)]
     curves, dense, cross, summary = [], [], [], []
     for e in ENC:
         for ep in np.unique(old.EP):
-            y = np.load(OUT / "grid" / f"{e}_{ep}.npy")
-            for j, m in enumerate(KEYS):
+            y = np.load(root / "grid" / f"{e}_{ep}.npy")
+            for j, m in enumerate(keys):
                 tag = dict(encoder=e, method=m, seed=int(ep))
                 values = xr.split_pose(base.reconstruct(P, y[:, j], "G"))
                 # Use the actual output coordinate, avoiding tiny SO(3) round-trip signs for the zero arm.
@@ -688,7 +691,7 @@ def validation_stats():
     print("validation contexts", len(rows))
 
 
-def motion_stats():
+def motion_stats(*, read=read, aggregate=aggregate):
     rows = read("motion")
     fields = list(rows[0])[7:]
     aggregate("motion", old.expanded(rows), ["group", "mode"], fields, fields)
@@ -709,7 +712,7 @@ def mobius(x):
     return out
 
 
-def attribution(meta, subset, eight, observed, t):
+def attribution(meta, subset, eight, observed, t, *, keys=KEYS):
     # Each subset has its own true Ry, including zero when Ry is absent.
     v = subset
     u = eight
@@ -760,12 +763,12 @@ def attribution(meta, subset, eight, observed, t):
         data["pair_" + name] = signed[(1 << i) + (1 << j)]
         # Shapley interaction index, sharing a k-way dividend over k-1.
         data["interaction_" + name] = ((BITS[:, i] * BITS[:, j]) / np.maximum(1, cardinality - 1)) @ signed
-    for m, k in enumerate(KEYS):
+    for m, k in enumerate(keys):
         vals = {key: float(arr[m]) for key, arr in data.items()}
         yield dict(meta, method=k, true_ry=t, **vals, **{key + "_abs": abs(x) for key, x in vals.items()})
 
 
-def distribution(rows):
+def distribution(rows, *, save=save):
     keys = ["arm", "group", "encoder", "method"]
     results = []
     for tag, part in xr.blocks(rows, *keys).items():
@@ -790,9 +793,11 @@ def distribution(rows):
     save("distribution", results)
 
 
-def physical_stats():
+def physical_stats(
+    *, root=OUT, keys=KEYS, save=save, aggregate=aggregate, extra_metrics=(), extra_effects=()
+):
     rows, terms = [], []
-    for path in sorted((OUT / "frames").glob("*.npz")):
+    for path in sorted((root / "frames").glob("*.npz")):
         with np.load(path) as a:
             part = json.loads(str(a["rows"]))
             rows.extend(part)
@@ -806,9 +811,10 @@ def physical_stats():
                             a["eight"][j],
                             a["y"][j, :, 4],
                             a["target"][4],
+                            keys=keys,
                         )
                     )
-    assert len(rows) == 262 * 4 * len(KEYS) and len(terms) == 144 * 4 * len(KEYS)
+    assert len(rows) == 262 * 4 * len(keys) and len(terms) == 144 * 4 * len(keys)
     save("physical", rows)
     save("attribution", terms)
     f = list(rows[0])[6:]
@@ -817,10 +823,10 @@ def physical_stats():
         old.expanded(rows),
         ["arm", "group"],
         f,
-        ["mae", "ry", "angle", "abs_lever", "x", "add", "tip", "lateral", "axial", "cancel"],
+        ["mae", "ry", "angle", "abs_lever", "x", "add", "tip", "lateral", "axial", "cancel", *extra_metrics],
         True,
     )
-    distribution(old.expanded(rows))
+    distribution(old.expanded(rows), save=save)
     near = []
     for r in rows:
         t, u = [np.array([[r["gx_" + k], 0.0, r["ox_" + k]]]) for k in ["required", "pred"]]
@@ -847,6 +853,7 @@ def physical_stats():
             "pure_err_abs",
             *["phi_" + k + "_abs" for k in AXES],
             *["cost_" + k for k in AXES],
+            *extra_effects,
         ],
     )
     print("physical", len(rows), "invalid", sum(bool(r["issue"]) for r in rows), "attribution", len(terms))
