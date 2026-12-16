@@ -19,8 +19,8 @@ def write(path, data):
     path.write_text(json.dumps(data, indent=2, default=lambda x: x.tolist()))
 
 
-def table(name, rows):
-    with (OUT / f"{name}.csv").open("w") as f:
+def table(name, rows, dest=OUT):
+    with (dest / f"{name}.csv").open("w") as f:
         writer = csv.DictWriter(f, list(dict.fromkeys(k for row in rows for k in row)))
         writer.writeheader()
         writer.writerows(rows)
@@ -366,13 +366,18 @@ def full(j, x, eps):
     # Isaac Lab quaternion TorchScript is already warm after the physical reset.
     distribution(x, eps[0], 0, j.as_tensor(eps[0].online_pose[:4], "cuda"))
     stats = j.check_terminal_rollout(eps, x.actor, x.critic, x.c, True)
-    rows = [check(j, x, e, 0, infer_segment(x, e, 0, len(e.transitions)))[0] for e in eps]
+    rows = [
+        check(j, x, e, e.update_start, infer_segment(x, e, e.update_start, len(e.transitions)))[0]
+        for e in eps
+    ]
     return {**stats, **{k: max(row[k] for row in rows) for k in rows[0]}}
 
 
 def groups(j, x, eps, m):
     chunks = [
-        (e, i, min(i + j.BPTT, len(e.transitions))) for e in eps for i in range(0, len(e.transitions), j.BPTT)
+        (e, i, min(i + j.BPTT, len(e.transitions)))
+        for e in eps
+        for i in range(e.update_start, len(e.transitions), j.BPTT)
     ]
     x.rng.shuffle(chunks)
     schedule = j.UpdateSchedule.from_checkpoint(x.c, {"update_schedule": m["schedule"]})
@@ -494,7 +499,7 @@ def gradient_rows(modules, sums, counts):
     return rows
 
 
-def measure_one(j, x, eps, m, sdf):
+def measure_one(j, x, eps, m, sdf, dest=OUT):
     from pose_while_inserting.parallel_update import critic_backward
 
     torch.cuda.reset_peak_memory_stats()
@@ -601,7 +606,7 @@ def measure_one(j, x, eps, m, sdf):
         if name not in ("actor", "critic"):
             assert (norm(g) == 0) == (x.mode == "frozen")
             assert (norm(sums["all"]["policy"][name]) == 0) == (x.mode != "joint")
-    table(x.mode + "_gradients", rows)
+    table(x.mode + "_gradients", rows, dest)
     result = dict(
         mode=x.mode,
         n=size,
@@ -625,9 +630,9 @@ def measure_one(j, x, eps, m, sdf):
             policy={k: v.cpu() / size for k, v in sums["all"]["policy"].items()},
             numpy_rng=x.rng.bit_generator.state,
         ),
-        OUT / (x.mode + "_grad.pt"),
+        dest / (x.mode + "_grad.pt"),
     )
-    write(OUT / (x.mode + "_pre.json"), result)
+    write(dest / (x.mode + "_pre.json"), result)
     print("MINIBATCH", x.mode, result["n"], result["errors"], times, flush=True)
 
 
@@ -692,7 +697,7 @@ def preconditions(m):
     return pre, grads
 
 
-def step(x, grad):
+def step(x, grad, root=OUT):
     names = parts(x)
     before = {k: vector(ps) for k, ps in names.items()}
     for k, ps in names.items():
@@ -710,7 +715,7 @@ def step(x, grad):
     ]
     clipped = {k: vector(ps, True) for k, ps in names.items()}
     print("READY", x.mode, clips, flush=True)
-    dest = OUT / x.mode
+    dest = root / x.mode
     dest.mkdir()
     begin = r.tick()
     x.opts[0].step()
@@ -804,7 +809,7 @@ def update():
             assert (row["update"] > 0) == (mode != "frozen" or row["module"] in ("actor", "critic"))
 
 
-def evaluate(e, x, validator):
+def evaluate(e, x, validator, dest=OUT):
     from frozen_adaptation_results import rotation
     from pose_while_inserting.plug_action import ACTION_M, ACTION_RAD, plug_to_tcp
     from pose_while_inserting.ppo_env import Task
@@ -857,7 +862,7 @@ def evaluate(e, x, validator):
         np.testing.assert_array_equal(inputs.cpu().numpy(), a["actor_input"])
         np.testing.assert_array_equal(mu.cpu().numpy(), a["old_mean"])
     np.savez(
-        OUT / f"{x.mode}_{e.group}.npz",
+        dest / f"{x.mode}_{e.group}.npz",
         pose=hand,
         inputs=inputs.cpu().numpy(),
         mu=mu.cpu().numpy(),

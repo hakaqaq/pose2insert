@@ -509,10 +509,11 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
         control_pose_source = frozen_control
     if memory_rollout:
         if (deterministic or pose_update_mode != "memory_history" or control_pose_source
-                or pose_ablation or policy_boundary or reserve_action or reject_near_once
+                or pose_ablation or reserve_action or reject_near_once
+                or (policy_boundary and not hasattr(memory_readout, "rebuild"))
                 or not env.inserted_at_horizon or env.oracle_control or not env.success_terminal
                 or env.action_profile != "plug-centric" or models[2].observation_profile != Actor.TASK_PROFILE):
-            raise ValueError("Expected an uninterrupted stochastic 18D history rollout")
+            raise ValueError("Expected a stochastic 18D history rollout")
         control_pose_source = "predicted"
     gt_initial = pose_update_mode == "gt_initial_hold"
     if gt_initial != (control_pose_source == "gt_initial_hold"):
@@ -785,9 +786,25 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
             break
         if policy_boundary is not None:
             changed = policy_boundary(e, t)
-            if changed and (privileged or frozen_control):
+            if memory_rollout and changed == "batch_cut":
+                # End the budget before drawing another action. Keep the pre-update bootstrap.
+                e.transitions[-1]["truncated"] = True
+                e.reason = "batch_cut"
+                break
+            if changed and memory_rollout:
+                pose, status = memory_readout.rebuild(sensor_data, t)
+                e.status[t] = status
+                e.pose_candidates[t] = pose[0].detach().cpu().numpy().copy()
+                if status != "ok":
+                    e.reason = status
+                    e.online_pose[t] = np.full(7, np.nan)
+                    e.pose_source[t] = "unused"
+                    break
+                e.online_pose[t] = e.pose_candidates[t].copy()
                 v = value_at(critic, d, t).item()
-            if changed and not (privileged or frozen_control):
+            elif changed and (privileged or frozen_control):
+                v = value_at(critic, d, t).item()
+            elif changed:
                 if stage:
                     stage("rebuild")
                 # The optimizer changed both encoder and tracker. Rebuild from this
