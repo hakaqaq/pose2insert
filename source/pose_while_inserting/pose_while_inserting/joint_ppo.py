@@ -498,7 +498,7 @@ def relocalize_once(renderer, library, frame, prior, proposal, status, event, ti
 
 
 @torch.no_grad()
-def collect(env, models, renderer, library, extractor, bg, seed, limit, deterministic, *, initial_only=False, batched_retrieval=True, reserve_action=None, policy_boundary=None, stage=None, pose_ablation=None, control_pose_source=None, frozen_control=None, reject_near_once=False, relocalize_near_once=False, pose_update_mode=None, fixed_prior=None):
+def collect(env, models, renderer, library, extractor, bg, seed, limit, deterministic, *, initial_only=False, batched_retrieval=True, reserve_action=None, policy_boundary=None, stage=None, pose_ablation=None, control_pose_source=None, frozen_control=None, reject_near_once=False, relocalize_near_once=False, pose_update_mode=None, fixed_prior=None, h5_readout=None):
     from .ws_observation import UnloadedReferenceError
     if control_pose_source is not None and not (
             deterministic and pose_ablation in ("privileged_actor", "joint_tactile", "frozen_adaptation") and not policy_boundary
@@ -510,10 +510,13 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
     gt_initial = pose_update_mode == "gt_initial_hold"
     if gt_initial != (control_pose_source == "gt_initial_hold"):
         raise ValueError("Expected matching GT initialization mode")
-    fixed = pose_update_mode == "fixed_prior" or gt_initial
+    h5 = pose_update_mode == "h5_initial_hold"
+    if h5 != (h5_readout is not None) or (h5 and (control_pose_source != "predicted" or relocalize_near_once or initial_only)):
+        raise ValueError("H5 requires a frozen, full predicted evaluation without recovery")
+    fixed = pose_update_mode == "fixed_prior" or gt_initial or h5
     hold = pose_update_mode in ("hold", "tactile_initial_hold")
-    if ((pose_update_mode == "fixed_prior") != (fixed_prior is not None)
-            or (fixed_prior is not None) != (control_pose_source == "fixed_prior")):
+    if ((pose_update_mode in ("fixed_prior", "h5_initial_hold")) != (fixed_prior is not None)
+            or (fixed_prior is not None) != (control_pose_source == "fixed_prior" or h5)):
         raise ValueError("Fixed evaluation requires a locked pose and explicit source")
     privileged = control_pose_source == 'gt' or (pose_ablation == 'privileged_actor' and not control_pose_source)
     if pose_ablation and not privileged and (not deterministic or policy_boundary or reserve_action):
@@ -530,7 +533,7 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
         e.control_pose_source = control_pose_source
         e.pose_candidates = []
     if pose_update_mode:
-        if (pose_update_mode not in ("tracking", "hold", "fixed_prior", "tactile_initial_hold", "gt_initial_hold")
+        if (pose_update_mode not in ("tracking", "hold", "fixed_prior", "tactile_initial_hold", "gt_initial_hold", "h5_initial_hold")
                 or (pose_update_mode == "hold" and not relocalize_near_once)
                 or (pose_update_mode in ("fixed_prior", "tactile_initial_hold", "gt_initial_hold") and relocalize_near_once)):
             raise ValueError("Incompatible evaluation pose update and recovery modes")
@@ -628,8 +631,15 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
                 sensor_data = {k: d[k] for k in ("images", "low", "available", "opening_m", "observed", "valid",
                                                    "joint_position_m", "reference_m", "initial_ids", "initial_pose",
                                                    "initial_mask") if k in d}
-            pose, status = advance(renderer, enc, dec, sensor_data, t, pose, features, enc.cfg.history,
-                                   details=detail, hold=hold, fixed=fixed)
+            if h5 and t == 0 and d["available"][0].all():
+                pose, e.h5_um, issue = h5_readout(sensor_data, pose)
+            else:
+                issue = None
+            if issue:
+                status = issue
+            else:
+                pose, status = advance(renderer, enc, dec, sensor_data, t, pose, features, enc.cfg.history,
+                                       details=detail, hold=hold, fixed=fixed)
         if control_pose_source:
             proposal = None if fixed or (hold and t) else pose
             e.pose_candidates.append(proposal[0].cpu().numpy().copy() if proposal is not None else np.full(7, np.nan))
@@ -733,6 +743,8 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
                 return pre, tcp_action, logp, behavior
             return pre, action, logp, behavior
 
+        if t == 0 and pose_update_mode:
+            e.localization_ms = (perf_counter() - tic) * 1000
         if status == "ok" and policy_boundary is None:
             pre, action, logp, behavior = sample_action()
         elapsed = (perf_counter() - tic) * 1000
