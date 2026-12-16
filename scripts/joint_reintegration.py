@@ -626,6 +626,10 @@ def batch(env, m, w):
 def physical():
     m, w = ready()
     assert any(not folder(*r).exists() for r in m["order"])
+    run_physical_scene(lambda env: batch(env, m, w))
+
+
+def run_physical_scene(worker):
     from isaaclab.app import AppLauncher
 
     app = AppLauncher(
@@ -638,7 +642,7 @@ def physical():
     try:
         from pose_while_inserting.fr3 import run_scene
 
-        run_scene(app, 0, "cuda:0", **loop.nl.SCENE, initial_frames=lambda env: batch(env, m, w))
+        run_scene(app, 0, "cuda:0", **loop.nl.SCENE, initial_frames=worker)
     except Exception:
         import traceback
 

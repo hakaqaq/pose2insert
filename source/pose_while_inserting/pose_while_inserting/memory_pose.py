@@ -78,11 +78,18 @@ def difference(enc, real, ref, t, history, caches):
     return spatial(observed) - spatial(rendered)
 
 
-def replay_segment(enc, head, real, ref, start, end, history=30):
+def replay_segment(enc, head, real, ref, start, end, history=30, *, online_prefix=False):
     """One fresh anchor per TBPTT segment. Do not detach or carry previous-version poses."""
     first, _ = head.initialize(enc, real["images"][:1], ref["images"][:1], real["low"][:1])
-    anchor = difference(enc, real, ref, 0, history, ({}, {}))
-    caches = {}, {}
+    initial_cache = {}, {}
+    anchor = difference(enc, real, ref, 0, history, initial_cache)
+    caches = initial_cache if online_prefix and not start else ({}, {})
+    if online_prefix:
+        # Match online single-frame CNN kernels even at a late fragment boundary.
+        for t in range(max(0, start - history + 1), start):
+            for data, cache in zip((real, ref), caches):
+                low = data["low"][t : t + 1]
+                cache[t] = enc.frame_tokens(data["images"][t : t + 1].to(low.device), low)[0]
     for t in range(start, end):
         z = difference(enc, real, ref, t, history, caches) if t else anchor
         pose, _ = head(first, z, anchor)

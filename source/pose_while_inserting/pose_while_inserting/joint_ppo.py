@@ -498,7 +498,7 @@ def relocalize_once(renderer, library, frame, prior, proposal, status, event, ti
 
 
 @torch.no_grad()
-def collect(env, models, renderer, library, extractor, bg, seed, limit, deterministic, *, initial_only=False, batched_retrieval=True, reserve_action=None, policy_boundary=None, stage=None, pose_ablation=None, control_pose_source=None, frozen_control=None, reject_near_once=False, relocalize_near_once=False, pose_update_mode=None, fixed_prior=None, h5_readout=None, memory_readout=None):
+def collect(env, models, renderer, library, extractor, bg, seed, limit, deterministic, *, initial_only=False, batched_retrieval=True, reserve_action=None, policy_boundary=None, stage=None, pose_ablation=None, control_pose_source=None, frozen_control=None, reject_near_once=False, relocalize_near_once=False, pose_update_mode=None, fixed_prior=None, h5_readout=None, memory_readout=None, memory_rollout=False):
     from .ws_observation import UnloadedReferenceError
     if control_pose_source is not None and not (
             deterministic and pose_ablation in ("privileged_actor", "joint_tactile", "frozen_adaptation") and not policy_boundary
@@ -507,6 +507,13 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
     if frozen_control:
         assert policy_boundary and not deterministic and not pose_ablation and control_pose_source is None
         control_pose_source = frozen_control
+    if memory_rollout:
+        if (deterministic or pose_update_mode != "memory_history" or control_pose_source
+                or pose_ablation or policy_boundary or reserve_action or reject_near_once
+                or not env.inserted_at_horizon or env.oracle_control or not env.success_terminal
+                or env.action_profile != "plug-centric" or models[2].observation_profile != Actor.TASK_PROFILE):
+            raise ValueError("Expected an uninterrupted stochastic 18D history rollout")
+        control_pose_source = "predicted"
     gt_initial = pose_update_mode == "gt_initial_hold"
     if gt_initial != (control_pose_source == "gt_initial_hold"):
         raise ValueError("Expected matching GT initialization mode")
@@ -544,7 +551,7 @@ def collect(env, models, renderer, library, extractor, bg, seed, limit, determin
             raise ValueError("Incompatible evaluation pose update and recovery modes")
         e.pose_update_mode = pose_update_mode
         e.pose_source, e.decoder_calls = [], []
-    if relocalize_near_once or pose_update_mode:
+    if (relocalize_near_once or pose_update_mode) and not memory_rollout:
         if not (deterministic and control_pose_source in ("predicted", "fixed_prior", "gt_initial_hold") and pose_ablation == "privileged_actor"
                 and not reject_near_once and env.inserted_at_horizon and not env.oracle_control):
             raise ValueError("Relocalization requires frozen predicted source evaluation")
