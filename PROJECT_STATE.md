@@ -1,17 +1,17 @@
 # PROJECT_STATE.md
 
-**交接时点 2026-12-16，研究基线 `08283b3`，状态为已完成、已停止。** 本次交接仅整理文档。先读 [AGENTS.md](AGENTS.md)，再读本页，按实验名或下列章节名查 [README.md](README.md)。README 的“当前”“下一步”和命令以各节记录时点为准。不要由历史命令自动恢复训练或采集。
+**交接时点 2026-12-16，最新实验 `grasp-initial-nonlinear-6d-v1`，已完成、已停止。** 本轮从 `34173ab` 接续。先读 [AGENTS.md](AGENTS.md)，再读本页，按实验名或下列章节名查 [README.md](README.md)。README 的“当前”“下一步”和命令以各节记录时点为准。不要由历史命令自动恢复训练或采集。
 
 ## 当前要解决的问题
 
 长期目标是把 CAD 引导的双侧视触觉手内位姿估计和接触丰富插入策略结合起来，让机器人在未知实际抓姿下完成物理装配。当前围绕 AutoMate 00015 分别验证首帧定位、动作中的相对运动估计和实际控制收益。扩大抓姿分布后，**当前主线为固定先验约束的首帧六维定位，并用锁定的动态六维预测检查下游价值**。
 
-最近完成的连续监督实验已在相同预算下把五档首帧 ADD 从 96.46 降至 59.29 µm。真实 Ry 仍低估，近零误修正没有稳定解决。已有证据支持继续研究读出，但尚未证明线性容量是根因。新六维结果均在既有归档上获得，未部署、未做新闭环。
+连续 X 监督把五档首帧 ADD 从 96.46 降至 59.29 µm。最新同数据核对照中，统一尺度与 λ 的完整二次读出为 65.52 µm。继续保留原连续 B 线性头作离线参照。旋转、平移和近零稳定性仍存在权衡。所有新六维结果均来自既有归档，未部署、未做新闭环。
 
 ## 在哪里工作
 
 - 实际 Git 仓库在 SSH 别名 `rlc123` 的 `/home/rlc123/pose_while_inserting`。远端 `origin` 为 [hakaqaq/pose2insert](https://github.com/hakaqaq/pose2insert)，分支 `main`。工作站 `/home/easonwang` 和临时拷贝不作仓库或权重真源。
-- 整理前 HEAD 和 origin/main 均为 `08283b35a163693dbdb162184f6d401796821182`，工作树干净。交接提交在其后。新会话以现场为准，勿回退到记录中的旧提交。
+- 连续监督提交 `08283b3` 之后的 `34173ab` 仅整理交接文档。本轮开始时 main 和 GitHub 同为 `34173ab`，工作树干净。新会话以现场为准，勿回退到记录中的旧提交。
 - 4090 D 机器使用已有 Conda `pose2insert`，Python 3.11.18，PyTorch 2.7.0+cu128，Isaac Sim 5.1.0（`~/isaacsim`），Isaac Lab v2.3.2（`~/IsaacLab`）。环境接入、版本与激活提示见 README “当前机器与版本”至“实际验证结果”。以下只查看状态。
 
 ```bash
@@ -25,8 +25,9 @@ conda activate pose2insert
 J=$HOME/.cache/pose_while_inserting/joint-ppo
 R=$J/tactile-near-hole-frozen-perception-v1
 V=$R/grasp-initial-continuous-supervision-v1
-cat "$V/manifest.json" "$V/selection.json"
-head -n 2 "$V/frames_means.csv"
+N=$R/grasp-initial-nonlinear-6d-v1
+cat "$N/manifest.json" "$N/locked.json"
+grep "^five,all,current,B-A," "$N/frames_ci.csv"
 ```
 
 物理入口为 `scripts/run_00015.py`，模型和环境包在 `source/pose_while_inserting/pose_while_inserting/`，下文模块名相对此目录。历史 64 环境训练常用 4,096 动作目标、online batch 8、fragment batch 4，分片可能超额。训练入口 `scripts/train_inserted_joint.sh` 会实际启动训练和评估。近期离线头沿用 `POSE_DIAGNOSTIC_DEVICE=cpu OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=2` 静态渲染与冻结编码，Ridge 用 CUDA 双精度。部分离线脚本会加载 Kit 或在导入时读取缓存，单纯查结果可直接读 CSV。
@@ -51,7 +52,7 @@ head -n 2 "$V/frames_means.csv"
 |**近期统一源策略**|`oracle-near-hole-inserted-from-zero-v1/round_30.pt`。Actor/Critic 从零和空 Adam 开始，继承模板感知并冻结，`--privileged-actor` GT 控制训练。确认源配置及 after/evaluation.csv 见 README “原孔口 18D 在线预测与冻结感知适应”。在线预测评估显式指定 `--control-pose-source predicted`。current Encoder、H5 和同帧 Actor 分析都沿用该源。|
 |联合训练，已停止|`--joint-tactile` 更新感知与控制。严格 Bridge 在 `tactile-bridge-task-relative18-joint30-v1/round_35.pt` 停止。原孔口 `tactile-near-hole-inserted-joint30-v1/round_58.pt` 在新增 28 轮后停止，GT/预测均 0/4、都滑移。均非近期初始化。|
 |冻结感知适应，已完成|`$R/{2400001,4400001}/{gt,predicted}/round_40.pt`。两种 `--frozen-control` 都只更新 Actor/Critic，保留在线历史。GT 续训和预测适应按相同预测输入评价，两个重复分别同为 12/16、13/16，无明确额外净收益。|
-|离线研究头|H5 有独立显式 `h5_initial_hold` 闭环评估。六维 GG-balanced、连续监督 B 和折外动态 D 均未接入在线策略。禁止把不同实验的 A/B/C/D/L 字母直接对应。|
+|离线研究头|H5 有独立显式 `h5_initial_hold` 闭环评估。六维 GG-balanced、连续监督 B、核读出与混合方案、折外动态 D 均未接入在线策略。禁止把不同实验的 A/B/C/D/L 字母直接对应。|
 
 ## 归档索引与数据边界
 
@@ -68,6 +69,7 @@ head -n 2 "$V/frames_means.csv"
 |`grasp-dynamic-pose-attribution-v1`|`grasp_dynamic_attribution.py` 的 point_terms、commands 复用同点几何和冻结 Actor 同帧重算，切勿执行反事实动作。|
 |`grasp-initial-6d-readout-v1`、`grasp-initial-x-ry-attribution-v1`|前者 design.npz、banks、locked.npz、frames，见 `grasp_initial_6d.py`。后者 samples、motion，见 `grasp_initial_x_ry.py`，含 8 个验证上下文和五档 144 帧八组合反事实。|
 |`grasp-initial-continuous-supervision-v1`|`grasp_initial_continuous.py`。先查 manifest.json、selection.json、frames_means.csv、dense_means.csv、response_means.csv、motion_means.csv、各 *_pairs / *_ci。B 主对照取 `locked.npz[current_B_fixed]`，区别于 selected。训练分片是复用旧 banks 加 index/extra 的去重存储，按 assemble() 恢复，不能把 extra 当完整 B。|
+|`grasp-initial-nonlinear-6d-v1`|`grasp_initial_nonlinear.py`。current.npy 是连续 B 的有序支持库，current.npz 中 A 是上轮 B 固定 λ 的线性系数，B 是归一二次核系数，D 只把 Ry 换成 Q。Qsel、Qraw、Qrawsel、Qdf 独立。先读 locked.json、scores.csv、frames / ry / dense / motion 的 *_means、*_pairs 和 *_ci。直接读文件不运行脚本，fit 会拟合，其他阶段会写归档。|
 
 三套首帧分别报告，重复研究后均属于诊断归档。闭环主要来源 L 仅 87 条，30 个基础 seed，22,185 个动作前状态。A/B 为跨控制检查。三来源合计 261 条、66,007 个动作前状态，不能作独立样本数。动作数 n 对应 n+1 个观测，估计用 [0,n)，终观测另作保护核对。偏移标签取实际同帧 GT，不能拿预设 X 当标签。组名 `minus_half/plus_half` 是中间两档。
 
@@ -88,14 +90,22 @@ head -n 2 "$V/frames_means.csv"
 用户已下达的 `grasp-initial-continuous-supervision-v1` 全部 12 项要求均已执行，见 [README 的协议、结果和复现](README.md#首帧六维连续-x-监督与-ry-独立扰动) 及[逐项交付索引](README.md#连续监督原任务与完成范围)。运行、提交、推送和中文报告已完成。以下是接续所需的锁定条件。
 
 - A 复用 GG-balanced；B 仅连续 X；C 仅重排 Ry；D 两者一起；E/F 在 C/D 上仅把非零 Ry 加倍。每组每个 Encoder 均为 48×9×9=3,888 行。X 由 4 个非零幅度变成 192 个，B/D/F 共享镜像分层表，C/D 共享受约束的 Ry 重排，种子 20261219。其余四轴逐行相同。抓持点监督为 Δg 和左乘 ω，`R̂=Exp(ω̂)R_prior`、`p̂=g_prior+Δĝ−R̂r`。模型只读取当前首帧，不依赖 GT。
-- current 和 random71/72/73，固定 λ=0.01 为主，独立选模另报。O/G 验证各 512，四类等权 ADD。current 只有 F 选到 1e−6，五档 ADD 由统一 λ 的 61.14 变为 68.13。未按物理结果重选。统一 λ 的 **B 是当前下一次对照的建议参照**，没有替代工作基线。
+- current 和 random71/72/73，固定 λ=0.01 为主，独立选模另报。O/G 验证各 512，四类等权 ADD。current 只有 F 选到 1e−6，五档 ADD 由统一 λ 的 61.14 变为 68.13。未按物理结果重选。统一 λ 的 **B 已作为后续核实验的线性参照**，没有替代工作基线。
 - A→B 稠密原点 X MAE 63.89→13.21，虚假 Ry 0.0774°→0.0081°，旧非零锚点 3.96→16.17。五档 ADD 96.46→59.29，30/30 seed 改善，实体端点 134.98→99.25，Z 7.24→6.70。+1 mm 原点 MAE 240.23→103.83，仍 23/28 过冲。纯 X 项 +235.70→+81.02，力臂项 +125.50→+12.93。初始原点误差 ≤50 µm 的五档 5 帧反而 7.35→32.71。B 纯 Ry 增益 0.231，扩围 F 为 0.600，但联合干扰更大。重排不保证独立，current 未稳定胜过三个随机 Encoder。
 - B 在 L 来源的全程保持→叠加动态 D，绝对 ADD 97.78→71.73，实体端点 191.10→127.51，TCP 平移命令偏差 1.720→0.972。+1 mm 档 ADD 差从原方案 +16.49 变为 −15.69，23/29 改善，95% 配对区间 [−25.06,−5.20]。相邻命令变化略增。动态 D 没有重拟合，未执行新动作。
+
+## 非线性六维核对照已完成
+
+见 [README 的核对照协议、逐项数据和复现](README.md#首帧非线性六维读出grasp-initial-nonlinear-6d-v1)。已完成 13 项要求。仅拟合独立核 Ridge。复用 217 抓持先验、B 的 3,888 行、48/8 训练和验证上下文、四套冻结 Encoder、O/G 各 512 验证样本、2,840 个诊断输入。线性核复现及归档逐帧检查通过，三套共 262 个首帧无非法。没有追加物理数据。
+
+- current 主对照为统一训练加权平均核对角线、λ=.01 的完整 Q 减 L（本节 B−A）。有效自由度 202.89 / 119.89。五档 ADD 差 +6.23 [3.64,8.53]，5/30 改善。端点 99.25→100.90，Z 6.70→8.40。按训练谱匹配 Qdf 的 ADD 为 68.49。纯 Ry 增益 .231→.184，跨 X .07949→.07826，稠密虚假 Ry .00813→.00795°，未解决解耦。+1 mm 原点过冲 23→27/28，五档原点近零 5 帧 MAE 32.71→36.27。
+- 验证选模 Qsel 选到 1e−4，自由度 1323.75，跨 X 增益 .641，虚假 Ry .01498°，五档 ADD 61.99，L 来源首帧 ADD 72.24。合成真实旋转响应可以增强，但联合干扰、近零、实际归档迁移和有效正则化仍需区分。current 未稳定超过随机 Encoder。
+- Q 的主要代价来自抓持点 X。仅换 Ry 的预设混合 D 得到 58.24 / 96.56 的五档 ADD / 端点。L 来源 87 条 22,185 帧配原五折动态 D 时，线性 / 完整 Q / 仅 Ry 的全程 ADD 为 71.73 / 78.51 / 70.19，TCP 平移偏差 .972 / 1.019 / .943。收益分布不均，仅为机制诊断。完整 Q 需要 3,888 个支持向量，读出约 788 MB，未改默认路径。
 
 ## 任务状态与下一步
 
 - **正在执行**　交接前没有待监控的项目实验，未安排后台续跑。新会话先核对实际进程、Git 和归档，不以遗留 pid 或过期日志判断在跑。
-- **已完成**　上列预算均已结算，包括连续监督。完整实验命令、表格、图及解释边界按 README 检索。README“历史分支交接索引”补记原 AGENTS 中易误读的版本与中断点。
+- **已完成**　上列预算均已结算，包括连续监督及其后续非线性六维核对照。完整实验命令、表格、图及解释边界按 README 检索。README“历史分支交接索引”补记原 AGENTS 中易误读的版本与中断点。
 - **中止或提前停止**　孔沿混合 v2 第 4 轮中断、差分 PPO 第 11 轮暂停、旧 18D 首跑保存中断、新运行另计；Bridge 预算续训停于 30、联合严格停于 35、原孔口联合停于 58。均无继续授权。不要因为脚本写有更大上限而补跑。
-- **尚未执行或批准**　没有已确定待启动的新实验。上一轮唯一建议是在 B 的连续监督下保持相同数据与预算，单独对照线性和非线性六维残差读出，关注真实 Ry、虚假 Ry、近零稳定性和联合扰动。此前 Q 仅验证 H5 单轴 X，不能代替该对照。未约定新模型结构、预算变更、seed 或训练命令。待用户决定，不自行启动。
-- **开放问题**　是否能同时保留大偏移反馈和近零精度，剩余误差在多大程度上来自监督覆盖、线性容量或表征，历史内容能否在强接触/滑移时提供独立信息，以及新六维方案是否有闭环净收益，都未解决。未启动端到端 Decoder、Encoder 预训练、Touch2Trace、PPO 或新物理测试。
+- **尚未执行或批准**　没有待启动的新实验。可讨论在同一数据与预算下研究轻量、分轴的残差 Decoder，重点分离旋转反馈、平移退化与正则化影响。尚未授权具体模型或训练。不得因混合 D 的诊断结果直接选它部署。
+- **开放问题**　如何在不同抓姿上保留真实旋转响应并抑制虚假响应、过冲和近零漂移，监督分布与表征各限制多少，强接触下的历史是否有独立作用，六维方案有无闭环净收益，仍未解决。本轮未启动神经网络训练、Touch2Trace、PPO 或物理测试。
