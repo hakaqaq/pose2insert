@@ -1,17 +1,17 @@
 # PROJECT_STATE.md
 
-**2026-12-18，joint-memory-ppo-controlled-training-v1 已结算，训练、评价、离线回放均已停止。切勿重跑。** 先读 [AGENTS.md](AGENTS.md)，再读本页，按实验名或下列章节名查 [README.md](README.md)。README 的“当前”“下一步”和命令以各节记录时点为准。不要由历史命令自动恢复训练或采集。
+**2026-12-18，joint-memory-ppo-controlled-attribution-v1 已完成，仅离线分析既有仿真归档，GPU 已释放。切勿重跑。** 先读 [AGENTS.md](AGENTS.md)，再读本页，按实验名或下列章节名查 [README.md](README.md)。README 的“当前”“下一步”和命令以各节记录时点为准。不要由历史命令自动恢复训练或采集。
 
 ## 当前要解决的问题
 
 长期目标是把 CAD 引导的双侧视触觉手内位姿估计和接触丰富插入策略结合起来，让机器人在未知实际抓姿下完成物理装配。当前围绕 AutoMate 00015 分别验证首帧定位、动作中的相对运动估计和实际控制收益。**论文主线为 Pose Estimation 与 Insertion Policy 的联合优化**。双侧历史触觉、机器人状态、实发动作历史及 CAD 几何通过显式手内六维位姿连接 18D Actor。定位精度和实际插入表现都是目标。独立 Ry 研究已结束。
 
-连续 X 监督把五档首帧 ADD 从 96.46 降至 59.29 µm。同数据下完整二次读出为 65.52 µm。单轴实验确认强正则压低真实 Ry 响应，降低正则也会放大多轴串扰，尤其是弱二次核的 Rx 及 Rx×Rz。配对实验显示背景一致性可缓解弱正则下的串扰，等权加入响应项没有稳定改善定位。独立神经残差实验显示 SiLU 提高跨位置 Ry 响应，但末轮近零误差与 Rx×Rz 串扰上升，未改善五档 ADD。继续保留原连续 B 线性头作离线参照。旋转、平移和近零稳定性仍存在权衡。上述感知比较均来自既有归档。冻结闭环整合之后，单次更新分支已完成真实随机采样和三种模式各一次 PPO 参数更新。随后锁定首帧，在原 H5 闭环归档上对五种时序模块做小预算监督比较。时序搜索暂停，继续使用原来的两层 Cross-Attention。已回到显式六维估计和插入策略的联合优化，完成单环境两批工程验证、更新后的冻结归因及三组持续训练比较。未启动正式大规模训练，未替换部署路径。
+连续 X 监督把五档首帧 ADD 从 96.46 降至 59.29 µm。同数据下完整二次读出为 65.52 µm。单轴实验确认强正则压低真实 Ry 响应，降低正则也会放大多轴串扰，尤其是弱二次核的 Rx 及 Rx×Rz。配对实验显示背景一致性可缓解弱正则下的串扰，等权加入响应项没有稳定改善定位。独立神经残差实验显示 SiLU 提高跨位置 Ry 响应，但末轮近零误差与 Rx×Rz 串扰上升，未改善五档 ADD。继续保留原连续 B 线性头作离线参照。旋转、平移和近零稳定性仍存在权衡。上述感知比较均来自既有归档。冻结闭环整合之后，单次更新分支已完成真实随机采样和三种模式各一次 PPO 参数更新。随后锁定首帧，在原 H5 闭环归档上对五种时序模块做小预算监督比较。时序搜索暂停，继续使用原来的两层 Cross-Attention。已回到显式六维估计和插入策略的联合优化，完成单环境两批工程验证、更新后的冻结归因、三组持续训练比较及离线归因。未启动正式大规模训练，未替换部署路径。
 
 ## 在哪里工作
 
 - 实际 Git 仓库在 SSH 别名 `rlc123` 的 `/home/rlc123/pose_while_inserting`。远端 `origin` 为 [hakaqaq/pose2insert](https://github.com/hakaqaq/pose2insert)，分支 `main`。工作站 `/home/easonwang` 和临时拷贝不作仓库或权重真源。
-- 连续监督提交 `08283b3` 之后的 `34173ab` 仅整理交接文档。之后 `05a0814` 完成非线性六维对照。单轴正则化实验提交为 `a4a9031`。配对监督实验提交为 `4582c5e`。神经残差实验提交为 `e2a0519`。冻结整合提交为 `c5648c8`。Memory 单次 PPO 更新提交为 `03e681c`。时序离线消融提交为 `888754f`。两批连续 PPO 提交为 `876867a`。冻结归因提交为 `da26ec2`。本轮开始时 main 和 origin/main 同为 `da26ec2`，工作树干净。新会话以现场为准，勿回退到记录中的旧提交。
+- 连续监督提交 `08283b3` 之后的 `34173ab` 仅整理交接文档。之后 `05a0814` 完成非线性六维对照。单轴正则化实验提交为 `a4a9031`。配对监督实验提交为 `4582c5e`。神经残差实验提交为 `e2a0519`。冻结整合提交为 `c5648c8`。Memory 单次 PPO 更新提交为 `03e681c`。时序离线消融提交为 `888754f`。两批连续 PPO 提交为 `876867a`。冻结归因提交为 `da26ec2`。持续受控训练提交为 `306335b`。离线归因开始时 main 和 origin/main 同为 `306335b`，工作树干净。新会话以现场为准，勿回退到记录中的旧提交。
 - 4090 D 机器使用已有 Conda `pose2insert`，Python 3.11.18，PyTorch 2.7.0+cu128，Isaac Sim 5.1.0（`~/isaacsim`），Isaac Lab v2.3.2（`~/IsaacLab`）。环境接入、版本与激活提示见 README “当前机器与版本”至“实际验证结果”。以下只查看状态。
 
 ```bash
@@ -33,6 +33,9 @@ O=$J/joint-pose-insertion-reintegration-v1
 P=$J/joint-memory-ppo-update-v1
 X=$J/tactile-temporal-encoder-ablation-v1
 H=$J/joint-memory-ppo-controlled-training-v1
+K=$J/joint-memory-ppo-controlled-attribution-v1
+cat "$K/summary.log"
+head -4 "$K/matrix.csv" "$K/effects_stats.csv"
 cat "$H/counts.csv" "$H/paired_rep.csv"
 tail -4 "$H/report-recovery.log"
 Y=$J/joint-memory-ppo-multibatch-v1
@@ -195,9 +198,16 @@ grep -E '^(ATTEMPT|RESULT|BATCH_COMPLETE)' "$O/physical.log"
 - 共同重复 2、3 等权，I/F/S/J 闭环 ADD 66.85/96.34/89.70/81.99 µm。J−S 为 −7.71 µm，+1 mm 档反向。峰值合力 0.344/0.499/0.399/0.465 N。四条旧轨迹固定回放 ADD 106.701/106.701/106.122/106.081 µm。同帧命令变化主要来自 Actor。未见稳定的历史利用或插入优势。J 接触期六次策略与 Pose 余弦有两次为负。Actor 主导裁剪，尚无机制因果结论。暂不建议直接放大训练。
 - 详见 README 同名节及 `$H/manifest.json`、batches.csv、gradients.csv、episodes.csv、paired_*.csv、fixed_run.csv、commands_run.csv、interventions.csv。S1 和评价 I 在完成后清理 Kit 退出挂起。report 首次缺 pxr，已通过 Kit 恢复离线汇总。见 recovery.log、queue.log、closed.log、replay.log、report-recovery.log。旧 pid 和 after.log 仅为历史记录。只读核验 `POSE_DIAGNOSTIC_DEVICE=cpu python scripts/joint_memory_controlled_results.py verify`。
 
+## 持续训练离线归因（joint-memory-ppo-controlled-attribution-v1）
+
+- 只读 `$H` 的全部 144 条既有评价、36,720 动作前帧和 183,600 子步。I 为 `$P/round_30.pt`，共同重复 2、3 为 F/S/J 各自 round_34，J1 单列。34 个批末 checkpoint 均已核对。F1/S1 没有末轮。无新物理采集或优化。交叉回放原组合位姿、输入、均值、Plug 命令精确一致，TCP 最大归一化差 5.96e−8。
+- 全程 J−S −7.711 µm。以 S 为参考，感知 +.042、轨迹 −7.825、交互 +.073。Shapley 感知 +.078、轨迹 −7.789，重复 2、3 的感知项分别 +.819 和 −.663。固定相同观测仅换 Actor 的 TCP 平移变化 22.799 µm，仅换感知 .021 µm。轨迹项无法等同于独立 Actor 闭环因果效应。第 33 轮相同步数固定回放仍未显示稳定感知优势。
+- 双方都尚未首次 inserted 时差 −.534 µm，均已首次 inserted 后贡献 −6.698 µm。30–70 步早期恶化集中在重复 2。+1 mm 的首帧与动态误差抵消减弱。F 相对 I 的真实 CAD 运动从 67.69 增至 157.72 µm，主增量为 Ry。各组回报下降最大项是装配旋转，原奖励未直接反映保护内接触载荷。六个评价 seed 和两个配对重复仅支持机制诊断。
+- 只读核验 `python scripts/joint_memory_controlled_analysis.py verify`，其他回放、统计、作图入口写派生数据。见 README 同名节，`$K` 下 manifest.json、matrix.csv、effects_stats.csv、control_mean.csv、drift_mean.csv、physical.csv、mechanics.csv 和 optimization.csv。优先建议单独验证 Actor 更新幅度，其次评价覆盖和连续接触质量奖励。未经授权不执行。
+
 ## 任务状态与下一步
 
-- **当前**　受控训练预算全部结算，无运行中实验。未授权后续采集或训练。
+- **当前**　受控训练及其离线归因已结算，无运行中实验。未授权后续采集或训练。
 - **已完成**　上列预算均已结算，包括连续监督、非线性六维核对照、单轴 Ry 正则化、配对监督及独立 Ry 神经残差实验，冻结系统整合、三组单次更新、五折离线时序比较、两批连续 PPO 更新和冻结归因均按约定预算完成。完整实验命令、表格、图及解释边界按 README 检索。README“历史分支交接索引”补记原 AGENTS 中易误读的版本与中断点。
 - **中止或提前停止**　孔沿混合 v2 第 4 轮中断、差分 PPO 第 11 轮暂停、旧 18D 首跑保存中断、新运行另计；Bridge 预算续训停于 30、联合严格停于 35、原孔口联合停于 58。均无继续授权。不要因为脚本写有更大上限而补跑。
 - **尚未执行或批准**　可讨论原架构并行重建、梯度冲突和持续优化的评价方案。新策略需要重新采样。尚未授权额外消融、扩大训练、其他物理 seed 或冻结整合原计划未运行的 84 次。不得按反复使用的物理归档选择读出或 Encoder 部署。
