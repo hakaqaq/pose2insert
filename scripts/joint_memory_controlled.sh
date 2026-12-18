@@ -3,13 +3,24 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export POSE_DIAGNOSTIC_DEVICE=cpu OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=2 PYTHONDONTWRITEBYTECODE=1
-root=$HOME/.cache/pose_while_inserting/joint-ppo/joint-memory-ppo-controlled-training-v1
+case ${1:-controlled} in
+    controlled) experiment=controlled-training; driver=controlled ;;
+    actor-lr) experiment=actor-lr; driver=actor_lr ;;
+    *) exit 2 ;;
+esac
+root=$HOME/.cache/pose_while_inserting/joint-ppo/joint-memory-ppo-$experiment-v1
+if [[ $driver == actor_lr ]]; then
+    test -s "$root/preflight.json"
+    test -s "$root/scope.json"
+fi
 exec 9>"$root/queue.lock"
 flock -n 9
 exec >>"$root/queue.log" 2>&1
 trap 'echo "STOP $LINENO $(date -Is)"' ERR
 for phase in train eval; do
-    names=$(python -c 'import sys,json;print(*json.load(open(sys.argv[1]))["order" if sys.argv[2]=="train" else "evaluators"])' "$root/manifest.json" "$phase")
+    manifest=$root/manifest.json
+    if [[ $driver == actor_lr ]]; then manifest=$root/scope.json; fi
+    names=$(python -c 'import sys,json;print(*json.load(open(sys.argv[1]))["order" if sys.argv[2]=="train" else "evaluators"])' "$manifest" "$phase")
     for name in $names; do
         folder=$root/$name
         if [[ $phase == eval ]]; then
@@ -25,7 +36,7 @@ for phase in train eval; do
             continue
         fi
         echo "START $phase $name $(date -Is)"
-        python -u scripts/joint_memory_controlled.py "$phase" "$name" >"$log" 2>&1 &
+        python -u "scripts/joint_memory_$driver.py" "$phase" "$name" >"$log" 2>&1 &
         worker=$!
         # Bound only Kit teardown after the two successful end markers, never an active run.
         expired=0

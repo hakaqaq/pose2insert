@@ -294,7 +294,7 @@ class Controlled(mb.Run):
             u.clear(x)
             stats, objs = [], []
             errs = [] if not visit else None
-            diag = not visit and num in (1, 4)
+            diag = not visit and num in self.m.get("diagnostic_batches", (1, 4))
             sums, counts = {}, {}
             for e, s, t in group:
                 losses, total = u.policy_fragment(j, x, e, s, t, self.sdf, stats, errs, size)
@@ -391,12 +391,15 @@ class Controlled(mb.Run):
 
 def physical(name, training):
     m, w = config()
+    physical_run(name, training, m, w, OUT, mb.SOURCE if training else checkpoint(name))
+
+
+def physical_run(name, training, m, w, output, ck, runner=Controlled):
     assert name in m["order" if training else "evaluators"]
     mode = MODES[name[0]]
     if training:
         m.update(train=m["training"][name[1]], run=name)
-    path = OUT / name if training else OUT / "evaluation" / name
-    ck = mb.SOURCE if training else checkpoint(name)
+    path = output / name if training else output / "evaluation" / name
     assert ck.exists()
     path.mkdir(parents=True)
 
@@ -410,7 +413,7 @@ def physical(name, training):
         assert env.cfg.horizon - 1 == 255 and env.near_hole and env.reference_policy and env.success_terminal
         assert env.reset_distribution == "original" and env.execution_mode == "bounded-reference"
         assert env.action_profile == "plug-centric" and env.inserted_at_horizon
-        run = Controlled(env, j, m, w, mode, path, training, checkpoint=ck)
+        run = runner(env, j, m, w, mode, path, training, checkpoint=ck)
         if training:
             stream = m["streams"][name[1]]
             env.action_rng.manual_seed(stream["exploration"])
@@ -423,11 +426,11 @@ def physical(name, training):
                 run.execute()
         finally:
             env.execution_probe = None
-        assert run.actions <= (BATCH * ROUNDS if training else 18 * 255)
+        assert run.actions <= (BATCH * ROUNDS if training else m["eval_attempts"] * 255)
         if training:
-            assert len(run.rows) <= 12 and run.batch == run.actions // BATCH
+            assert len(run.rows) <= m["train_attempts"] and run.batch == run.actions // BATCH
         else:
-            assert len(run.rows) == 18 and run.batch == 0
+            assert len(run.rows) == m["eval_attempts"] and run.batch == 0
             for opt, key in zip(run.x.opts, ("joint_optimizer", "value_optimizer")):
                 verify_equal(opt.state_dict(), run.state[key])
         print("RUN_OK", name, run.actions, run.batch, flush=True)

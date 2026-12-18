@@ -204,8 +204,9 @@ class SingleSlot:
         from pose_while_inserting.memory_pose import spatial
 
         x = self.x
-        low = e.d["low"][:N]
-        obs, ref = [v["images"][:N].cuda() for v in (e.d, e.ref)]
+        n = len(e.transitions)
+        low = e.d["low"][:n]
+        obs, ref = [v["images"][:n].cuda() for v in (e.d, e.ref)]
         first, _ = x.head.initialize(x.enc, obs[:1], ref[:1], low[:1])
 
         def history(window, lag):
@@ -219,7 +220,7 @@ class SingleSlot:
 
         def encode(rgb):
             tokens = []
-            for t in range(N):
+            for t in range(n):
                 tokens.append(self.frame(rgb[t : t + 1], low[t : t + 1])[0])
                 window = torch.stack(tokens[-30:])[None]
                 lag = torch.arange(window.size(1) - 1, -1, -1, device="cuda")

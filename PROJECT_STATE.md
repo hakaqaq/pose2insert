@@ -1,6 +1,6 @@
 # PROJECT_STATE.md
 
-**2026-12-18，joint-memory-ppo-controlled-attribution-v1 已完成，仅离线分析既有仿真归档，GPU 已释放。切勿重跑。** 先读 [AGENTS.md](AGENTS.md)，再读本页，按实验名或下列章节名查 [README.md](README.md)。README 的“当前”“下一步”和命令以各节记录时点为准。不要由历史命令自动恢复训练或采集。
+**2026-12-18，joint-memory-ppo-actor-lr-v1 第一套四组已结算。仅授权离线表征探针。** 先读 [AGENTS.md](AGENTS.md)，再读本页，按实验名或下列章节名查 [README.md](README.md)。README 的“当前”“下一步”和命令以各节记录时点为准。不要由历史命令自动恢复训练或采集。
 
 ## 当前要解决的问题
 
@@ -34,6 +34,8 @@ P=$J/joint-memory-ppo-update-v1
 X=$J/tactile-temporal-encoder-ablation-v1
 H=$J/joint-memory-ppo-controlled-training-v1
 K=$J/joint-memory-ppo-controlled-attribution-v1
+D=$J/joint-memory-ppo-actor-lr-v1
+tail -5 "$D/queue.log"
 cat "$K/summary.log"
 head -4 "$K/matrix.csv" "$K/effects_stats.csv"
 cat "$H/counts.csv" "$H/paired_rep.csv"
@@ -207,7 +209,8 @@ grep -E '^(ATTEMPT|RESULT|BATCH_COMPLETE)' "$O/physical.log"
 
 ## 任务状态与下一步
 
-- **当前**　受控训练及其离线归因已结算，无运行中实验。未授权后续采集或训练。
+- **当前**　从 b379e24 开始的 Actor 学习率初筛已结束。$D/scope.json 覆盖原 manifest 的执行范围。第一套 S-H、J-H、J-L、S-L 合计 7680 动作，16 份批末状态。I 和四份 round_34 各 7/12 成功，均为合法交接 7/7。降低学习率后 Actor 位移下降约 66%，两组载荷积分下降。低学习率 J−S 插入前端点 −9.81 µm，全程 ADD +9.85 µm，积分 +0.105 N·s。感知固定观测未见优势。仅一次训练重复、三个有效评价 seed。只读复核用 python scripts/joint_memory_actor_lr_results.py verify。保留 deferred 八个分支，不恢复队列或追加评价。
+- **独立离线工作**　用户授权 tactile-encoder-representation-probe-v1，训练与评价释放 GPU 后启动，只读历史 261 条轨迹，冻结四套 Encoder。查 $J/tactile-encoder-representation-probe-v1/ 的 manifest、run.log 和 queue.log。勿重复启动。Sim2Real 暂限审计与方案，未授权物理实验。
 - **已完成**　上列预算均已结算，包括连续监督、非线性六维核对照、单轴 Ry 正则化、配对监督及独立 Ry 神经残差实验，冻结系统整合、三组单次更新、五折离线时序比较、两批连续 PPO 更新和冻结归因均按约定预算完成。完整实验命令、表格、图及解释边界按 README 检索。README“历史分支交接索引”补记原 AGENTS 中易误读的版本与中断点。
 - **中止或提前停止**　孔沿混合 v2 第 4 轮中断、差分 PPO 第 11 轮暂停、旧 18D 首跑保存中断、新运行另计；Bridge 预算续训停于 30、联合严格停于 35、原孔口联合停于 58。均无继续授权。不要因为脚本写有更大上限而补跑。
 - **尚未执行或批准**　可讨论原架构并行重建、梯度冲突和持续优化的评价方案。新策略需要重新采样。尚未授权额外消融、扩大训练、其他物理 seed 或冻结整合原计划未运行的 84 次。不得按反复使用的物理归档选择读出或 Encoder 部署。

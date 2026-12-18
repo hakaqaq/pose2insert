@@ -54,8 +54,8 @@ def reduce(rows, keys, cols):
     ]
 
 
-def frozen(j, w, name, batch):
-    state = u.load(job.checkpoint(name, batch))
+def frozen(j, w, name, batch, study=job):
+    state = u.load(study.checkpoint(name, batch))
     assert state["round"] == batch + 30
     if name != "I":
         assert state["budget"]["run"] == name
@@ -299,27 +299,27 @@ def add_flags(row):
     )
 
 
-def model_names(m):
-    return [k for k in m["evaluators"] if (OUT / "evaluation" / k / "done.json").exists()]
+def model_names(m, output=OUT):
+    return [k for k in m["evaluators"] if (output / "evaluation" / k / "done.json").exists()]
 
 
 @torch.no_grad()
-def closed():
+def closed(study=job, label=labels, config=job.config):
     from pose_while_inserting import joint_ppo as j
 
-    m, w = job.config()
-    names = model_names(m)
+    m, w = config()
+    names = model_names(m, study.OUT)
     assert names and names[0] == "I"
-    actors = {name: frozen(j, w, name, 0 if name == "I" else 4).actor for name in names}
-    folder = OUT / "closed"
+    actors = {name: frozen(j, w, name, 0 if name == "I" else 4, study).actor for name in names}
+    folder = study.OUT / "closed"
     folder.mkdir(exist_ok=True)
     episodes, phase_rows, prefixes = [], [], []
-    runs = {name: mb.read(OUT / "evaluation" / name / "run.json") for name in names}
+    runs = {name: mb.read(study.OUT / "evaluation" / name / "run.json") for name in names}
     for index, (seed, g) in enumerate(m["evaluation"]):
         raw, records, metrics = {}, {}, {}
         for name in names:
             run = runs[name]
-            assert run["batches"] == 0 and len(run["records"]) == 18
+            assert run["batches"] == 0 and len(run["records"]) == m["eval_attempts"]
             row = run["records"][index]
             assert row["seed"] == seed and row["attempt"] == index and row["group"] == g
             assert row["model"] == job.MODES[name[0]] and row["version"] == (30 if name == "I" else 34)
@@ -328,7 +328,7 @@ def closed():
             a = mb.arrays(path, seed)
             info = r.monitor(row, a, actors[name])
             row.pop("grasp")
-            row.update(labels(name))
+            row.update(label(name))
             records[name] = row
             if info is not None:
                 raw[name] = a
@@ -340,7 +340,7 @@ def closed():
                 metrics[name] = geo
                 for stage, mask in stages(a).items():
                     v = summarize(geo, mask)
-                    phase_rows.append(dict(**labels(name), seed=seed, group=g, stage=stage, **v))
+                    phase_rows.append(dict(**label(name), seed=seed, group=g, stage=stage, **v))
                     if stage in ("early", "contact"):
                         row.update(
                             {stage + "_" + k: v[k] for k in ("add", "dynamic", "angle", "frames") if k in v}
@@ -386,9 +386,9 @@ def closed():
                     p["same_" + k] = np.array_equal(a[k][0], b[k][0])
             prefixes.append(p)
         print("CLOSED", index, seed, g, length, flush=True)
-    table("episodes", episodes)
-    table("prefixes", prefixes)
-    table("phases", phase_rows)
+    u.table("episodes", episodes, study.OUT)
+    u.table("prefixes", prefixes, study.OUT)
+    u.table("phases", phase_rows, study.OUT)
     print("EVALUATED", len(episodes), sum(v["steps"] for v in episodes), flush=True)
 
 
@@ -401,13 +401,13 @@ CMD = "kl inputs mu tcp_translation tcp_rotation tcp_axial plug_translation plug
 CONTRASTS = ("JS", "JF", "SF", "FI", "SI", "JI")
 
 
-def training(m):
+def training(m, study=job, label=labels):
     from pose_while_inserting.task_checkpoint import validate_round, verify_equal
 
     train, batches, grad, adam, bounds = [], [], [], [], []
-    init = u.load(mb.SOURCE)
     for name in m["order"]:
-        path = OUT / name
+        path = study.OUT / name
+        init = u.load(study.checkpoint(name, 0) if study is not job else mb.SOURCE)
         seen = set()
         previous = None
         if not path.exists():
@@ -416,7 +416,7 @@ def training(m):
             record = attempt.parent / "record.json"
             row = mb.read(record if record.exists() else attempt)
             assert m["training"][name[1]][row["attempt"]] == [row["seed"], row["group"]]
-            row.update(labels(name))
+            row.update(label(name))
             row.pop("grasp", None)
             if row.get("steps"):
                 a = mb.arrays(attempt.parent, row["seed"])
@@ -425,9 +425,9 @@ def training(m):
             train.append(row)
         for b in range(1, 5):
             root = path / f"batch{b}"
-            if not job.checkpoint(name, b).exists():
+            if not study.checkpoint(name, b).exists():
                 continue
-            state = u.load(job.checkpoint(name, b))
+            state = u.load(study.checkpoint(name, b))
             validate_round(state, 30 + b)
             verify_equal(init["update_schedule"], state["update_schedule"])
             if name[0] == "F":
@@ -450,7 +450,7 @@ def training(m):
             assert not seen.intersection(ids)
             seen.update(ids)
             assert len(seen) == b * 480
-            meta = dict(**labels(name), batch=b)
+            meta = dict(**label(name), batch=b)
             if previous:
                 same = previous["episode"] == samples[0]["episode"]
                 record = dict(**meta, continued=same)
@@ -510,7 +510,7 @@ def training(m):
                     },
                 )
             )
-            if b in (1, 4):
+            if b in m.get("diagnostic_batches", (1, 4)):
                 for v in read("gradients", root):
                     grad.append(dict(**meta, **v))
             net = mb.read(root / "parameter_delta.json")
@@ -527,11 +527,11 @@ def training(m):
                         relative=mean(values, "relative"),
                     )
                 )
-    table("training", train)
-    table("batches", batches)
-    table("gradients", grad)
-    table("changes", adam)
-    table("boundaries", bounds)
+    u.table("training", train, study.OUT)
+    u.table("batches", batches, study.OUT)
+    u.table("gradients", grad, study.OUT)
+    u.table("changes", adam, study.OUT)
+    u.table("boundaries", bounds, study.OUT)
     print("TRAINING", len(train), len(batches), sum(v["steps"] for v in train if "steps" in v))
 
 
