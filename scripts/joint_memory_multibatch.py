@@ -222,11 +222,15 @@ def verify_samples(x, episodes, before, after):
 
 
 class Run:
-    def __init__(self, env, j, m, w, mode, path, training):
+    stream_type = Stream
+
+    def __init__(self, env, j, m, w, mode, path, training, *, checkpoint=None):
         self.env, self.j, self.m, self.w, self.mode, self.path = env, j, m, w, mode, path
         self.training = training
-        self.state = u.load(SOURCE if training or mode == "initial" else OUT / mode / "round_32.pt")
-        assert self.state["round"] == (30 if training or mode == "initial" else 32)
+        self.state = u.load(
+            checkpoint or (SOURCE if training or mode == "initial" else OUT / mode / "round_32.pt")
+        )
+        assert self.state["round"] == (30 if training or mode == "initial" else 30 + m["batches"])
         self.x = restore(j, self.state, w, mode)
         env.action_rng = torch.Generator(device="cuda")
         env.action_rng.set_state(self.state["action_rng"][0])
@@ -254,10 +258,10 @@ class Run:
         torch.cuda.reset_peak_memory_stats()
 
     def boundary(self, ep, t):
-        if self.actions + t != N * (self.batch + 1):
+        if self.actions + t != self.m["batch"] * (self.batch + 1):
             return False
         assert t and len(ep.transitions) == t and not ep.d["reset"][t]
-        if self.batch == 1:
+        if self.batch + 1 == self.m["batches"]:
             return "batch_cut"
         begin = r.tick()
         before = snapshot(self.env)
@@ -292,7 +296,7 @@ class Run:
         root = self.path / f"batch{num}"
         root.mkdir()
         n = sum(len(e.transitions) - e.update_start for e in eps)
-        assert n == N and num <= 2 and self.state["round"] == 29 + num
+        assert n == self.m["batch"] and num <= self.m["batches"] and self.state["round"] == 29 + num
         assert not torch.is_inference_mode_enabled()
         clock = r.tick()
         advantages = j.gae(eps, x.c)
@@ -300,7 +304,7 @@ class Run:
         with torch.no_grad():
             verify_samples(x, eps, self.state["action_rng"][0], after)
             full = u.full(j, x, eps)
-        assert full["full_replay_n"] == N
+        assert full["full_replay_n"] == n
         full.update(
             gae=advantages,
             seconds=r.tick() - clock,
@@ -329,22 +333,15 @@ class Run:
                     )
                 )
         u.table("gae", used, root)
-        u.measure_one(j, x, eps, self.m, self.sdf, root)
-        grad = u.load(root / f"{self.mode}_grad.pt")
-        pre = read(root / f"{self.mode}_pre.json")
-        verify_equal(x.rng.bit_generator.state, grad["numpy_rng"])
-        rows, timing = u.step(x, grad, root)
-        u.table("updates", rows, root)
-        u.write(root / "cost.json", timing)
-        u.clear(x)
+        summary = self.optimize(root, eps, num)
         state = self.state
-        total = state["cumulative_actions"] + N
-        state["config"].update(rounds=32, batch=N)
+        total = state["cumulative_actions"] + n
+        state["config"].update(rounds=30 + self.m["batches"], batch=n)
         state.update(
-            experiment=OUT.name,
+            experiment=self.path.parent.name,
             source=str(SOURCE),
             memory_mode=self.mode,
-            perception_trainable=True,
+            perception_trainable=self.mode != "frozen",
             round=30 + num,
             added_round=30 + num,
             cumulative_actions=total,
@@ -364,12 +361,9 @@ class Run:
         state["summaries"].append(
             dict(
                 round=30 + num,
-                actions=N,
+                actions=n,
                 cumulative_actions=total,
-                joint_updates=1,
-                critic_updates=1,
-                actor_samples=pre["n"],
-                critic_samples=pre["critic_n"],
+                **summary,
             )
         )
         state["resets"].extend(self.resets[self.last_attempt :])
@@ -397,14 +391,34 @@ class Run:
             verify_equal(restored[k], state[k])
         q = restore(j, restored, self.w, self.mode)
         verify_equal(q.enc.state_dict(), x.enc.state_dict())
-        assert all(v["update"] > 0 for v in rows)
         opt = restored["joint_optimizer"]
-        assert all(int(opt["state"][i]["step"]) == num for i in opt["param_groups"][0]["params"])
+        ids = opt["param_groups"][0]["params"]
+        if self.mode == "frozen":
+            assert not set(ids).intersection(opt["state"])
+            assert not any(p.requires_grad for m in (q.enc, q.head) for p in m.parameters())
+        else:
+            steps = sum(v["joint_updates"] for v in restored["summaries"][30:])
+            assert all(int(opt["state"][i]["step"]) == steps for i in ids)
         self.state = restored
         self.batch = num
         self.pending = []
-        print("UPDATED", self.mode, num, timing, flush=True)
+        print("UPDATED", self.mode, num, summary, flush=True)
         torch.cuda.reset_peak_memory_stats()
+
+    def optimize(self, root, eps, num):
+        from pose_while_inserting.task_checkpoint import verify_equal
+
+        j, x = self.j, self.x
+        u.measure_one(j, x, eps, self.m, self.sdf, root)
+        grad = u.load(root / f"{self.mode}_grad.pt")
+        pre = read(root / f"{self.mode}_pre.json")
+        verify_equal(x.rng.bit_generator.state, grad["numpy_rng"])
+        rows, timing = u.step(x, grad, root)
+        u.table("updates", rows, root)
+        u.write(root / "cost.json", timing)
+        u.clear(x)
+        assert all(v["update"] > 0 for v in rows)
+        return dict(joint_updates=1, critic_updates=1, actor_samples=pre["n"], critic_samples=pre["critic_n"])
 
     def execute(self):
         from pose_while_inserting.task_checkpoint import verify_equal
@@ -413,13 +427,13 @@ class Run:
         x, j, env = self.x, self.j, self.env
         order = self.m["train" if self.training else "evaluation"]
         for index, (seed, g) in enumerate(order):
-            if self.training and self.actions == 2 * N:
+            if self.training and self.actions == self.m["batch"] * self.m["batches"]:
                 break
             dest = self.path / f"{index}_{g}_{seed}"
             dest.mkdir()
             self.overhead = 0.0
             env.grasp_x_offset_mm = r.GROUPS[g]
-            stream = self.stream = Stream("D", x.enc, x.head, self.renderer, self.validator)
+            stream = self.stream = self.stream_type("D", x.enc, x.head, self.renderer, self.validator)
             stream.dest = dest
             kw = (
                 dict(memory_rollout=True, policy_boundary=self.boundary)
@@ -447,6 +461,8 @@ class Run:
                 **kw,
             )
             save_episode(j, ep, stream, dest)
+            if hasattr(self, "save_substeps"):
+                self.save_substeps(ep, dest)
             n = len(ep.transitions)
             record["legal"] = hasattr(ep, "reset_boundary")
             row = j.episode_stats(ep, self.state["round"])
@@ -479,7 +495,7 @@ class Run:
             if not self.training:
                 for k, v in x.models.items():
                     verify_equal(v.state_dict(), self.state[k])
-            elif self.actions == N * (self.batch + 1):
+            elif self.actions == self.m["batch"] * (self.batch + 1):
                 self.update()
         summary = dict(actions=self.actions, attempts=len(self.rows), batches=self.batch, records=self.rows)
         u.write(self.path / "run.json", summary)

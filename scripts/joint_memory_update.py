@@ -499,6 +499,43 @@ def gradient_rows(modules, sums, counts):
     return rows
 
 
+def policy_fragment(j, x, e, start, end, sdf, stats, errors, size):
+    """Rebuild a live TBPTT fragment. Check against behavior only at the initial parameters."""
+    p = infer_segment(x, e, start, end)
+    control = p if x.mode == "joint" else p.detach()
+    if errors is not None:
+        err, live_inputs = check(j, x, e, start, control)
+        errors.append(err)
+    else:
+        live_inputs, _ = distribution(x, e, start, control)
+    pi = []
+    aux = []
+    for t in range(start, end):
+        q = p[t - start : t - start + 1]
+        low = e.d["low"][t : t + 1]
+        row = e.transitions[t]
+        # Never give ppo_loss an archived actor_input. Recompute from the live pose.
+        batch = {
+            k: j.as_tensor(np.asarray(row[k])[None], "cuda")
+            for k in ("logp", "adv", "old_mean", "old_log_std", "pre")
+        }
+        batch["actor_input"] = live_inputs[t - start : t - start + 1]
+        loss, _ = j.ppo_loss(
+            x.actor, None, low, control[t - start : t - start + 1], batch["pre"], batch, x.c.clip, stats
+        )
+        pi.append(loss)
+        aux.append(j.terms(sdf, e.d, t, q, x.enc.cfg))
+    trans, rot, dist = torch.stack(aux).unbind(1)
+    losses = dict(
+        policy=torch.stack(pi),
+        translation=x.c.pose_weight * trans,
+        rotation=x.c.pose_weight * x.c.rot_weight * rot,
+        sdf=x.c.sdf_weight * dist,
+    )
+    total = (losses["policy"] + x.c.pose_weight * (trans + x.c.rot_weight * rot) + losses["sdf"]).sum() / size
+    return losses, total
+
+
 def measure_one(j, x, eps, m, sdf, dest=OUT):
     from pose_while_inserting.parallel_update import critic_backward
 
@@ -534,38 +571,8 @@ def measure_one(j, x, eps, m, sdf, dest=OUT):
     first = r.tick()
     for index, (e, start, end) in enumerate(policy):
         at = r.tick()
-        p = infer_segment(x, e, start, end)
-        control = p if x.mode == "joint" else p.detach()
-        err, live_inputs = check(j, x, e, start, control)
-        errors.append(err)
-        pi = []
-        aux = []
-        for t in range(start, end):
-            q = p[t - start : t - start + 1]
-            low = e.d["low"][t : t + 1]
-            row = e.transitions[t]
-            # Never give ppo_loss an archived actor_input. Recompute from the live pose.
-            batch = {
-                k: j.as_tensor(np.asarray(row[k])[None], "cuda")
-                for k in ("logp", "adv", "old_mean", "old_log_std", "pre")
-            }
-            batch["actor_input"] = live_inputs[t - start : t - start + 1]
-            loss, _ = j.ppo_loss(
-                x.actor, None, low, control[t - start : t - start + 1], batch["pre"], batch, x.c.clip, stats
-            )
-            pi.append(loss)
-            aux.append(j.terms(sdf, e.d, t, q, x.enc.cfg))
-        trans, rot, dist = torch.stack(aux).unbind(1)
-        losses = dict(
-            policy=torch.stack(pi),
-            translation=x.c.pose_weight * trans,
-            rotation=x.c.pose_weight * x.c.rot_weight * rot,
-            sdf=x.c.sdf_weight * dist,
-        )
+        losses, total = policy_fragment(j, x, e, start, end, sdf, stats, errors, size)
         objectives.append(torch.stack(list(losses.values()), 1).detach().cpu())
-        total = (
-            losses["policy"] + x.c.pose_weight * (trans + x.c.rot_weight * rot) + losses["sdf"]
-        ).sum() / size
         ready = r.tick()
         times["forward"] += ready - at
         # The auxiliary graph is identical for Stop and Joint. Measure both independently.
