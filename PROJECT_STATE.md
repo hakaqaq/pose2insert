@@ -1,10 +1,10 @@
 # PROJECT_STATE.md
 
-**2026-12-18，tactile-encoder-domain-robustness-v1 已按要求暂停。无运行队列，未经新指令不恢复。** 先读 [AGENTS.md](AGENTS.md)，再读本页，按实验名或下列章节名查 [README.md](README.md)。README 的“当前”“下一步”和命令以各节记录时点为准。不要由历史命令自动恢复训练或采集。
+**2026-12-18，precise-insertion-offline-diagnosis-v1 已交付，tactile-encoder-domain-robustness-v1 保持暂停。无运行队列，未经新指令不恢复。** 先读 [AGENTS.md](AGENTS.md)，再读本页，按实验名或下列章节名查 [README.md](README.md)。README 的“当前”“下一步”和命令以各节记录时点为准。不要由历史命令自动恢复训练或采集。
 
 ## 当前要解决的问题
 
-长期目标是把 CAD 引导的双侧视触觉手内位姿估计和接触丰富插入策略结合起来，让机器人在未知实际抓姿下完成物理装配。当前围绕 AutoMate 00015 分别验证首帧定位、动作中的相对运动估计和实际控制收益。**论文主线为 Pose Estimation 与 Insertion Policy 的联合优化**。双侧历史触觉、机器人状态、实发动作历史及 CAD 几何通过显式手内六维位姿连接 18D Actor。定位精度和实际插入表现都是目标。独立 Ry 研究已结束。
+研究主线已转向 AutoMate 00015 的精密插入控制。按实际物理装配的插入成功率、最终精度、接触质量和控制稳定性评价。历史双侧触觉、CAD、连续手内六维位姿估计和 Pose Estimation 与 Insertion Policy 联合优化是方法。显式预测位姿连接 18D Actor，估计 ADD 只作解释，必须与真实 Plug 相对装配目标的误差分开。独立 Ry 研究已结束。
 
 连续 X 监督把五档首帧 ADD 从 96.46 降至 59.29 µm。同数据下完整二次读出为 65.52 µm。单轴实验确认强正则压低真实 Ry 响应，降低正则也会放大多轴串扰，尤其是弱二次核的 Rx 及 Rx×Rz。配对实验显示背景一致性可缓解弱正则下的串扰，等权加入响应项没有稳定改善定位。独立神经残差实验显示 SiLU 提高跨位置 Ry 响应，但末轮近零误差与 Rx×Rz 串扰上升，未改善五档 ADD。继续保留原连续 B 线性头作离线参照。旋转、平移和近零稳定性仍存在权衡。上述感知比较均来自既有归档。冻结闭环整合之后，单次更新分支已完成真实随机采样和三种模式各一次 PPO 参数更新。随后锁定首帧，在原 H5 闭环归档上对五种时序模块做小预算监督比较。时序搜索暂停，继续使用原来的两层 Cross-Attention。已回到显式六维估计和插入策略的联合优化，完成单环境两批工程验证、更新后的冻结归因、三组持续训练比较及离线归因。未启动正式大规模训练，未替换部署路径。
 
@@ -212,8 +212,9 @@ grep -E '^(ATTEMPT|RESULT|BATCH_COMPLETE)' "$O/physical.log"
 
 ## 任务状态与下一步
 
-- **当前**　从 512006d 开始的域偏移离线实验已安全暂停，详见 README 同名节。$DR 下只读清单、locked.json、nominal.json、paused.json。135 份折内读出和 261 条名义复现完成。扰动只完成 12/261 条（L 12/87，3060 帧，每条 12 条件），未汇总或得出结论。余下前向约 76 分钟，超过 30 分钟阈值。GPU 已释放。恢复入口 scripts/tactile_domain.py shift，跳过已有文件，未经重新授权不要执行。不重拟合、不重启旧队列。
-- **研究方向**　下一阶段优先验证持续位姿估计能否改善最终装配精度、插入成功率和接触质量。尚无下一轮执行授权。按用户要求清理两轮旧动态实验 features 中间数组与完成标记，约 373.94 GiB。保留 context、全部轨迹、模型和已存评价，本轮可独立接续。依赖旧特征的历史脚本见 README 缓存说明。
+- **当前**　基于 1c56d06 的 precise-insertion-offline-diagnosis-v1 已完成 CPU 归档诊断。只读 $HOME/.cache/pose_while_inserting/joint-ppo/precise-insertion-offline-diagnosis-v1 下 audit.json、counts.csv、episodes.csv、stages.csv、axis.csv、paired.csv 及 frames。历史受控训练 144/144 普通成功，末帧 P1/P2/P3 均 0。初筛 35/60 成功，合法 35/35，精密均 0。首次 inserted 后继续推进减小 Z，常伴随 XY、旋转和手内转动增加。重复 2/3 的 Joint 比 Stop 手内 ADD 小 7.71 µm，实际末帧三维误差大 0.194 mm。持续定位的早期对照只有一个 seed，未证明装配收益。评价协议、配对和证据边界见 README 同名节。
+- **暂停**　从 512006d 开始的域偏移离线实验已安全暂停，详见 README 同名节。$DR 下只读清单、locked.json、nominal.json、paused.json。135 份折内读出和 261 条名义复现完成。扰动只完成 12/261 条（L 12/87，3060 帧，每条 12 条件），未汇总或得出结论。余下前向约 76 分钟，超过 30 分钟阈值。GPU 已释放。恢复入口 scripts/tactile_domain.py shift，跳过已有文件，未经重新授权不要执行。不重拟合、不重启旧队列。
+- **研究方向**　建议先隔离末段精密对齐与稳定保持的激励，保持物理验收和安全规则。另需多 seed 冻结闭环核验持续定位。无下一轮执行授权。按用户要求清理两轮旧动态实验 features 中间数组与完成标记，约 373.94 GiB。保留 context、全部轨迹、模型和已存评价，本轮可独立接续。依赖旧特征的历史脚本见 README 缓存说明。
 - **Actor 初筛**　从 b379e24 开始的 Actor 学习率初筛已结束。$D/scope.json 覆盖原 manifest 的执行范围。第一套 S-H、J-H、J-L、S-L 合计 7680 动作，16 份批末状态。I 和四份 round_34 各 7/12 成功，均为合法交接 7/7。降低学习率后 Actor 位移下降约 66%，两组载荷积分下降。低学习率 J−S 插入前端点 −9.81 µm，全程 ADD +9.85 µm，积分 +0.105 N·s。感知固定观测未见优势。仅一次训练重复、三个有效评价 seed。只读复核用 python scripts/joint_memory_actor_lr_results.py verify。保留 deferred 八个分支，不恢复队列或追加评价。
 - **表征诊断**　d9b4070 交付 Actor 初筛。tactile-encoder-representation-probe-v1 在物理队列结束后完成。$E 只读查 manifest、validation、seeds、paired、sensitivity、slips 和 figures。复核用 python scripts/tactile_probe_results.py verify。261 条历史轨迹、66007 帧、四套冻结 Encoder，原五折只用 L 拟合及验证。原 space 是历史融合前的空间层。L 满窗绝对六维等效误差为 D 全维 99.23、D 训练折 PCA128 119.88、z 163.84、平均池化 189.23 µm，与 CAD ADD 口径不同。z 有触觉响应，补入 18D 可改善接触至插入阶段判别，但载荷误差上升。D 差分重复当前 RGB 的动态误差只增 0.22 µm。未证明旧策略失败的单一原因或训练 Encoder 的普遍优势。详见 README 同名节。未更新网络、控制路径与部署。随后进行的离线敏感性研究已暂停，未授权域随机化训练。
 - **已完成**　上列预算均已结算，包括连续监督、非线性六维核对照、单轴 Ry 正则化、配对监督及独立 Ry 神经残差实验，冻结系统整合、三组单次更新、五折离线时序比较、两批连续 PPO 更新和冻结归因均按约定预算完成。完整实验命令、表格、图及解释边界按 README 检索。README“历史分支交接索引”补记原 AGENTS 中易误读的版本与中断点。
