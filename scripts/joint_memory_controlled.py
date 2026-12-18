@@ -158,6 +158,13 @@ class Substeps:
         )
         return reason
 
+    def save(self, ep, dest):
+        rows = np.asarray(self.rows, dtype=float).reshape(-1, 13)
+        keys = "action substep tick net_N lip_N dx_m dy_m dz_m grip_m rotation_rad axial_m lateral_m angle_rad".split()
+        np.savez(dest / "substeps.npz", **dict(zip(keys, rows.T)))
+        assert len(rows) == sum(v["substeps"] for v in ep.transitions)
+        self.rows.clear()
+
 
 class Live(mb.Stream):
     def __call__(self, d, t):
@@ -250,12 +257,7 @@ class Controlled(mb.Run):
     stream_type = Live
 
     def save_substeps(self, ep, dest):
-        probe = self.env.execution_probe
-        rows = np.asarray(probe.rows, dtype=float).reshape(-1, 13)
-        keys = "action substep tick net_N lip_N dx_m dy_m dz_m grip_m rotation_rad axial_m lateral_m angle_rad".split()
-        np.savez(dest / "substeps.npz", **dict(zip(keys, rows.T)))
-        assert len(rows) == sum(v["substeps"] for v in ep.transitions)
-        probe.rows.clear()
+        self.env.execution_probe.save(ep, dest)
 
     def optimize(self, root, eps, num):
         from pose_while_inserting.parallel_update import critic_backward

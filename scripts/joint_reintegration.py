@@ -543,7 +543,7 @@ def ready():
     return m, w
 
 
-def batch(env, m, w):
+def batch(env, m, w, *, destination=folder, archive_substeps=None):
     from pose_while_inserting.task_checkpoint import verify_equal
 
     env.fast_reset = True
@@ -564,7 +564,7 @@ def batch(env, m, w):
         all_models = {**models, **heads}
         frozen = {k: copy.deepcopy(v.state_dict()) for k, v in all_models.items()}
         for g, k, s in m["order"]:
-            dest = folder(g, k, s)
+            dest = destination(g, k, s)
             if dest.exists():
                 continue
             env.grasp_x_offset_mm = GROUPS[g]
@@ -591,6 +591,8 @@ def batch(env, m, w):
                 memory_readout=stream,
             )
             ep.save("eval")
+            if archive_substeps is not None:
+                archive_substeps(ep, dest)
             row = j.episode_stats(ep, 30)
             row.update(
                 group=g,
