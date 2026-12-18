@@ -1,6 +1,6 @@
 # PROJECT_STATE.md
 
-**2026-12-18，Actor 学习率第一套四组与离线表征探针均已完成。无运行队列。** 先读 [AGENTS.md](AGENTS.md)，再读本页，按实验名或下列章节名查 [README.md](README.md)。README 的“当前”“下一步”和命令以各节记录时点为准。不要由历史命令自动恢复训练或采集。
+**2026-12-18，tactile-encoder-domain-robustness-v1 已按要求暂停。无运行队列，未经新指令不恢复。** 先读 [AGENTS.md](AGENTS.md)，再读本页，按实验名或下列章节名查 [README.md](README.md)。README 的“当前”“下一步”和命令以各节记录时点为准。不要由历史命令自动恢复训练或采集。
 
 ## 当前要解决的问题
 
@@ -36,6 +36,8 @@ H=$J/joint-memory-ppo-controlled-training-v1
 K=$J/joint-memory-ppo-controlled-attribution-v1
 D=$J/joint-memory-ppo-actor-lr-v1
 E=$J/tactile-encoder-representation-probe-v1
+DR=$J/tactile-encoder-domain-robustness-v1
+cat "$DR/paused.json"
 tail -5 "$D/queue.log"
 cat "$K/summary.log"
 head -4 "$K/matrix.csv" "$K/effects_stats.csv"
@@ -210,8 +212,10 @@ grep -E '^(ATTEMPT|RESULT|BATCH_COMPLETE)' "$O/physical.log"
 
 ## 任务状态与下一步
 
-- **当前**　从 b379e24 开始的 Actor 学习率初筛已结束。$D/scope.json 覆盖原 manifest 的执行范围。第一套 S-H、J-H、J-L、S-L 合计 7680 动作，16 份批末状态。I 和四份 round_34 各 7/12 成功，均为合法交接 7/7。降低学习率后 Actor 位移下降约 66%，两组载荷积分下降。低学习率 J−S 插入前端点 −9.81 µm，全程 ADD +9.85 µm，积分 +0.105 N·s。感知固定观测未见优势。仅一次训练重复、三个有效评价 seed。只读复核用 python scripts/joint_memory_actor_lr_results.py verify。保留 deferred 八个分支，不恢复队列或追加评价。
-- **表征诊断**　d9b4070 交付 Actor 初筛。tactile-encoder-representation-probe-v1 在物理队列结束后完成。$E 只读查 manifest、validation、seeds、paired、sensitivity、slips 和 figures。复核用 python scripts/tactile_probe_results.py verify。261 条历史轨迹、66007 帧、四套冻结 Encoder，原五折只用 L 拟合及验证。原 space 是历史融合前的空间层。L 满窗绝对六维等效误差为 D 全维 99.23、D 训练折 PCA128 119.88、z 163.84、平均池化 189.23 µm，与 CAD ADD 口径不同。z 有触觉响应，补入 18D 可改善接触至插入阶段判别，但载荷误差上升。D 差分重复当前 RGB 的动态误差只增 0.22 µm。未证明旧策略失败的单一原因或训练 Encoder 的普遍优势。详见 README 同名节。未更新网络、控制路径与部署。后续关注 Sim2Real 鲁棒性，尚未授权域随机化实验。
+- **当前**　从 512006d 开始的域偏移离线实验已安全暂停，详见 README 同名节。$DR 下只读清单、locked.json、nominal.json、paused.json。135 份折内读出和 261 条名义复现完成。扰动只完成 12/261 条（L 12/87，3060 帧，每条 12 条件），未汇总或得出结论。余下前向约 76 分钟，超过 30 分钟阈值。GPU 已释放。恢复入口 scripts/tactile_domain.py shift，跳过已有文件，未经重新授权不要执行。不重拟合、不重启旧队列。
+- **研究方向**　下一阶段优先验证持续位姿估计能否改善最终装配精度、插入成功率和接触质量。尚无下一轮执行授权。按用户要求清理两轮旧动态实验 features 中间数组与完成标记，约 373.94 GiB。保留 context、全部轨迹、模型和已存评价，本轮可独立接续。依赖旧特征的历史脚本见 README 缓存说明。
+- **Actor 初筛**　从 b379e24 开始的 Actor 学习率初筛已结束。$D/scope.json 覆盖原 manifest 的执行范围。第一套 S-H、J-H、J-L、S-L 合计 7680 动作，16 份批末状态。I 和四份 round_34 各 7/12 成功，均为合法交接 7/7。降低学习率后 Actor 位移下降约 66%，两组载荷积分下降。低学习率 J−S 插入前端点 −9.81 µm，全程 ADD +9.85 µm，积分 +0.105 N·s。感知固定观测未见优势。仅一次训练重复、三个有效评价 seed。只读复核用 python scripts/joint_memory_actor_lr_results.py verify。保留 deferred 八个分支，不恢复队列或追加评价。
+- **表征诊断**　d9b4070 交付 Actor 初筛。tactile-encoder-representation-probe-v1 在物理队列结束后完成。$E 只读查 manifest、validation、seeds、paired、sensitivity、slips 和 figures。复核用 python scripts/tactile_probe_results.py verify。261 条历史轨迹、66007 帧、四套冻结 Encoder，原五折只用 L 拟合及验证。原 space 是历史融合前的空间层。L 满窗绝对六维等效误差为 D 全维 99.23、D 训练折 PCA128 119.88、z 163.84、平均池化 189.23 µm，与 CAD ADD 口径不同。z 有触觉响应，补入 18D 可改善接触至插入阶段判别，但载荷误差上升。D 差分重复当前 RGB 的动态误差只增 0.22 µm。未证明旧策略失败的单一原因或训练 Encoder 的普遍优势。详见 README 同名节。未更新网络、控制路径与部署。随后进行的离线敏感性研究已暂停，未授权域随机化训练。
 - **已完成**　上列预算均已结算，包括连续监督、非线性六维核对照、单轴 Ry 正则化、配对监督及独立 Ry 神经残差实验，冻结系统整合、三组单次更新、五折离线时序比较、两批连续 PPO 更新和冻结归因均按约定预算完成。完整实验命令、表格、图及解释边界按 README 检索。README“历史分支交接索引”补记原 AGENTS 中易误读的版本与中断点。
 - **中止或提前停止**　孔沿混合 v2 第 4 轮中断、差分 PPO 第 11 轮暂停、旧 18D 首跑保存中断、新运行另计；Bridge 预算续训停于 30、联合严格停于 35、原孔口联合停于 58。均无继续授权。不要因为脚本写有更大上限而补跑。
 - **尚未执行或批准**　可讨论原架构并行重建、梯度冲突和持续优化的评价方案。新策略需要重新采样。尚未授权额外消融、扩大训练、其他物理 seed 或冻结整合原计划未运行的 84 次。不得按反复使用的物理归档选择读出或 Encoder 部署。

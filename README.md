@@ -9150,3 +9150,18 @@ Actor 改变量下降 65.8% 和 66.1%。只换感知的 TCP 漂移依表序为 0
 [各层](assets/tactile-encoder-representation-probe-v1/01_layers.png) · [Encoder 对比](assets/tactile-encoder-representation-probe-v1/02_encoder.png) · [历史干预](assets/tactile-encoder-representation-probe-v1/03_history.png) · [Actor 额外信息](assets/tactile-encoder-representation-probe-v1/04_actor.png) · [未来预测](assets/tactile-encoder-representation-probe-v1/05_prediction.png) · [满窗与接触阶段](assets/tactile-encoder-representation-probe-v1/06_controls.png)
 
 归档位于 `~/.cache/pose_while_inserting/joint-ppo/tactile-encoder-representation-probe-v1/`。只读检查用 `python scripts/tactile_probe.py audit` 与 `python scripts/tactile_probe_results.py verify`。已复核五折选模、有效掩码、首帧零更新、各输出有限性及从逐帧数组独立重算 L 动态主值。[特征与拟合](scripts/tactile_probe.py) 的 lock 写新清单，run 会加载冻结 Encoder 并拟合探针。逐帧预测、targets、validation、shifts 保存在缓存。[统计](scripts/tactile_probe_results.py) 的 report 重写 episodes、seeds、summary、paired、sensitivity、slips 等 CSV，[制图](scripts/tactile_probe_figures.py)重写 PNG、PDF。未使用这些结果选择控制器或调整训练。
+
+## tactile-encoder-domain-robustness-v1（按用户要求暂停）
+
+2026-12-18，远端与 GitHub 起点均为 512006d。**无运行进程，不自动续跑。** 暂停时每条轨迹约 18.4 秒，仅剩余 249 条扰动前向就约需 76 分钟，超过用户给定的 30 分钟界限。已取消后处理。下一阶段关注持续位姿估计对精密插入的作用，未启动新实验。
+
+### 已完成与未完成
+
+- 新归档 `~/.cache/pose_while_inserting/joint-ppo/tactile-encoder-domain-robustness-v1/`，只读 manifest.json、locked.json、nominal.json、paused.json、fit.log、clean.log、shift.log。以 paused.json 的完成索引为准，pid 与 after.pid 为历史值。只运行了冻结网络前向和解析读出。未创建物理环境、执行 PPO 或更改任何工作权重。
+- 复用表征探针 261 条轨迹、66007 个动作前状态、原五折 18/6/6 个 seed。上轮只保存预测与验证误差。本轮用同一 L 支持集、归一化、训练折 PCA、Ridge 网格和选模协议，逐项确认所选正则与原归档一致。readouts 保存 27 类输入各五折共 135 个文件，包含折号、缩放、中心、适用时的主方向与谱、选定正则、原维和降维的有效系数与截距。系数已吸收预处理。完整配置共 51 种。
+- A 双侧 RGB、B CNN、C 空间层、D 单帧 Memory、E 历史 Memory、F 历史本体 token，I 为原同帧 18D，IF 为 18D 拼 F。数字前缀 71/72/73 为冻结随机 Encoder。D、E、F 分别对应上节的 D1、D、E。obs 与 diff 分别是观测及观测减名义 CAD。原维与可用的 128 维对照独立保留。主比较、方向及随机数见 manifest。真实历史始终局限于回合内当前及过去 29 帧。
+- 首次名义复算发现 GPU FP32 的 RGB 除法与旧 CPU 路径有末位差。逐值复核 0–255 DN，改为双精度除法再转 FP32，仅重建 A 的名义读出，原诊断保留在 rounding-check。此时尚未计算任何扰动。全体名义结果 clean/ 与上一轮逐帧比较，14 列最大绝对数值差 1.91e−6，通过 atol 和 rtol 各 1e−6 的检查。14 列为相对先验的六维标签预测、相对首帧的六维变化、上一动作接触分数及载荷。
+- 每条轨迹在所有网络间共享扰动，左右独立。固定偏移半径 0.25/0.50 px，随机方向，双线性边界复制。各通道以 ws-rgb/no_contact.npz 为背景中心，加减 5%/10% 增益。每侧亮度加减 3/8 DN。各帧独立高斯噪声 σ=1/2 DN。归一化 5×5 高斯模糊 σ=0.3/0.6 px，边界复制。两强度共享方向或标准噪声。实测图限幅到 [0,255]，保留小数。延迟 1/2 策略周期，首帧保持，仅触觉异步。双路保留当前真实本体及历史实发动作，CAD 仅算一次并共享，各条件使用各自的首帧动态锚点。这些强度无硬件标定依据。
+- shift/ 已完整保存清单前 12 条 L 来源轨迹，3060 个动作前状态，每条含 12 个扰动条件、51 种配置的预测、锚点变化、特征能量、像素统计及无效域计数。12 份文件通过 ZIP 完整性检查。停止信号在第 12 条原子发布后发出，后台进程忽略中断信号后定向终止，未留下半写文件。未保存的在途计算不计完成。尚余 L 75 条、A/B 各 87 条。未启动阶段几何汇总、滑移分析、配对统计和绘图，未形成鲁棒性结论。
+- [读出与前向](scripts/tactile_domain.py) 按轨迹临时写入再原子发布。只有再次获授权才可在 pose2insert、原离线环境变量下运行 `python -u scripts/tactile_domain.py shift`，它跳过已存文件，从清单索引 38（L、zero、1975013）接续。不要重新执行 fit 或 clean。后续[统计](scripts/tactile_domain_results.py) 的 metrics、report、verify 与[制图](scripts/tactile_domain_figures.py)尚未进行全量运行验证，需等 261 条全部完成。verify 只读，其余阶段写派生结果。不要用旧队列或 PID 自动启动。
+- 单独按用户的磁盘清理要求，已在本轮首次数据核对后移除 grasp-dynamic-pose-readout-v1 和 grasp-dynamic-pose-attribution-v1 的 features 子目录内可重建的 .npy 和完成标记，共约 373.94 GiB。保留统计、模型、原轨迹、CAD context、空间缓存与全部本轮结果。本轮接续不依赖这些数组。旧实验若需要这些特征（包括上一轮探针 audit 和重新提取时的缓存对照），须先另获授权按原顺序重建；历史已存结果仍可直接读。动态读出入口已避免仅凭 stats.json 误认特征存在。

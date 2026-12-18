@@ -364,7 +364,7 @@ def extract():
     for i, k in enumerate(spec["rows"]):
         _, name = replay.paths(k)
         dst = OUT / "features" / name.removesuffix(".npz")
-        cached = (dst / "stats.json").exists()
+        cached = (dst / "stats.json").exists() and (dst / "current_D.npy").is_file()
         if cached and (dst / "captured").exists():
             continue
         source = OUT / "context" / name

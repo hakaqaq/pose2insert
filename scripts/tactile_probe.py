@@ -279,7 +279,7 @@ def tensor(x):
     return torch.as_tensor(x, device="cuda", dtype=torch.float64)
 
 
-def ridge(x, y, w, v, truth, q, cuts, keys):
+def ridge(x, y, w, v, truth, q, cuts, keys, preprocessing=None):
     """Ridge on weighted training SVD. Select per target without looking at test observations."""
     delta = keys == ["dynamic"]
     center = 0 if delta else w @ x
@@ -302,6 +302,13 @@ def ridge(x, y, w, v, truth, q, cuts, keys):
     eigen, vec = torch.linalg.eigh(gram)
     eig = eigen.flip(0).clamp_min(0)
     vec = vec.flip(1)
+    if preprocessing is not None:
+        preprocessing.update(scale=s, center=torch.zeros_like(s) if delta else center)
+        if x.shape[1] > 128:
+            axes = vec[:, :128]
+            if dual:
+                axes = (z.T @ axes) / eig[:128].sqrt()
+            preprocessing.update(axes=axes, eigenvalues=eig[:128])
     coefs = vec.T @ (target if dual else z.T @ target)
     val = (v / s @ z.T if dual else v / s) @ vec
     grid = tensor(sorted(GRID, reverse=True))
@@ -354,7 +361,7 @@ def lookup(train, part):
     )
 
 
-def folds_for(y, table, cuts):
+def folds_for(y, table, cuts, preprocessing=None):
     # Each support row has two allowed feature views: absolute and relative to its own first frame.
     x, anchor = table
     truth = tensor(y[TRAIN])
@@ -373,7 +380,17 @@ def folds_for(y, table, cuts):
                 target = vv
             else:
                 a, b, target = x[tr], x[va], yy
-            fit = ridge(a, target[tr], w, b, target[va], q, cuts, keys)
+            fit = ridge(
+                a,
+                target[tr],
+                w,
+                b,
+                target[va],
+                q,
+                cuts,
+                keys,
+                None if preprocessing is None else preprocessing.setdefault(task, {}),
+            )
             for kind, (coef, bias, stats) in fit.items():
                 results.setdefault(kind, {})[task] = (coef, bias, stats)
         yield fold, results
